@@ -1,0 +1,1623 @@
+#![deny(clippy::all)]
+#![forbid(unsafe_code)]
+
+use serde_json::json;
+use snapdraw_core::experiment::{ExperimentRole, ExperimentState};
+use snapdraw_core::model::{AtomId, Point};
+use snapdraw_core::registries::OverlayId;
+use snapdraw_core::scene::FlipAxis;
+use snapdraw_drawer::{BondStyleName, DrawerOptions, PointerKind, SnapChemDrawer, BOND_LENGTH};
+use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+#[test]
+fn blank_extend_cycle_spiro_fusion_and_drift_tolerance() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // 1. Blank single click -> ethane (2 atoms, 1 bond).
+    drawer.handle_pointer(
+        PointerKind::Down,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 200.0, 200.0, 200.0, 200.0, 0, false, false);
+    assert_eq!(drawer.scene().atoms.len(), 2);
+    assert_eq!(drawer.scene().bonds.len(), 1);
+
+    // 2. 4-pixel pointer drift on existing endpoint extends cleanly without duplicate bonds.
+    let tip = drawer.scene().atoms[1].pos();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        tip.x,
+        tip.y,
+        tip.x,
+        tip.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        tip.x + 3.0,
+        tip.y + 2.0,
+        tip.x + 3.0,
+        tip.y + 2.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Up,
+        tip.x + 3.0,
+        tip.y + 2.0,
+        tip.x + 3.0,
+        tip.y + 2.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(drawer.scene().atoms.len(), 3);
+    assert_eq!(drawer.scene().bonds.len(), 2);
+
+    // 3. Bond click cycles single -> double -> triple -> single.
+    let b0 = drawer.scene().bonds[0].clone();
+    let a1 = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.a)
+        .unwrap()
+        .pos();
+    let a2 = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.b)
+        .unwrap()
+        .pos();
+    let mid = Point::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5);
+    drawer.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(drawer.scene().bonds[0].order.as_u8(), 2);
+
+    // 4. Ring-6 on atom shares 1 atom (adds 5 atoms, 6 bonds in 1 undoable edit).
+    drawer.set_tool("ring-6").unwrap();
+    let anchor = drawer.scene().atoms[2].pos();
+    drawer.handle_pointer(
+        PointerKind::Move,
+        anchor.x,
+        anchor.y,
+        anchor.x,
+        anchor.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(drawer.hover_summary().mode, "spiro");
+    assert_eq!(drawer.hover_summary().segment_count, 6);
+
+    // Shift suppresses hover preview; releasing Shift restores it.
+    drawer.handle_key_down("Shift", false, true, false);
+    assert_eq!(drawer.hover_summary().segment_count, 0);
+    drawer.handle_key_up("Shift", false);
+    assert_eq!(drawer.hover_summary().segment_count, 6);
+
+    drawer.handle_pointer(
+        PointerKind::Down,
+        anchor.x,
+        anchor.y,
+        anchor.x,
+        anchor.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Up,
+        anchor.x,
+        anchor.y,
+        anchor.x,
+        anchor.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(drawer.scene().atoms.len(), 8);
+    assert_eq!(drawer.scene().bonds.len(), 8);
+
+    // 5. Ring-5 on bond fuses sharing 2 atoms (adds 3 atoms, 4 bonds) even with 4px pointer drift.
+    drawer.set_tool("ring-5").unwrap();
+    let fuse_bond = drawer.scene().bonds[4].clone();
+    let fa1 = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| a.id == fuse_bond.a)
+        .unwrap()
+        .pos();
+    let fa2 = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| a.id == fuse_bond.b)
+        .unwrap()
+        .pos();
+    let fmid = Point::new((fa1.x + fa2.x) * 0.5, (fa1.y + fa2.y) * 0.5);
+    drawer.handle_pointer(
+        PointerKind::Move,
+        fmid.x,
+        fmid.y,
+        fmid.x,
+        fmid.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(drawer.hover_summary().mode, "fused");
+    drawer.handle_pointer(
+        PointerKind::Down,
+        fmid.x,
+        fmid.y,
+        fmid.x,
+        fmid.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        fmid.x + 2.5,
+        fmid.y - 2.5,
+        fmid.x + 2.5,
+        fmid.y - 2.5,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Up,
+        fmid.x + 2.5,
+        fmid.y - 2.5,
+        fmid.x + 2.5,
+        fmid.y - 2.5,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(drawer.scene().atoms.len(), 11);
+    assert_eq!(drawer.scene().bonds.len(), 12);
+
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().atoms.len(), 8);
+    assert!(drawer.redo());
+    assert_eq!(drawer.scene().atoms.len(), 11);
+}
+
+#[test]
+fn selection_modifiers_box_lasso_transforms_and_pivot_undo() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    drawer
+        .execute_drawer_command("draw.ring", json!({ "sides": 6, "x": 150.0, "y": 150.0 }))
+        .result
+        .unwrap();
+    drawer
+        .execute_drawer_command("draw.ring", json!({ "sides": 4, "x": 380.0, "y": 150.0 }))
+        .result
+        .unwrap();
+    let atoms = drawer.scene().atoms;
+    let first_id = atoms[0].id;
+    let second_id = atoms[6].id;
+
+    // Shift-click selects whole fragment; Shift-click second switches; Shift-click toggles off.
+    let p1 = atoms[0].pos();
+    let p2 = atoms[6].pos();
+    drawer.handle_pointer(PointerKind::Down, p1.x, p1.y, p1.x, p1.y, 0, true, false);
+    drawer.handle_pointer(PointerKind::Up, p1.x, p1.y, p1.x, p1.y, 0, true, false);
+    assert_eq!(drawer.selected_atom_ids().len(), 6);
+
+    drawer.handle_pointer(PointerKind::Down, p2.x, p2.y, p2.x, p2.y, 0, true, false);
+    drawer.handle_pointer(PointerKind::Up, p2.x, p2.y, p2.x, p2.y, 0, true, false);
+    assert_eq!(drawer.selected_atom_ids().len(), 4);
+
+    drawer.handle_pointer(PointerKind::Down, p2.x, p2.y, p2.x, p2.y, 0, true, false);
+    drawer.handle_pointer(PointerKind::Up, p2.x, p2.y, p2.x, p2.y, 0, true, false);
+    assert!(drawer.selected_atom_ids().is_empty());
+
+    // Ctrl/Meta-click toggles individual atoms across fragments.
+    drawer.handle_pointer(PointerKind::Down, p1.x, p1.y, p1.x, p1.y, 0, false, true);
+    drawer.handle_pointer(PointerKind::Up, p1.x, p1.y, p1.x, p1.y, 0, false, true);
+    drawer.handle_pointer(PointerKind::Down, p2.x, p2.y, p2.x, p2.y, 0, false, true);
+    drawer.handle_pointer(PointerKind::Up, p2.x, p2.y, p2.x, p2.y, 0, false, true);
+    assert_eq!(drawer.selected_atom_ids(), vec![first_id, second_id]);
+
+    // Box selection via select tool.
+    drawer.handle_key_down("Escape", false, false, false);
+    assert!(drawer.selected_atom_ids().is_empty());
+    drawer.set_tool("select").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 200.0, 200.0, 200.0, 200.0, 0, false, false);
+    assert_eq!(drawer.selected_atom_ids().len(), 6);
+
+    // Custom pivot rotation via keyboard '.' and undo/redo.
+    let before_rot = drawer.scene().atoms[0].pos();
+    assert!(drawer.handle_key_down(".", false, false, false));
+    let after_rot = drawer.scene().atoms[0].pos();
+    assert!((after_rot.x - before_rot.x).abs() > 0.1 || (after_rot.y - before_rot.y).abs() > 0.1);
+    assert!(drawer.undo());
+    assert!((drawer.scene().atoms[0].x - before_rot.x).abs() < 1e-6);
+
+    // Lasso selection on the 4-ring.
+    drawer.set_tool("lasso").unwrap();
+    drawer.handle_pointer(PointerKind::Down, 320.0, 90.0, 320.0, 90.0, 0, false, false);
+    drawer.handle_pointer(PointerKind::Move, 440.0, 90.0, 440.0, 90.0, 0, false, false);
+    drawer.handle_pointer(
+        PointerKind::Move,
+        440.0,
+        210.0,
+        440.0,
+        210.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        320.0,
+        210.0,
+        320.0,
+        210.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 320.0, 100.0, 320.0, 100.0, 0, false, false);
+    assert_eq!(drawer.selected_atom_ids().len(), 4);
+
+    // Flip, duplicate, delete, undo.
+    drawer.execute_drawer_command("transform.flip", json!({ "axis": "horizontal" }));
+    drawer.execute_drawer_command("transform.duplicate", json!({}));
+    assert_eq!(drawer.scene().atoms.len(), 14);
+    assert!(drawer.handle_key_down("Delete", false, false, false));
+    assert_eq!(drawer.scene().atoms.len(), 10);
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().atoms.len(), 14);
+    let _ = FlipAxis::Vertical;
+}
+
+#[test]
+fn adamantane_ome_reverses_to_meo_on_left_vertex_and_stays_ome_on_right() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    let ids = drawer
+        .place_ring_template("Adamantane", Some(300.0), Some(200.0))
+        .unwrap();
+    assert_eq!(ids.len(), 10);
+
+    let atoms = drawer.scene().atoms;
+    let left_atom = atoms.iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap().id;
+    let right_atom = atoms.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap().id;
+    assert_ne!(left_atom, right_atom);
+
+    drawer.apply_atom_label(left_atom, "OMe").unwrap();
+    drawer.apply_atom_label(right_atom, "OMe").unwrap();
+
+    let telemetry = drawer.label_telemetry();
+    let left_lbl = telemetry
+        .iter()
+        .find(|l| l.atom_id == left_atom.0)
+        .expect("left label telemetry");
+    let right_lbl = telemetry
+        .iter()
+        .find(|l| l.atom_id == right_atom.0)
+        .expect("right label telemetry");
+
+    assert_eq!(left_lbl.display_text, "MeO");
+    assert!(left_lbl.anchor_right);
+    assert_eq!(right_lbl.display_text, "OMe");
+    assert!(!right_lbl.anchor_right);
+
+    let svg = drawer.export_svg();
+    assert!(svg.contains("<svg ") && svg.contains("MeO") && svg.contains("OMe"));
+}
+
+#[test]
+fn all_61_ring_templates_and_v3_export_roundtrip() {
+    assert_eq!(RING_TEMPLATES.len(), 61);
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    for tpl in RING_TEMPLATES {
+        drawer.clear_canvas();
+        let created = drawer
+            .place_ring_template(tpl.name, Some(220.0), Some(220.0))
+            .unwrap();
+        assert_eq!(created.len(), tpl.atoms.len(), "template {}", tpl.name);
+        let v3 = drawer.export_v3().unwrap();
+        let mol = drawer.export_mol();
+        let smiles = drawer.export_smiles();
+        assert!(mol.contains("V2000"), "V2000 missing for {}", tpl.name);
+        assert!(!smiles.is_empty(), "SMILES empty for {}", tpl.name);
+
+        let reimported = SnapChemDrawer::new(DrawerOptions::default());
+        reimported.import_v3(&v3).unwrap();
+        assert_eq!(reimported.scene().atoms.len(), tpl.atoms.len());
+    }
+}
+
+#[test]
+fn ethane_120mg_to_propane_stoichiometry_and_reentrant_callback_safety() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    let exp = Rc::new(std::cell::RefCell::new(ExperimentState::new()));
+    let cb_calls = Rc::new(Cell::new(0usize));
+
+    // Verify host callback can safely query drawer APIs during on_scene_change without RefCell panic.
+    let drawer_clone = drawer.clone();
+    let exp_clone = Rc::clone(&exp);
+    let cb_clone = Rc::clone(&cb_calls);
+    drawer.on_scene_change(move |_| {
+        cb_clone.set(cb_clone.get() + 1);
+        let syncs = drawer_clone.experiment_molecule_syncs();
+        exp_clone.borrow_mut().sync_page("page-1", &syncs).unwrap();
+        let mut roles = BTreeMap::new();
+        for row in exp_clone.borrow().rows("page-1").unwrap() {
+            roles.insert(row.id.0.clone(), row.role.as_str().to_owned());
+        }
+        drawer_clone.set_molecule_roles(roles);
+    });
+
+    // Draw ethane.
+    drawer.handle_pointer(
+        PointerKind::Down,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 200.0, 200.0, 200.0, 200.0, 0, false, false);
+    assert!(cb_calls.get() >= 1);
+
+    let mol_id = drawer.fragment_summaries()[0].id.clone();
+    {
+        let mut st = exp.borrow_mut();
+        st.set_role("page-1", &mol_id, ExperimentRole::Starting)
+            .unwrap();
+        st.set_weighed_mass_str("page-1", &mol_id, "120").unwrap();
+    }
+    let ethane_row = exp.borrow().rows("page-1").unwrap()[0].clone();
+    assert_eq!(ethane_row.formula, "C2H6");
+    assert_eq!(ethane_row.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(ethane_row.formatted_mmol.as_deref(), Some("3.991"));
+
+    // Extend ethane -> propane: same molecule ID, role, mass 120 mg, MW ~ 44.097, mmol ~ 2.721.
+    let tip = drawer.scene().atoms[1].pos();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        tip.x,
+        tip.y,
+        tip.x,
+        tip.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, tip.x, tip.y, tip.x, tip.y, 0, false, false);
+
+    let propane_row = exp.borrow().rows("page-1").unwrap()[0].clone();
+    assert_eq!(propane_row.id, mol_id);
+    assert_eq!(propane_row.role, ExperimentRole::Starting);
+    assert_eq!(propane_row.formula, "C3H8");
+    assert_eq!(propane_row.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(propane_row.formatted_mmol.as_deref(), Some("2.721"));
+
+    // Undo restores ethane row values cleanly.
+    assert!(drawer.undo());
+    let undone_row = exp.borrow().rows("page-1").unwrap()[0].clone();
+    assert_eq!(undone_row.formula, "C2H6");
+    assert_eq!(undone_row.formatted_mmol.as_deref(), Some("3.991"));
+}
+
+#[test]
+fn commands_themes_overlays_benchmarks_and_bond_styles() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    let manifest = drawer.drawer_manifest();
+    assert_eq!(manifest.templates.len(), 61);
+    assert!(manifest.commands.iter().any(|c| c.id == "draw.template"));
+
+    drawer.set_theme("mocha").unwrap();
+    assert_eq!(drawer.active_theme().id, "mocha");
+    assert!(drawer.active_theme().is_dark);
+
+    drawer.load_benchmark_grid(12);
+    assert_eq!(drawer.scene().atoms.len(), 72);
+    assert_eq!(drawer.scene().bonds.len(), 72);
+    drawer.pan_and_render(25.0, -15.0);
+    assert_eq!(drawer.drawer_snapshot().viewport.pan_x, 25.0);
+
+    drawer.open_element_picker();
+    assert!(
+        drawer
+            .drawer_snapshot()
+            .overlays
+            .iter()
+            .find(|o| o.id == OverlayId::ElementPicker)
+            .unwrap()
+            .open
+    );
+    drawer.close_all_overlays();
+    assert!(
+        !drawer
+            .drawer_snapshot()
+            .overlays
+            .iter()
+            .find(|o| o.id == OverlayId::ElementPicker)
+            .unwrap()
+            .open
+    );
+
+    let first_bond = drawer.scene().bonds[0].id;
+    drawer
+        .set_bond_style(first_bond, BondStyleName::Wedge)
+        .unwrap();
+    let snap = drawer.drawer_snapshot();
+    assert_eq!(snap.bonds[0].stereo, 1);
+
+    let first_atom = AtomId(snap.atoms[0].id);
+    assert_eq!(drawer.increment_atom_charge(first_atom, 1).unwrap(), 1);
+    assert_eq!(drawer.increment_atom_charge(first_atom, -2).unwrap(), -1);
+    let _ = BOND_LENGTH;
+}
+
+#[test]
+fn split_and_merge_retain_larger_fragment_ownership_and_undo() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    let exp = Rc::new(std::cell::RefCell::new(ExperimentState::new()));
+
+    let drawer_clone = drawer.clone();
+    let exp_clone = Rc::clone(&exp);
+    drawer.on_scene_change(move |_| {
+        let syncs = drawer_clone.experiment_molecule_syncs();
+        exp_clone.borrow_mut().sync_page("page-1", &syncs).unwrap();
+    });
+
+    // Draw propane (3 carbons, 2 bonds).
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 2, "x": 150.0, "y": 150.0 }))
+        .result
+        .unwrap();
+    let orig_id = drawer.fragment_summaries()[0].id.clone();
+    {
+        let mut st = exp.borrow_mut();
+        st.set_role("page-1", &orig_id, ExperimentRole::Starting)
+            .unwrap();
+        st.set_weighed_mass_str("page-1", &orig_id, "120").unwrap();
+    }
+
+    // Add a 4th carbon attached to atom 0 so one side has 2 atoms and one side has 2 atoms,
+    // then add a 5th carbon on atom 0 so side A has 3 heavy atoms vs side B 1 heavy atom.
+    let a0 = drawer.scene().atoms[0].id;
+    let a2 = drawer.scene().atoms[2].id;
+    drawer
+        .execute_drawer_command(
+            "draw.chain",
+            json!({ "fromAtomId": a0.0, "length": 1, "angleDeg": 180.0 }),
+        )
+        .result
+        .unwrap();
+    let a3 = drawer.scene().atoms[3].id;
+    drawer
+        .execute_drawer_command(
+            "draw.chain",
+            json!({ "fromAtomId": a3.0, "length": 1, "angleDeg": -120.0 }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(drawer.scene().atoms.len(), 5);
+
+    // Erase the bond touching a2 -> splits into larger 4-atom fragment + fresh 1-atom CH4 fragment.
+    let bond_to_a2 = drawer
+        .scene()
+        .bonds
+        .iter()
+        .find(|b| b.a == a2 || b.b == a2)
+        .unwrap()
+        .clone();
+    let p_mid = {
+        let atoms = drawer.scene().atoms;
+        let u = atoms.iter().find(|a| a.id == bond_to_a2.a).unwrap().pos();
+        let v = atoms.iter().find(|a| a.id == bond_to_a2.b).unwrap().pos();
+        Point::new((u.x + v.x) * 0.5, (u.y + v.y) * 0.5)
+    };
+    drawer.set_tool("eraser").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        p_mid.x,
+        p_mid.y,
+        p_mid.x,
+        p_mid.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Up,
+        p_mid.x,
+        p_mid.y,
+        p_mid.x,
+        p_mid.y,
+        0,
+        false,
+        false,
+    );
+
+    let rows_after_split = exp.borrow().rows("page-1").unwrap();
+    assert_eq!(rows_after_split.len(), 2);
+    let kept = rows_after_split.iter().find(|r| r.id == orig_id).unwrap();
+    assert_eq!(kept.role, ExperimentRole::Starting);
+    assert_eq!(kept.formatted_mass_mg.as_deref(), Some("120"));
+    let fresh = rows_after_split.iter().find(|r| r.id != orig_id).unwrap();
+    assert_eq!(fresh.role, ExperimentRole::Unassigned);
+    assert_eq!(fresh.formatted_mass_mg, None);
+
+    // Undo restores single 5-carbon Starting row.
+    assert!(drawer.undo());
+    let restored = exp.borrow().rows("page-1").unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, orig_id);
+    assert_eq!(restored[0].role, ExperimentRole::Starting);
+    assert_eq!(restored[0].formatted_mass_mg.as_deref(), Some("120"));
+}
+
+#[test]
+fn free_text_annotation_create_edit_drag_select_delete_and_commands() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // 1. draw.text command creates a TextNode in 1 undoable edit and populates AgentSnapshot.texts
+    let created = drawer.execute_drawer_command(
+        "draw.text",
+        json!({ "content": "THF, 60 °C", "x": 220.0, "y": 140.0, "fontSize": 16.0 }),
+    );
+    assert!(created.ok, "{:?}", created.error);
+    let tid = created.result.as_ref().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(drawer.scene().texts.len(), 1);
+    assert_eq!(drawer.drawer_snapshot().texts.len(), 1);
+    assert_eq!(drawer.drawer_snapshot().texts[0].content, "THF, 60 °C");
+
+    // RenderCache builds PlacedTextBox metrics for hit-testing and SVG export
+    drawer.render_now();
+    let svg = drawer.export_svg();
+    assert!(svg.contains("THF, 60 °C"));
+
+    // 2. Edit via text.update in 1 undoable edit
+    let edited = drawer.execute_drawer_command(
+        "text.update",
+        json!({ "id": tid, "content": "Pd(OAc)2, 12 h" }),
+    );
+    assert!(edited.ok);
+    assert_eq!(drawer.scene().texts[0].content, "Pd(OAc)2, 12 h");
+
+    // 3. Drag text with tool = "text" -> single undoable move
+    drawer.set_tool("text").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        224.0,
+        146.0,
+        224.0,
+        146.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        264.0,
+        176.0,
+        264.0,
+        176.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 264.0, 176.0, 264.0, 176.0, 0, false, false);
+    assert!((drawer.scene().texts[0].x - 260.0).abs() < 1e-6);
+    assert!((drawer.scene().texts[0].y - 170.0).abs() < 1e-6);
+
+    // 4. Undo drag -> restores (220, 140); Undo edit -> restores "THF, 60 °C"; Undo create -> empty
+    assert!(drawer.undo());
+    assert!((drawer.scene().texts[0].x - 220.0).abs() < 1e-6);
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().texts[0].content, "THF, 60 °C");
+    assert!(drawer.undo());
+    assert!(drawer.scene().texts.is_empty());
+    assert!(drawer.redo());
+    assert_eq!(drawer.scene().texts.len(), 1);
+
+    // 5. Box select encloses text and Delete key removes it in 1 undoable edit
+    drawer.set_tool("select").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        180.0,
+        110.0,
+        180.0,
+        110.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        360.0,
+        210.0,
+        360.0,
+        210.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 360.0, 210.0, 360.0, 210.0, 0, false, false);
+    assert!(drawer.handle_key_down("Delete", false, false, false));
+    assert!(drawer.scene().texts.is_empty());
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().texts.len(), 1);
+
+    // 6. Eraser click deletes text in 1 undoable edit
+    drawer.set_tool("eraser").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        224.0,
+        146.0,
+        224.0,
+        146.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 224.0, 146.0, 224.0, 146.0, 0, false, false);
+    assert!(drawer.scene().texts.is_empty());
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().texts.len(), 1);
+
+    // 7. text.delete command
+    let del = drawer.execute_drawer_command("text.delete", json!({ "id": tid }));
+    assert!(del.ok);
+    assert!(drawer.scene().texts.is_empty());
+
+    // 8. Manifest advertises draw.text, text.update, text.delete, and 't' keybinding
+    let manifest = drawer.drawer_manifest();
+    assert!(manifest.commands.iter().any(|c| c.id == "draw.text"));
+    assert!(manifest.commands.iter().any(|c| c.id == "text.update"));
+    assert!(manifest.commands.iter().any(|c| c.id == "text.delete"));
+    assert!(manifest.keybindings.iter().any(|k| k.chord == "t"));
+}
+
+#[test]
+fn ghs_safety_derivation_fragment_summaries_and_agent_snapshot() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // Benzene placed via draw.ring -> automatically derives GHS02, GHS07, GHS08
+    let res = drawer.execute_drawer_command(
+        "draw.ring",
+        json!({ "sides": 6, "aromatic": true, "x": 180.0, "y": 160.0 }),
+    );
+    assert!(res.ok);
+    let sums = drawer.fragment_summaries();
+    assert_eq!(sums.len(), 1);
+    assert_eq!(sums[0].ghs_labels, vec!["GHS02", "GHS07", "GHS08"]);
+    assert_eq!(sums[0].ghs_signal_word.as_deref(), Some("Danger"));
+
+    // AgentSnapshot surfaces GHS metadata on molecules
+    let snap = drawer.drawer_snapshot();
+    assert_eq!(
+        snap.molecules[0].ghs_labels,
+        vec!["GHS02", "GHS07", "GHS08"]
+    );
+
+    // Explicit molecule.setSafety overrides H-codes / GHS labels (undoable + v3 round-trip)
+    let mol_id = sums[0].id.0.clone();
+    let safety_cmd = drawer.execute_drawer_command(
+        "molecule.setSafety",
+        json!({
+            "moleculeId": mol_id,
+            "hCodes": ["H301", "H410"],
+        }),
+    );
+    assert!(safety_cmd.ok, "{:?}", safety_cmd.error);
+    let updated_snap = drawer.drawer_snapshot();
+    assert_eq!(updated_snap.molecules[0].ghs_labels, vec!["GHS06", "GHS09"]);
+    assert_eq!(updated_snap.molecules[0].h_codes, vec!["H301", "H410"]);
+
+    let v3 = drawer.export_v3().unwrap();
+    let drawer2 = SnapChemDrawer::new(DrawerOptions::default());
+    drawer2.import_v3(&v3).unwrap();
+    assert_eq!(
+        drawer2.drawer_snapshot().molecules[0].ghs_labels,
+        vec!["GHS06", "GHS09"]
+    );
+
+    assert!(drawer.undo());
+    assert_eq!(
+        drawer.drawer_snapshot().molecules[0].ghs_labels,
+        vec!["GHS02", "GHS07", "GHS08"]
+    );
+}
+
+#[test]
+fn cdxml_and_multi_molecule_sdf_export_and_commands() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // Two molecules + wedge stereo + charge + isotope + arrow + text
+    drawer
+        .execute_drawer_command(
+            "draw.ring",
+            json!({ "sides": 6, "aromatic": true, "x": 140.0, "y": 140.0 }),
+        )
+        .result
+        .unwrap();
+    let bond1 = drawer.scene().bonds[0].id;
+    drawer.set_bond_style(bond1, BondStyleName::Wedge).unwrap();
+    let atom1 = drawer.scene().atoms[0].id;
+    drawer.increment_atom_charge(atom1, 1).unwrap();
+    drawer.apply_atom_label(atom1, "D").unwrap();
+
+    // Second molecule offset to the right
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 2, "x": 360.0, "y": 140.0 }))
+        .result
+        .unwrap();
+
+    // Reaction arrow + text annotation
+    drawer.set_tool("arrow").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        220.0,
+        140.0,
+        220.0,
+        140.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 220.0, 140.0, 220.0, 140.0, 0, false, false);
+    drawer
+        .commit_new_text(240.0, 115.0, "rt, 12 h & <cat>")
+        .unwrap();
+
+    // CDXML export checks
+    let cdxml = drawer.export_cdxml().unwrap();
+    assert!(cdxml.contains(
+        "<!DOCTYPE CDXML SYSTEM \"https://static.chemistry.revvitycloud.com/cdxml/CDXML.dtd\">"
+    ));
+    assert!(cdxml.contains("<CDXML CreationProgram=\"SnapChem\""));
+    assert!(cdxml.contains("<fragment "));
+    assert!(cdxml.contains("Display=\"WedgeBegin\""));
+    assert!(cdxml.contains("Isotope=\"2\""));
+    assert!(cdxml.contains("<t "));
+    assert!(cdxml.contains("rt, 12 h &amp; &lt;cat&gt;"));
+    assert!(cdxml.contains("<graphic "));
+    assert!(cdxml.contains("ArrowType=\"FullHead\""));
+
+    // io.exportCdxml command
+    let cdxml_cmd = drawer.execute_drawer_command("io.exportCdxml", json!({}));
+    assert!(cdxml_cmd.ok);
+    assert_eq!(cdxml_cmd.result.unwrap().as_str().unwrap(), cdxml);
+
+    // Multi-molecule SDF export checks
+    let sdf = drawer.export_sdf();
+    assert_eq!(sdf.matches("$$$$").count(), 2);
+    assert_eq!(sdf.matches("> <Formula>").count(), 2);
+    assert_eq!(sdf.matches("> <MolecularWeight>").count(), 2);
+    assert_eq!(sdf.matches("> <SMILES>").count(), 2);
+    assert_eq!(sdf.matches("> <SNAPCHEM_OFFSET_X>").count(), 2);
+    assert_eq!(sdf.matches("> <SNAPCHEM_OFFSET_Y>").count(), 2);
+    assert_eq!(sdf.matches("M  END").count(), 2);
+    assert!(sdf.contains("CCC"));
+
+    // Single-molecule filter for io.exportSdf
+    let first_mol = drawer.fragment_summaries()[0].id.0.clone();
+    let single_sdf_cmd =
+        drawer.execute_drawer_command("io.exportSdf", json!({ "moleculeId": first_mol }));
+    assert!(single_sdf_cmd.ok);
+    let single_sdf = single_sdf_cmd.result.unwrap().as_str().unwrap().to_owned();
+    assert_eq!(single_sdf.matches("$$$$").count(), 1);
+}
+
+#[test]
+fn interaction_fsm_escape_and_cancel_revert_selection_drag_text_drag_and_rotate() {
+    use snapdraw_drawer::DrawerSession;
+
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 2, "x": 120.0, "y": 140.0 }))
+        .result
+        .unwrap();
+    let tid = drawer.commit_new_text(220.0, 140.0, "note").unwrap();
+    assert_eq!(drawer.scene().atoms.len(), 3);
+
+    let atom0 = drawer.scene().atoms[0].clone();
+    drawer.set_tool("select").unwrap();
+    drawer.select_atoms(&[atom0.id]);
+    assert_eq!(drawer.selected_atom_ids(), vec![atom0.id]);
+
+    // Begin selection drag, move past threshold (> 4 px), then press Escape -> must revert coords
+    // without pushing a bogus undo step.
+    let undo_before = drawer.undo_depth();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        atom0.x,
+        atom0.y,
+        atom0.x,
+        atom0.y,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        atom0.x + 25.0,
+        atom0.y + 15.0,
+        atom0.x + 25.0,
+        atom0.y + 15.0,
+        0,
+        false,
+        false,
+    );
+    assert!((drawer.scene().atoms[0].x - (atom0.x + 25.0)).abs() < 1e-6);
+    assert!(drawer.handle_key_down("Escape", false, false, false));
+    assert_eq!(drawer.undo_depth(), undo_before);
+    assert!((drawer.scene().atoms[0].x - atom0.x).abs() < 1e-6);
+    assert!((drawer.scene().atoms[0].y - atom0.y).abs() < 1e-6);
+
+    // TextDrag cancelled by PointerKind::Cancel reverts moved text without pushing history.
+    drawer.set_tool("text").unwrap();
+    let undo_text_before = drawer.undo_depth();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        224.0,
+        140.0,
+        224.0,
+        140.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(
+        PointerKind::Move,
+        274.0,
+        190.0,
+        274.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    assert!((drawer.scene().texts[0].x - 270.0).abs() < 1e-6);
+    drawer.handle_pointer(
+        PointerKind::Cancel,
+        274.0,
+        190.0,
+        274.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(drawer.undo_depth(), undo_text_before);
+    assert!((drawer.scene().texts[0].x - 220.0).abs() < 1e-6);
+    assert!((drawer.scene().texts[0].y - 140.0).abs() < 1e-6);
+    let _ = tid;
+
+    // Direct DrawerSession InteractionState FSM transitions: Rotating + Escape, Marquee -> Panning.
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 2, "x": 120.0, "y": 140.0 }),
+    )
+    .result
+    .unwrap();
+    let sess_atom0 = sess.scene.atoms[0].clone();
+    sess.select_all();
+    assert!(sess.start_rotate_session());
+    sess.step_rotate_session(45.0);
+    assert_eq!(sess.interaction.kind_name(), "rotating");
+    assert!(sess.handle_key_down("Escape", false, false, false));
+    assert!(sess.interaction.is_idle());
+    assert!((sess.scene.atoms[0].x - sess_atom0.x).abs() < 1e-6);
+
+    sess.set_tool("select").unwrap();
+    sess.handle_pointer(PointerKind::Down, 10.0, 10.0, 10.0, 10.0, 0, false, false);
+    assert!(sess.interaction.marquee_rect().is_some());
+    sess.handle_pointer(PointerKind::Down, 12.0, 12.0, 12.0, 12.0, 1, false, false);
+    assert!(sess.interaction.is_panning());
+    assert!(sess.interaction.marquee_rect().is_none());
+}
+
+#[test]
+fn drawer_codec_registry_lists_builtin_and_custom_codecs() {
+    use snapdraw_core::model::{AtomId, AtomNode, MoleculeId, SceneSnapshot};
+    use snapdraw_core::{
+        ChemicalCodec, ChemicalFormat, CodecCapabilities, CodecDescriptor, CoreError, EncodeOptions,
+    };
+    use std::sync::Arc;
+
+    struct MiniSmiCodec;
+    impl ChemicalCodec for MiniSmiCodec {
+        fn descriptor(&self) -> CodecDescriptor {
+            CodecDescriptor {
+                format: ChemicalFormat::CxSmiles,
+                label: "Custom CXSMILES".to_owned(),
+                extension: "cxsmiles".to_owned(),
+                mime_type: "chemical/x-daylight-smiles".to_owned(),
+                capabilities: CodecCapabilities {
+                    can_decode: true,
+                    can_encode: false,
+                },
+            }
+        }
+
+        fn decode(&self, input: &str) -> Result<SceneSnapshot, CoreError> {
+            if input.trim() == "O" {
+                let mut s = SceneSnapshot::empty();
+                s.atoms = vec![AtomNode {
+                    id: AtomId(1),
+                    x: 150.0,
+                    y: 150.0,
+                    element: "O".to_owned(),
+                    label: Some("O".to_owned()),
+                    charge: 0,
+                    isotope: None,
+                    molecule_id: MoleculeId::new("mol-1"),
+                }];
+                Ok(s)
+            } else {
+                Err(CoreError::InvalidInput("unsupported".to_owned()))
+            }
+        }
+    }
+
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    let formats: Vec<ChemicalFormat> = drawer.codecs().iter().map(|c| c.format).collect();
+    assert_eq!(formats.len(), 6);
+    for expected in [
+        ChemicalFormat::SnapDrawV3,
+        ChemicalFormat::MolV2000,
+        ChemicalFormat::Sdf,
+        ChemicalFormat::Cdxml,
+        ChemicalFormat::Smiles,
+        ChemicalFormat::Svg,
+    ] {
+        assert!(formats.contains(&expected));
+    }
+
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 3, "x": 100.0, "y": 100.0 }))
+        .result
+        .unwrap();
+    let smiles = drawer
+        .export_format(ChemicalFormat::Smiles, EncodeOptions::default())
+        .unwrap();
+    assert_eq!(smiles, "CCCC");
+    let v3 = drawer
+        .export_format(ChemicalFormat::SnapDrawV3, EncodeOptions::default())
+        .unwrap();
+    assert!(v3.contains("\"version\""));
+    let svg = drawer
+        .export_format(ChemicalFormat::Svg, EncodeOptions::default())
+        .unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(drawer
+        .export_format(ChemicalFormat::Cdxml, EncodeOptions::default())
+        .unwrap()
+        .contains("<CDXML"));
+    assert!(drawer
+        .export_format(ChemicalFormat::MolV2000, EncodeOptions::default())
+        .unwrap()
+        .contains("V2000"));
+    assert!(drawer
+        .export_format(ChemicalFormat::Sdf, EncodeOptions::default())
+        .unwrap()
+        .contains("$$$$"));
+
+    drawer.register_codec(Arc::new(MiniSmiCodec));
+    assert_eq!(drawer.codecs().len(), 7);
+    drawer.import_format(ChemicalFormat::CxSmiles, "O").unwrap();
+    assert_eq!(drawer.scene().atoms.len(), 1);
+    assert_eq!(drawer.scene().atoms[0].element, "O");
+}
+
+#[test]
+fn wave7_decoders_clipboard_clean2d_stereo_zoom_and_help_commands() {
+    use snapdraw_core::codec::ChemicalFormat;
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // 1. Registered decoders advertise can_decode = true (except SVG vector output)
+    for desc in drawer.codecs() {
+        let expect_decode = !matches!(desc.format, ChemicalFormat::Svg);
+        assert_eq!(
+            desc.capabilities.can_decode, expect_decode,
+            "unexpected can_decode on {:?}",
+            desc.format
+        );
+    }
+    assert!(drawer.show_stereo_labels());
+    assert!(!drawer.show_role_badges()); // Standalone defaults role badges off
+    assert!(!drawer.help_open());
+
+    let nb_drawer = SnapChemDrawer::new(DrawerOptions {
+        mode: snapdraw_core::registries::AppMode::Notebook,
+        ..DrawerOptions::default()
+    });
+    assert!(nb_drawer.show_role_badges());
+    assert!(nb_drawer.show_stereo_labels());
+
+    // 2. SMILES -> MOL V2000 -> CDXML -> SDF round-trip & auto-import
+    let r_smi = drawer.execute_drawer_command(
+        "io.importSmiles",
+        json!({ "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C" }),
+    );
+    assert!(r_smi.ok);
+    assert_eq!(drawer.scene().atoms.len(), 14);
+    let mol_out = drawer.export_mol();
+    let cdxml_out = drawer.export_cdxml().unwrap();
+    let sdf_out = drawer.export_sdf();
+
+    // Auto-import CDXML (replaces when replace = true)
+    let (fmt_cdxml, cdxml_ids) = drawer.import_text_auto(&cdxml_out, None, true).unwrap();
+    assert_eq!(fmt_cdxml, ChemicalFormat::Cdxml);
+    assert_eq!(cdxml_ids.len(), 14);
+
+    // Auto-import MOL (merges side-by-side when replace = false)
+    let (fmt_mol, mol_ids) = drawer
+        .import_text_auto(&mol_out, Some("caffeine.mol"), false)
+        .unwrap();
+    assert_eq!(fmt_mol, ChemicalFormat::MolV2000);
+    assert_eq!(mol_ids.len(), 14);
+    assert_eq!(drawer.scene().atoms.len(), 28);
+
+    // Auto-import multi-record SDF (2 molecules = 28 atoms) replaces cleanly
+    let sdf_two = drawer.export_sdf();
+    let (fmt_sdf, sdf_ids) = drawer.import_text_auto(&sdf_two, None, true).unwrap();
+    assert_eq!(fmt_sdf, ChemicalFormat::Sdf);
+    assert_eq!(sdf_ids.len(), 28);
+    assert!(!sdf_out.is_empty());
+
+    // 3. Copy / Cut / Paste + Undo restoration
+    drawer.clear_canvas();
+    let (fmt_bz, bz_ids) = drawer.import_text_auto("c1ccccc1", None, true).unwrap();
+    assert_eq!(fmt_bz, ChemicalFormat::Smiles);
+    assert_eq!(bz_ids.len(), 6);
+
+    drawer.select_atoms(&bz_ids);
+    assert!(drawer.execute_drawer_command("edit.copy", json!({})).ok);
+    let paste_res = drawer.execute_drawer_command("edit.paste", json!({}));
+    assert!(paste_res.ok);
+    assert_eq!(drawer.scene().atoms.len(), 12);
+
+    // Select first benzene ring and Cut (1 undoable step), then Undo to restore it
+    drawer.select_atoms(&bz_ids);
+    assert!(drawer.execute_drawer_command("edit.cut", json!({})).ok);
+    assert_eq!(drawer.scene().atoms.len(), 6);
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().atoms.len(), 12);
+
+    // Keyboard Ctrl+C / Ctrl+X / Ctrl+V
+    drawer.select_atoms(&bz_ids);
+    assert!(drawer.handle_key_down("c", true, false, false));
+    assert!(drawer.handle_key_down("v", true, false, false));
+    assert_eq!(drawer.scene().atoms.len(), 18);
+
+    // 4. Clean 2D normalizes distorted fragment and Undo restores original coordinates
+    drawer.clear_canvas();
+    let _ = drawer.import_text_auto("c1ccccc1", None, true).unwrap();
+    let mut distorted = drawer.scene();
+    let orig_x0 = distorted.atoms[0].x;
+    distorted.atoms[0].x += 40.0;
+    distorted.atoms[1].y -= 25.0;
+    let distorted_json = snapdraw_core::model::scene_to_v3_json(&distorted).unwrap();
+    drawer.import_v3(&distorted_json).unwrap();
+    let clean_res = drawer.execute_drawer_command("transform.cleanup", json!({}));
+    assert!(clean_res.ok);
+    let cleaned_scene = drawer.scene();
+    for b in &cleaned_scene.bonds {
+        let a1 = cleaned_scene.atoms.iter().find(|a| a.id == b.a).unwrap();
+        let a2 = cleaned_scene.atoms.iter().find(|a| a.id == b.b).unwrap();
+        let len = (a1.x - a2.x).hypot(a1.y - a2.y);
+        assert!((len - 27.0).abs() < 1.5, "got cleaned len {len}");
+    }
+    assert!(drawer.undo());
+    assert!((drawer.scene().atoms[0].x - (orig_x0 + 40.0)).abs() < 1e-4);
+
+    // 5. Stereo perception & view.setStereoLabels + view.setRoleBadges + Zoom HUD + Help modal
+    drawer.clear_canvas();
+    let chiral_res =
+        drawer.execute_drawer_command("io.importSmiles", json!({ "smiles": "C/C=C/C" }));
+    assert!(chiral_res.ok);
+    assert!(drawer.show_stereo_labels());
+    let st_off = drawer.execute_drawer_command("view.setStereoLabels", json!({ "enabled": false }));
+    assert!(st_off.ok);
+    assert!(!drawer.show_stereo_labels());
+    let st_res = drawer.execute_drawer_command("view.setStereoLabels", json!({ "enabled": true }));
+    assert!(st_res.ok);
+    assert!(drawer.show_stereo_labels());
+    let anns = drawer.stereo_annotations();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].label, "(E)");
+
+    let rb_res = drawer.execute_drawer_command("view.setRoleBadges", json!({ "enabled": true }));
+    assert!(rb_res.ok);
+    assert!(drawer.show_role_badges());
+
+    assert_eq!(drawer.zoom_percent(), 100);
+    assert!(drawer.execute_drawer_command("view.zoomIn", json!({})).ok);
+    assert_eq!(drawer.zoom_percent(), 125);
+    assert!(drawer.execute_drawer_command("view.zoomOut", json!({})).ok);
+    assert_eq!(drawer.zoom_percent(), 100);
+    assert!(drawer.execute_drawer_command("view.zoomFit", json!({})).ok);
+    assert!(
+        drawer
+            .execute_drawer_command("view.zoomReset", json!({}))
+            .ok
+    );
+    assert_eq!(drawer.zoom_percent(), 100);
+
+    // Help modal `?` and `Escape`
+    assert!(drawer.handle_key_down("?", false, false, false));
+    assert!(drawer.help_open());
+    assert!(drawer.handle_key_down("Escape", false, false, false));
+    assert!(!drawer.help_open());
+    assert!(
+        drawer
+            .execute_drawer_command("overlay.toggleHelp", json!({ "open": true }))
+            .ok
+    );
+    assert!(drawer.help_open());
+}
+
+#[test]
+fn wave8_settings_counterions_arrow_limit_help_search_and_tour() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // 1. SnapChem 0.33.1 style defaults, clamping, and reset
+    let initial = drawer.execute_drawer_command("settings.get", json!({}));
+    assert!(initial.ok);
+    let style0 = &initial.result.as_ref().unwrap()["style"];
+    assert!((style0["atomFontSizePx"].as_f64().unwrap() - 15.6).abs() < 1e-6);
+    assert!((style0["labelClearancePx"].as_f64().unwrap() - 2.6).abs() < 1e-6);
+    assert_eq!(style0["labelWeight"].as_u64().unwrap(), 600);
+    assert!(style0["useCpkColors"].as_bool().unwrap());
+    assert!((style0["bondThicknessPx"].as_f64().unwrap() - 2.2).abs() < 1e-6);
+    assert!((style0["bondSpacingPx"].as_f64().unwrap() - 6.0).abs() < 1e-6);
+    assert!((style0["bondWedgePx"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+    assert!((style0["doubleBondShortening"].as_f64().unwrap() - 0.35).abs() < 1e-6);
+    assert!((style0["bondLengthPx"].as_f64().unwrap() - 27.0).abs() < 1e-6);
+    assert!((style0["arrowLengthPx"].as_f64().unwrap() - 65.0).abs() < 1e-6);
+    assert_eq!(style0["arrowHeadSize"].as_str().unwrap(), "small");
+
+    let updated = drawer.execute_drawer_command(
+        "settings.update",
+        json!({
+            "atomFontSizePx": 999.0,
+            "labelClearancePx": 3.4,
+            "bondLengthPx": 5.0,
+            "arrowLengthPx": 140.0,
+            "arrowHeadSize": "large",
+            "useCpkColors": false,
+        }),
+    );
+    assert!(updated.ok);
+    let st1 = &updated.result.as_ref().unwrap()["style"];
+    assert!((st1["atomFontSizePx"].as_f64().unwrap() - 24.0).abs() < 1e-6);
+    assert!((st1["labelClearancePx"].as_f64().unwrap() - 3.4).abs() < 1e-6);
+    assert!((st1["bondLengthPx"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+    assert!((st1["arrowLengthPx"].as_f64().unwrap() - 140.0).abs() < 1e-6);
+    assert_eq!(st1["arrowHeadSize"].as_str().unwrap(), "large");
+    assert!(!st1["useCpkColors"].as_bool().unwrap());
+    drawer.render_now();
+
+    let reset = drawer.execute_drawer_command("settings.reset", json!({}));
+    assert!(reset.ok);
+    let st_rst = &reset.result.as_ref().unwrap()["style"];
+    assert!((st_rst["atomFontSizePx"].as_f64().unwrap() - 15.6).abs() < 1e-6);
+    assert!((st_rst["bondLengthPx"].as_f64().unwrap() - 27.0).abs() < 1e-6);
+    assert!(st_rst["useCpkColors"].as_bool().unwrap());
+
+    // 2. Ionic counterion cycling on N atom + single Undo rollback
+    let chain = drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 1, "x": 150.0, "y": 150.0 }))
+        .result
+        .unwrap();
+    let atom_id = chain["createdAtomIds"][0].as_u64().unwrap();
+    assert!(drawer.apply_atom_label(AtomId(atom_id), "N").is_ok());
+    let before_count = drawer.scene().atoms.len();
+
+    let expected_cycle = [
+        ("Cl-", "Cl", -1_i64, 1_i32),
+        ("Br-", "Br", -1_i64, 1_i32),
+        ("I-", "I", -1_i64, 1_i32),
+        ("Li+", "Li", 1_i64, -1_i32),
+        ("Na+", "Na", 1_i64, -1_i32),
+        ("K+", "K", 1_i64, -1_i32),
+        ("Cl-", "Cl", -1_i64, 1_i32),
+    ];
+    for (exp_key, exp_sym, exp_charge, exp_parent_charge) in expected_cycle {
+        let cyc =
+            drawer.execute_drawer_command("atom.cycleCounterion", json!({ "atomId": atom_id }));
+        assert!(cyc.ok);
+        let res = cyc.result.unwrap();
+        assert_eq!(res["counterionKey"].as_str().unwrap(), exp_key);
+        assert_eq!(res["counterionSymbol"].as_str().unwrap(), exp_sym);
+        assert_eq!(res["counterionCharge"].as_i64().unwrap(), exp_charge);
+        assert_eq!(
+            res["parentCharge"].as_i64().unwrap(),
+            i64::from(exp_parent_charge)
+        );
+        assert_eq!(drawer.scene().atoms.len(), before_count + 1);
+    }
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().atoms.len(), before_count + 1);
+
+    // Clear and test single-step Undo removal of newly placed counterion
+    drawer.clear_canvas();
+    let chain2 = drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 1, "x": 180.0, "y": 160.0 }))
+        .result
+        .unwrap();
+    let n_id = chain2["createdAtomIds"][0].as_u64().unwrap();
+    drawer.apply_atom_label(AtomId(n_id), "N").unwrap();
+    assert_eq!(drawer.scene().atoms.len(), 2);
+    assert!(drawer.cycle_atom_counterion(AtomId(n_id)).is_ok());
+    assert_eq!(drawer.scene().atoms.len(), 3);
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().atoms.len(), 2);
+    let parent_after_undo = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| a.id == AtomId(n_id))
+        .unwrap()
+        .charge;
+    assert_eq!(parent_after_undo, 0);
+
+    // 3. Reaction arrow honors length setting and 1-arrow limit
+    drawer.execute_drawer_command("settings.update", json!({ "arrowLengthPx": 125.0 }));
+    let arr1 =
+        drawer.execute_drawer_command("arrow.insertDefault", json!({ "x": 250.0, "y": 160.0 }));
+    assert!(arr1.ok);
+    assert!(arr1.result.as_ref().unwrap()["createdArrowId"]
+        .as_str()
+        .is_some());
+    assert_eq!(drawer.scene().arrows.len(), 1);
+    assert!(((drawer.scene().arrows[0].x2 - drawer.scene().arrows[0].x1) - 125.0).abs() < 1e-6);
+
+    let arr2 =
+        drawer.execute_drawer_command("arrow.insertDefault", json!({ "x": 280.0, "y": 200.0 }));
+    assert!(arr2.ok);
+    assert!(arr2.result.as_ref().unwrap()["createdArrowId"].is_null());
+    assert_eq!(drawer.scene().arrows.len(), 1);
+
+    // Visual arrows are unlimited and co-exist with 1 reaction arrow cleanly
+    let vis1 = drawer.execute_drawer_command("arrow.addVisual", json!({ "x": 260.0, "y": 220.0 }));
+    let vis2 = drawer.execute_drawer_command("arrow.addVisual", json!({ "x": 260.0, "y": 260.0 }));
+    assert!(vis1.ok && vis2.ok);
+    assert_eq!(drawer.scene().arrows.len(), 3);
+    assert!(drawer.undo());
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().arrows.len(), 1);
+    assert!(drawer.undo());
+    assert!(drawer.scene().arrows.is_empty());
+
+    // 4. Styled text insertion honors EditorStyleSettings
+    drawer.execute_drawer_command(
+        "settings.update",
+        json!({
+            "textFontSizePx": 22.0,
+            "textFontFamily": "Georgia, serif",
+            "textColor": "#2563eb",
+        }),
+    );
+    let txt_res = drawer.execute_drawer_command(
+        "text.insertStyled",
+        json!({ "content": "Pd(PPh3)4, 80 C", "x": 240.0, "y": 120.0 }),
+    );
+    assert!(txt_res.ok);
+    let added_txt = &drawer.scene().texts[0];
+    assert_eq!(added_txt.font_size, Some(22.0));
+    assert_eq!(added_txt.font_family.as_deref(), Some("Georgia, serif"));
+    assert_eq!(added_txt.fill.as_deref(), Some("#2563eb"));
+
+    // 5. Searchable 6-category help
+    let all_cats = drawer.execute_drawer_command("help.search", json!({ "query": "" }));
+    assert_eq!(all_cats.result.unwrap()["count"].as_u64().unwrap(), 6);
+    let ion_cats = drawer.execute_drawer_command("help.search", json!({ "query": "counterion" }));
+    assert_eq!(ion_cats.result.unwrap()["count"].as_u64().unwrap(), 1);
+    let none_cats =
+        drawer.execute_drawer_command("help.search", json!({ "query": "zzzz-no-match" }));
+    assert_eq!(none_cats.result.unwrap()["count"].as_u64().unwrap(), 0);
+
+    // 6. 11-step Guided Tour FSM (starts closed, steps 1..11, prev, complete, reset)
+    assert!(!drawer.tour_json()["active"].as_bool().unwrap());
+    let t0 = drawer
+        .execute_drawer_command("tour.start", json!({}))
+        .result
+        .unwrap();
+    assert!(t0["active"].as_bool().unwrap());
+    assert_eq!(t0["stepNumber"].as_u64().unwrap(), 1);
+    assert_eq!(t0["totalSteps"].as_u64().unwrap(), 11);
+    let t1 = drawer
+        .execute_drawer_command("tour.next", json!({}))
+        .result
+        .unwrap();
+    assert_eq!(t1["stepNumber"].as_u64().unwrap(), 2);
+    let t_back = drawer
+        .execute_drawer_command("tour.prev", json!({}))
+        .result
+        .unwrap();
+    assert_eq!(t_back["stepNumber"].as_u64().unwrap(), 1);
+    for _ in 0..10 {
+        drawer.execute_drawer_command("tour.next", json!({}));
+    }
+    assert_eq!(drawer.tour_json()["stepNumber"].as_u64().unwrap(), 11);
+    let t_done = drawer
+        .execute_drawer_command("tour.next", json!({}))
+        .result
+        .unwrap();
+    assert!(!t_done["active"].as_bool().unwrap());
+    assert!(t_done["completed"].as_bool().unwrap());
+    let t_rst = drawer
+        .execute_drawer_command("tour.reset", json!({}))
+        .result
+        .unwrap();
+    assert_eq!(t_rst["stepNumber"].as_u64().unwrap(), 1);
+    assert!(!t_rst["completed"].as_bool().unwrap());
+}
+
+#[test]
+fn visual_rects_add_undo_redo_clear_and_snapshot_roundtrip() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // 1. Unselected draw.addRect places a 140x90 dashed rect at viewport center.
+    let res1 = drawer
+        .execute_drawer_command("draw.addRect", json!({}))
+        .result
+        .expect("draw.addRect should return result");
+    let rect1_id = res1["id"].as_str().expect("id string").to_owned();
+    assert_eq!(rect1_id, "rect-1");
+    assert_eq!(res1["rectCount"].as_u64(), Some(1));
+    assert_eq!(drawer.scene().rects.len(), 1);
+    assert!((drawer.scene().rects[0].width - 140.0).abs() < 1e-6);
+    assert!((drawer.scene().rects[0].height - 90.0).abs() < 1e-6);
+    assert!(drawer.scene().rects[0].dashed);
+
+    let snap1 = drawer.snapshot_json();
+    assert_eq!(snap1["rectCount"].as_u64(), Some(1));
+    assert_eq!(snap1["rects"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snap1["rects"][0]["id"].as_str(), Some("rect-1"));
+
+    // 2. Selected atoms draw.addRect uses selected bounding box + 18px padding.
+    drawer.execute_drawer_command("draw.chain", json!({ "length": 2, "x": 120.0, "y": 140.0 }));
+    let propane_ids: Vec<AtomId> = drawer.scene().atoms.iter().map(|a| a.id).collect();
+    assert_eq!(propane_ids.len(), 3);
+    let min_x = drawer
+        .scene()
+        .atoms
+        .iter()
+        .map(|a| a.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = drawer
+        .scene()
+        .atoms
+        .iter()
+        .map(|a| a.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = drawer
+        .scene()
+        .atoms
+        .iter()
+        .map(|a| a.y)
+        .fold(f64::INFINITY, f64::min);
+    let max_y = drawer
+        .scene()
+        .atoms
+        .iter()
+        .map(|a| a.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    drawer.select_atoms(&propane_ids);
+    let res2 = drawer
+        .execute_drawer_command("draw.addRect", json!({ "label": "Region A" }))
+        .result
+        .expect("second draw.addRect should return result");
+    assert_eq!(res2["id"].as_str(), Some("rect-2"));
+    assert_eq!(res2["rectCount"].as_u64(), Some(2));
+    let r2 = &drawer.scene().rects[1];
+    assert!((r2.x - (min_x - 18.0)).abs() < 1e-6);
+    assert!((r2.y - (min_y - 18.0)).abs() < 1e-6);
+    assert!((r2.width - (max_x - min_x + 36.0).max(36.0)).abs() < 1e-6);
+    assert!((r2.height - (max_y - min_y + 36.0).max(36.0)).abs() < 1e-6);
+    assert_eq!(r2.label.as_deref(), Some("Region A"));
+
+    // 3. Undo / Redo for draw.addRect
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().rects.len(), 1);
+    assert_eq!(drawer.snapshot_json()["rectCount"].as_u64(), Some(1));
+    assert!(drawer.redo());
+    assert_eq!(drawer.scene().rects.len(), 2);
+
+    // 4. V3 round-trip and backward-compatible snapshot/V3 JSON missing "rects"
+    let v3 = drawer.export_v3().expect("export_v3 with rects");
+    let reimported = SnapChemDrawer::new(DrawerOptions::default());
+    reimported.import_v3(&v3).expect("import_v3 with rects");
+    assert_eq!(reimported.scene().rects.len(), 2);
+    assert_eq!(
+        reimported.scene().rects[1].label.as_deref(),
+        Some("Region A")
+    );
+
+    let mut legacy_v3: serde_json::Value = serde_json::from_str(&v3).unwrap();
+    if let Some(obj) = legacy_v3.as_object_mut() {
+        obj.remove("rects");
+    }
+    let legacy_drawer = SnapChemDrawer::new(DrawerOptions::default());
+    legacy_drawer
+        .import_v3(&legacy_v3.to_string())
+        .expect("legacy V3 without rects must load");
+    assert!(legacy_drawer.scene().rects.is_empty());
+
+    let mut legacy_snap = serde_json::to_value(drawer.scene()).unwrap();
+    if let Some(obj) = legacy_snap.as_object_mut() {
+        obj.remove("rects");
+    }
+    let parsed_snap: snapdraw_core::model::SceneSnapshot =
+        serde_json::from_value(legacy_snap).expect("SceneSnapshot without rects must deserialize");
+    assert!(parsed_snap.rects.is_empty());
+
+    // 5. draw.clearRects clears in 1 undoable edit and Undo/Redo restores cleanly
+    let cleared = drawer
+        .execute_drawer_command("draw.clearRects", json!({}))
+        .result
+        .expect("draw.clearRects should return result");
+    assert_eq!(cleared["cleared"].as_u64(), Some(2));
+    assert_eq!(cleared["rectCount"].as_u64(), Some(0));
+    assert!(drawer.scene().rects.is_empty());
+    assert_eq!(drawer.snapshot_json()["rectCount"].as_u64(), Some(0));
+
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().rects.len(), 2);
+    assert!(drawer.redo());
+    assert!(drawer.scene().rects.is_empty());
+
+    // 6. clear_canvas clears rects as well and Undo restores them
+    drawer.undo();
+    assert_eq!(drawer.scene().rects.len(), 2);
+    drawer.clear_canvas();
+    assert!(drawer.scene().rects.is_empty());
+    assert!(drawer.undo());
+    assert_eq!(drawer.scene().rects.len(), 2);
+}
+
+#[test]
+fn search_substructure_matches_formula_name_smiles_and_updates_selection() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    let eth_res = drawer
+        .execute_drawer_command("io.importSmiles", json!({ "smiles": "CCO" }))
+        .result
+        .expect("import ethanol");
+    assert_eq!(eth_res["atomCount"].as_u64(), Some(3));
+    let benz_res = drawer
+        .execute_drawer_command("io.importSmiles", json!({ "smiles": "c1ccccc1" }))
+        .result
+        .expect("import benzene");
+    assert_eq!(benz_res["atomCount"].as_u64(), Some(6));
+
+    let snap = drawer.drawer_snapshot();
+    assert_eq!(snap.molecules.len(), 2);
+    let eth_mol = snap
+        .molecules
+        .iter()
+        .find(|m| m.formula == "C2H6O")
+        .expect("ethanol summary");
+    let benz_mol = snap
+        .molecules
+        .iter()
+        .find(|m| m.formula == "C6H6")
+        .expect("benzene summary");
+
+    // 1. Match by formula
+    let by_formula = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "C2H6O" }))
+        .result
+        .unwrap();
+    assert_eq!(by_formula["matchCount"].as_u64(), Some(1));
+    assert_eq!(by_formula["moleculeIds"], json!([eth_mol.id]));
+    assert_eq!(drawer.selected_atom_ids().len(), 3);
+
+    // 2. Match by case-insensitive & whitespace-normalized name
+    let by_name = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "  BeNzEnE  " }))
+        .result
+        .unwrap();
+    assert_eq!(by_name["matchCount"].as_u64(), Some(1));
+    assert_eq!(by_name["moleculeIds"], json!([benz_mol.id]));
+    assert_eq!(drawer.selected_atom_ids().len(), 6);
+
+    // 3. Match by SMILES / SMARTS
+    let by_smiles = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "CCO" }))
+        .result
+        .unwrap();
+    assert_eq!(by_smiles["matchCount"].as_u64(), Some(1));
+    assert_eq!(by_smiles["moleculeIds"], json!([eth_mol.id]));
+    assert_eq!(drawer.selected_atom_ids().len(), 3);
+
+    let by_smarts = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "c1ccccc1" }))
+        .result
+        .unwrap();
+    assert_eq!(by_smarts["matchCount"].as_u64(), Some(1));
+    assert_eq!(by_smarts["moleculeIds"], json!([benz_mol.id]));
+    assert_eq!(drawer.selected_atom_ids().len(), 6);
+
+    // 4. Single-element symbol match across molecules
+    let by_element = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "O" }))
+        .result
+        .unwrap();
+    assert_eq!(by_element["matchCount"].as_u64(), Some(1));
+    assert_eq!(by_element["moleculeIds"], json!([eth_mol.id]));
+    assert_eq!(drawer.selected_atom_ids().len(), 3);
+
+    let by_carbon = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "C" }))
+        .result
+        .unwrap();
+    assert_eq!(by_carbon["matchCount"].as_u64(), Some(2));
+    assert_eq!(drawer.selected_atom_ids().len(), 9);
+
+    // 5. Empty/whitespace query clears selection and returns 0 matches cleanly
+    let empty_res = drawer
+        .execute_drawer_command("search.substructure", json!({ "query": "   " }))
+        .result
+        .unwrap();
+    assert_eq!(empty_res["query"].as_str(), Some(""));
+    assert_eq!(empty_res["matchCount"].as_u64(), Some(0));
+    assert!(empty_res["moleculeIds"].as_array().unwrap().is_empty());
+    assert!(empty_res["atomIds"].as_array().unwrap().is_empty());
+    assert!(drawer.selected_atom_ids().is_empty());
+}

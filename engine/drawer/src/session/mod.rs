@@ -1,0 +1,768 @@
+//! Pure-Rust interactive editor session, pointer/keyboard state machine,
+//! undo/redo transactions, command execution, and AgentBridge DTOs.
+//!
+//! Zero `web-sys` or `wasm-bindgen` dependencies — fully testable natively via `cargo test`.
+
+mod annotations;
+mod commands;
+mod editing;
+mod keyboard;
+mod manifest;
+mod pointer;
+mod smarts;
+mod types;
+
+pub use types::{
+    BondStyleName, CameraState, DragGrowState, DrawerError, DrawerOptions, HoverSummary,
+    InteractionState, OverlayRequest, PointerKind, RotateSession, SelectionDragSession,
+    SelectionMode, StoichiometricFragmentSummary, TextDragSession,
+};
+
+use crate::export::{component_to_mol_block, register_drawer_codecs};
+use crate::help_tour::TourState;
+use crate::render_cache::{
+    build_render_cache_with_style, estimate_anchored_label_box, estimate_text_box_size,
+    EditorStyleSettings, PlacedAtomLabel, RenderCache,
+};
+use serde_json::{json, Value};
+use snapdraw_core::codec::CodecRegistry;
+use snapdraw_core::elements::is_element_symbol;
+use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondId, MoleculeId, Point, SceneSnapshot};
+use snapdraw_core::registries::{
+    AgentBounds, AgentEvent, AppMode, KeymapRegistry, OverlayId, OverlayRegistry, PanelRegistry,
+    ThemeRegistry,
+};
+use snapdraw_core::scene::{
+    compute_component_properties, connected_components, reconcile_fragment_ownership, DrawingTool,
+    HoverKind, HoverMode, HoverPlan, UndoHistory,
+};
+use snapdraw_web_ui::chem_naming::{analyze_molecule, AtomInput, BondInput, MoleculeAnalysis};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Complete pure-Rust chemical drawer state machine and coordinator.
+pub struct DrawerSession {
+    pub mode: AppMode,
+    pub scene: SceneSnapshot,
+    pub scene_revision: u64,
+    pub history: UndoHistory<SceneSnapshot>,
+    pub render_cache: Option<RenderCache>,
+    pub active_tool: String,
+    pub selection_mode: SelectionMode,
+    pub selected_atom_ids: BTreeSet<AtomId>,
+    pub selected_text_ids: BTreeSet<String>,
+    pub selection_version: u32,
+    pub hover: HoverPlan,
+    pub hovered_mol_id: Option<MoleculeId>,
+    pub hovered_text_id: Option<String>,
+    pub hidden_molecules: HashSet<String>,
+    pub last_pointer_world: Option<Point>,
+    pub shift_held: bool,
+    pub space_held: bool,
+    pub interaction: InteractionState,
+    pub has_dom_text_editor: bool,
+    pub active_editing_text_id: Option<String>,
+    pub custom_pivot: Option<Point>,
+    pub camera: CameraState,
+    pub theme_registry: ThemeRegistry,
+    pub panel_registry: PanelRegistry,
+    pub overlay_registry: OverlayRegistry,
+    pub keymap_registry: KeymapRegistry,
+    pub codec_registry: CodecRegistry,
+    pub bind_document_theme: bool,
+    pub fill_viewport: bool,
+    pub minimal: bool,
+    pub molecule_roles: BTreeMap<String, String>,
+    pub molecule_names: BTreeMap<String, MoleculeAnalysis>,
+    name_cache_by_molblock: HashMap<String, MoleculeAnalysis>,
+    pub clipboard: Option<SceneSnapshot>,
+    pub paste_count: u32,
+    pub show_stereo_labels: bool,
+    pub show_role_badges: bool,
+    pub help_open: bool,
+    pub style: EditorStyleSettings,
+    pub style_revision: u64,
+    pub settings_open: bool,
+    pub text_panel_open: bool,
+    pub help_query: String,
+    pub tour: TourState,
+    next_aux_seq: u64,
+    event_seq: u64,
+    event_log: Vec<AgentEvent>,
+    pub pending_scene_notify: bool,
+    pub pending_theme_notify: bool,
+    pending_events: Vec<AgentEvent>,
+    pub pending_overlay: OverlayRequest,
+}
+
+impl Default for DrawerSession {
+    fn default() -> Self {
+        Self::new(DrawerOptions::default())
+    }
+}
+
+impl DrawerSession {
+    /// Create a fresh standalone or embedded drawer session.
+    #[must_use]
+    pub fn new(options: DrawerOptions) -> Self {
+        let mut theme_registry = ThemeRegistry::new_default();
+        let _ = theme_registry.set_active(&options.initial_theme_id);
+
+        let panel_refs: Option<Vec<&str>> = options
+            .enabled_panels
+            .as_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
+        let panel_registry = PanelRegistry::create_default(options.mode, panel_refs.as_deref());
+        let overlay_registry = OverlayRegistry::create_default(options.enabled_overlays.as_deref());
+        let keymap_registry = KeymapRegistry::create_default();
+        let mut codec_registry = CodecRegistry::new_default();
+        register_drawer_codecs(&mut codec_registry);
+
+        let camera = CameraState {
+            width: options.initial_width.max(300.0),
+            height: options.initial_height.max(200.0),
+            ..CameraState::default()
+        };
+
+        let empty = SceneSnapshot::empty();
+        Self {
+            mode: options.mode,
+            scene: empty.clone(),
+            scene_revision: 1,
+            history: UndoHistory::new(empty),
+            render_cache: None,
+            active_tool: "single".to_owned(),
+            selection_mode: SelectionMode::Box,
+            selected_atom_ids: BTreeSet::new(),
+            selected_text_ids: BTreeSet::new(),
+            selection_version: 0,
+            hover: HoverPlan::empty(),
+            hovered_mol_id: None,
+            hovered_text_id: None,
+            hidden_molecules: HashSet::new(),
+            last_pointer_world: None,
+            shift_held: false,
+            space_held: false,
+            interaction: InteractionState::Idle,
+            has_dom_text_editor: false,
+            active_editing_text_id: None,
+            custom_pivot: None,
+            camera,
+            theme_registry,
+            panel_registry,
+            overlay_registry,
+            keymap_registry,
+            codec_registry,
+            bind_document_theme: options.bind_document_theme,
+            fill_viewport: options.fill_viewport,
+            minimal: options.minimal,
+            molecule_roles: BTreeMap::new(),
+            molecule_names: BTreeMap::new(),
+            name_cache_by_molblock: HashMap::new(),
+            clipboard: None,
+            paste_count: 0,
+            show_stereo_labels: true,
+            show_role_badges: options.mode == AppMode::Notebook,
+            help_open: false,
+            style: EditorStyleSettings::default(),
+            style_revision: 1,
+            settings_open: false,
+            text_panel_open: false,
+            help_query: String::new(),
+            tour: TourState::default(),
+            next_aux_seq: 1,
+            event_seq: 0,
+            event_log: Vec::new(),
+            pending_scene_notify: false,
+            pending_theme_notify: false,
+            pending_events: Vec::new(),
+            pending_overlay: OverlayRequest::None,
+        }
+    }
+
+    pub fn take_pending_events(&mut self) -> Vec<AgentEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    pub fn emit_event(&mut self, event_type: &str, detail: BTreeMap<String, Value>) {
+        self.event_seq = self.event_seq.saturating_add(1);
+        let ev = AgentEvent {
+            seq: self.event_seq,
+            event_type: event_type.to_owned(),
+            timestamp: self.event_seq,
+            detail,
+        };
+        self.event_log.push(ev.clone());
+        if self.event_log.len() > 200 {
+            let drain = self.event_log.len() - 200;
+            self.event_log.drain(0..drain);
+        }
+        self.pending_events.push(ev);
+    }
+
+    #[must_use]
+    pub fn event_log(&self, limit: usize) -> Vec<AgentEvent> {
+        let len = self.event_log.len();
+        let start = len.saturating_sub(limit);
+        self.event_log[start..].to_vec()
+    }
+
+    fn cache_revision_key(&self) -> u64 {
+        self.scene_revision
+            .wrapping_add(self.style_revision.rotate_left(32))
+    }
+
+    /// Ensure the cached [`RenderCache`] matches `self.scene_revision` and `self.style_revision`
+    /// using `measure_box` and `measure_text` callbacks.
+    pub fn ensure_render_cache_with_text(
+        &mut self,
+        measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
+        measure_text: impl FnMut(&str, f64, &str) -> (f64, f64),
+    ) -> &RenderCache {
+        let target_rev = self.cache_revision_key();
+        let stale = self
+            .render_cache
+            .as_ref()
+            .is_none_or(|c| c.revision != target_rev);
+        if stale {
+            self.render_cache = Some(build_render_cache_with_style(
+                &self.scene,
+                target_rev,
+                &self.style,
+                measure_box,
+                measure_text,
+            ));
+        }
+        self.render_cache.as_ref().expect("populated above")
+    }
+
+    /// Ensure the cached [`RenderCache`] matches `self.scene_revision` using `measure_box`.
+    pub fn ensure_render_cache_with(
+        &mut self,
+        measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
+    ) -> &RenderCache {
+        self.ensure_render_cache_with_text(measure_box, |content, font_size, _| {
+            estimate_text_box_size(content, font_size)
+        })
+    }
+
+    /// Ensure the cached [`RenderCache`] using pure-Rust fallback font metrics.
+    pub fn ensure_render_cache_headless(&mut self) -> &RenderCache {
+        let font_size = self.style.atom_font_size_px;
+        self.ensure_render_cache_with(move |el, text, charge, anchor_right| {
+            estimate_anchored_label_box(el, text, charge, anchor_right, font_size)
+        })
+    }
+
+    /// Return current clash-aware label telemetry for every rendered atom label.
+    #[must_use]
+    pub fn label_telemetry(&mut self) -> Vec<PlacedAtomLabel> {
+        let cache = self.ensure_render_cache_headless();
+        cache.formatted_labels.values().cloned().collect()
+    }
+
+    /// Recompute pure-Rust IUPAC names & SMILES via `snapchem-web-ui::chem_naming`.
+    pub fn refresh_compound_names(&mut self) {
+        let by_id: HashMap<AtomId, &AtomNode> =
+            self.scene.atoms.iter().map(|a| (a.id, a)).collect();
+        let mut next_names = BTreeMap::new();
+
+        for comp in connected_components(&self.scene) {
+            let Some(first) = comp.first().and_then(|id| by_id.get(id)) else {
+                continue;
+            };
+            let mol_id = first.molecule_id.0.clone();
+            let comp_atoms: Vec<&AtomNode> = comp
+                .iter()
+                .filter_map(|id| by_id.get(id))
+                .copied()
+                .collect();
+            let comp_set: HashSet<AtomId> = comp.iter().copied().collect();
+            let comp_bonds: Vec<&BondEdge> = self
+                .scene
+                .bonds
+                .iter()
+                .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
+                .collect();
+            let mol_block = component_to_mol_block(&comp_atoms, &comp_bonds);
+
+            let analysis = if let Some(cached) = self.name_cache_by_molblock.get(&mol_block) {
+                cached.clone()
+            } else {
+                let atom_inputs: Vec<AtomInput> = comp_atoms
+                    .iter()
+                    .map(|a| AtomInput {
+                        id: u32::try_from(a.id.0).unwrap_or(u32::MAX),
+                        element: a.element.clone(),
+                        charge: a.charge,
+                    })
+                    .collect();
+                let bond_inputs: Vec<BondInput> = comp_bonds
+                    .iter()
+                    .map(|b| BondInput {
+                        a: u32::try_from(b.a.0).unwrap_or(u32::MAX),
+                        b: u32::try_from(b.b.0).unwrap_or(u32::MAX),
+                        order: b.order.as_u8(),
+                    })
+                    .collect();
+                let res = analyze_molecule(atom_inputs, bond_inputs);
+                if !res.name.is_empty() {
+                    self.name_cache_by_molblock.insert(mol_block, res.clone());
+                }
+                res
+            };
+            next_names.insert(mol_id, analysis);
+        }
+
+        self.molecule_names = next_names;
+    }
+
+    fn prune_selection(&mut self) {
+        let valid: HashSet<AtomId> = self.scene.atoms.iter().map(|a| a.id).collect();
+        let before = self.selected_atom_ids.len();
+        self.selected_atom_ids.retain(|id| valid.contains(id));
+
+        let valid_texts: HashSet<&str> = self.scene.texts.iter().map(|t| t.id.as_str()).collect();
+        let before_texts = self.selected_text_ids.len();
+        self.selected_text_ids
+            .retain(|id| valid_texts.contains(id.as_str()));
+        if self
+            .hovered_text_id
+            .as_deref()
+            .is_some_and(|id| !valid_texts.contains(id))
+        {
+            self.hovered_text_id = None;
+        }
+        if self
+            .active_editing_text_id
+            .as_deref()
+            .is_some_and(|id| !valid_texts.contains(id))
+        {
+            self.active_editing_text_id = None;
+        }
+
+        if self.selected_atom_ids.len() != before || self.selected_text_ids.len() != before_texts {
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+    }
+
+    fn after_scene_change(&mut self, notify: bool) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.render_cache = None;
+        self.prune_selection();
+        self.refresh_compound_names();
+        if notify {
+            self.pending_scene_notify = true;
+        }
+    }
+
+    /// Execute an atomic scene mutation recorded as 1 entry on [`UndoHistory`].
+    pub fn commit_mutation<R>(&mut self, mutator: impl FnOnce(&mut SceneSnapshot) -> R) -> R {
+        let mut draft = self.scene.clone();
+        let out = mutator(&mut draft);
+        reconcile_fragment_ownership(&mut draft);
+        self.history.commit(draft.clone());
+        self.scene = draft;
+        self.after_scene_change(true);
+        out
+    }
+
+    /// Abort any active modal pointer/dial interaction and roll back uncommitted preview geometry.
+    pub fn cancel_interaction(&mut self) -> bool {
+        let prev = std::mem::take(&mut self.interaction);
+        match prev {
+            InteractionState::Idle => false,
+            InteractionState::Panning { .. }
+            | InteractionState::Marquee { .. }
+            | InteractionState::Lasso { .. }
+            | InteractionState::PendingTextCreate { .. } => true,
+            InteractionState::DragGrow(_) => {
+                self.hover = if let Some(p) = self.last_pointer_world {
+                    self.compute_hover_at(p.x, p.y)
+                } else {
+                    HoverPlan::empty()
+                };
+                true
+            }
+            InteractionState::SelectionDrag(sd) => {
+                if sd.moved {
+                    self.scene = self.history.current().clone();
+                    self.scene_revision = self.scene_revision.wrapping_add(1);
+                    self.render_cache = None;
+                }
+                true
+            }
+            InteractionState::TextDrag(td) => {
+                if td.moved {
+                    self.scene = self.history.current().clone();
+                    self.scene_revision = self.scene_revision.wrapping_add(1);
+                    self.render_cache = None;
+                }
+                true
+            }
+            InteractionState::Rotating(rot) => {
+                self.scene = rot.before;
+                self.scene_revision = self.scene_revision.wrapping_add(1);
+                self.render_cache = None;
+                true
+            }
+        }
+    }
+
+    /// Replace the scene without adding an undo step (e.g. notebook page switch or remote sync).
+    pub fn load_scene(&mut self, mut scene: SceneSnapshot, clear_history: bool, notify: bool) {
+        reconcile_fragment_ownership(&mut scene);
+        self.scene = scene.clone();
+        if clear_history {
+            self.history.reset(scene);
+        }
+        self.selected_atom_ids.clear();
+        self.selected_text_ids.clear();
+        self.selection_version = self.selection_version.wrapping_add(1);
+        self.interaction = InteractionState::Idle;
+        self.active_editing_text_id = None;
+        self.hovered_text_id = None;
+        self.hover = HoverPlan::empty();
+        self.after_scene_change(notify);
+    }
+
+    /// Undo the last atomic edit. Returns `true` if a step was undone.
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.history.undo().cloned() {
+            self.scene = prev;
+            self.interaction = InteractionState::Idle;
+            self.active_editing_text_id = None;
+            self.after_scene_change(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redo the last undone edit. Returns `true` if a step was redone.
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.history.redo().cloned() {
+            self.scene = next;
+            self.interaction = InteractionState::Idle;
+            self.active_editing_text_id = None;
+            self.after_scene_change(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Parse a tool string (matching `DrawingToolName` + `"select"`, `"lasso"`, `"pan"`, `"arrow"`, `"text"`).
+    pub fn set_tool(&mut self, tool: &str) -> Result<(), DrawerError> {
+        let trimmed = tool.trim();
+        let valid = matches!(
+            trimmed,
+            "single"
+                | "double"
+                | "mixed-double"
+                | "triple"
+                | "wedge"
+                | "dash"
+                | "ionic"
+                | "ring-3"
+                | "ring-4"
+                | "ring-5"
+                | "ring-6"
+                | "ring-7"
+                | "ring-8"
+                | "phenyl"
+                | "eraser"
+                | "charge-plus"
+                | "charge-minus"
+                | "select"
+                | "lasso"
+                | "pan"
+                | "arrow"
+                | "text"
+        ) || trimmed.strip_prefix("atom-").is_some_and(is_element_symbol);
+
+        if !valid {
+            return Err(DrawerError::UnknownTool(format!(
+                "Unsupported drawing tool \"{trimmed}\"."
+            )));
+        }
+
+        if trimmed == "select" {
+            self.selection_mode = SelectionMode::Box;
+        } else if trimmed == "lasso" {
+            self.selection_mode = SelectionMode::Lasso;
+        }
+        self.active_tool = trimmed.to_owned();
+        self.hover = HoverPlan::empty();
+        self.cancel_interaction();
+        Ok(())
+    }
+
+    /// Convert active tool string to [`snapdraw_core::DrawingTool`] when applicable.
+    #[must_use]
+    pub fn core_drawing_tool(&self) -> Option<DrawingTool> {
+        match self.active_tool.as_str() {
+            "single" | "ionic" => Some(DrawingTool::SingleBond),
+            "double" => Some(DrawingTool::DoubleBond),
+            "triple" => Some(DrawingTool::TripleBond),
+            "wedge" => Some(DrawingTool::WedgeBond),
+            "dash" => Some(DrawingTool::DashBond),
+            "mixed-double" => Some(DrawingTool::RacemicBond),
+            "ring-3" => Some(DrawingTool::Ring {
+                sides: 3,
+                aromatic: false,
+            }),
+            "ring-4" => Some(DrawingTool::Ring {
+                sides: 4,
+                aromatic: false,
+            }),
+            "ring-5" => Some(DrawingTool::Ring {
+                sides: 5,
+                aromatic: false,
+            }),
+            "ring-6" => Some(DrawingTool::Ring {
+                sides: 6,
+                aromatic: false,
+            }),
+            "ring-7" => Some(DrawingTool::Ring {
+                sides: 7,
+                aromatic: false,
+            }),
+            "ring-8" => Some(DrawingTool::Ring {
+                sides: 8,
+                aromatic: false,
+            }),
+            "phenyl" => Some(DrawingTool::Ring {
+                sides: 6,
+                aromatic: true,
+            }),
+            "eraser" => Some(DrawingTool::Eraser),
+            "select" => Some(DrawingTool::Select),
+            "lasso" => Some(DrawingTool::Lasso),
+            "pan" => Some(DrawingTool::Pan),
+            "arrow" => Some(DrawingTool::Arrow),
+            "text" => Some(DrawingTool::Text),
+            other => other
+                .strip_prefix("atom-")
+                .filter(|sym| is_element_symbol(sym))
+                .map(|sym| DrawingTool::Element(sym.to_owned())),
+        }
+    }
+
+    fn is_bond_tool(&self) -> bool {
+        matches!(
+            self.active_tool.as_str(),
+            "single" | "double" | "triple" | "wedge" | "dash" | "mixed-double" | "ionic"
+        )
+    }
+
+    fn ring_spec(&self) -> Option<(u8, bool)> {
+        match self.active_tool.as_str() {
+            "ring-3" => Some((3, false)),
+            "ring-4" => Some((4, false)),
+            "ring-5" => Some((5, false)),
+            "ring-6" => Some((6, false)),
+            "ring-7" => Some((7, false)),
+            "ring-8" => Some((8, false)),
+            "phenyl" => Some((6, true)),
+            _ => None,
+        }
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.camera
+            .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, 1.25);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.camera
+            .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, 0.8);
+    }
+
+    pub fn zoom_reset(&mut self) {
+        self.camera.reset();
+    }
+
+    #[must_use]
+    pub fn zoom_percent(&self) -> i32 {
+        (self.camera.scale * 100.0).round() as i32
+    }
+
+    pub fn set_show_stereo_labels(&mut self, show: bool) {
+        self.show_stereo_labels = show;
+    }
+
+    pub fn set_show_role_badges(&mut self, show: bool) {
+        self.show_role_badges = show;
+    }
+
+    pub fn set_help_open(&mut self, open: bool) {
+        self.help_open = open;
+    }
+
+    pub fn set_settings_open(&mut self, open: bool) {
+        self.settings_open = open;
+        if open {
+            self.text_panel_open = false;
+        }
+    }
+
+    pub fn set_text_panel_open(&mut self, open: bool) {
+        self.text_panel_open = open;
+        if open {
+            self.settings_open = false;
+        }
+    }
+
+    pub fn set_help_query(&mut self, query: &str) {
+        self.help_query = query.to_owned();
+    }
+
+    #[must_use]
+    pub fn effective_bond_length(&self) -> f64 {
+        self.style.bond_length_px
+    }
+
+    pub fn update_style(&mut self, patch: &Value) {
+        self.style.patch_from_json(patch);
+        if let Some(show_stereo) = patch.get("showStereoLabels").and_then(Value::as_bool) {
+            self.show_stereo_labels = show_stereo;
+        }
+        if let Some(show_roles) = patch.get("showRoleBadges").and_then(Value::as_bool) {
+            self.show_role_badges = show_roles;
+        }
+        self.style_revision = self.style_revision.wrapping_add(1);
+        self.render_cache = None;
+        self.emit_event(
+            "settings.updated",
+            BTreeMap::from([("style".to_owned(), json!(self.style))]),
+        );
+    }
+
+    pub fn reset_style(&mut self) {
+        self.style = EditorStyleSettings::default();
+        self.style_revision = self.style_revision.wrapping_add(1);
+        self.render_cache = None;
+        self.emit_event(
+            "settings.reset",
+            BTreeMap::from([("style".to_owned(), json!(self.style))]),
+        );
+    }
+
+    #[must_use]
+    pub fn hover_summary(&self) -> HoverSummary {
+        let kind = match self.hover.kind {
+            HoverKind::None => "none",
+            HoverKind::Bond => "bond",
+            HoverKind::Ring => "ring",
+            HoverKind::Atom => "atom",
+            HoverKind::Eraser => "eraser",
+        };
+        let mode = match self.hover.mode {
+            HoverMode::None => "none",
+            HoverMode::Blank => "blank",
+            HoverMode::Spiro => "spiro",
+            HoverMode::Fused => "fused",
+            HoverMode::Extend => "extend",
+            HoverMode::Cycle => "cycle",
+            HoverMode::EraseAtom => "eraseAtom",
+            HoverMode::EraseBond => "eraseBond",
+            HoverMode::SetElement => "setElement",
+        };
+        HoverSummary {
+            kind,
+            mode,
+            target_atom_id: self.hover.target_atom_id.map(|id| id.0),
+            target_bond_id: self.hover.target_bond_id.map(|id| id.0),
+            segment_count: self.hover.segments.len(),
+        }
+    }
+
+    /// Return structured fragment summaries (for ReagentTable / Stoichiometry / AgentSnapshot).
+    #[must_use]
+    pub fn fragment_summaries(&self) -> Vec<StoichiometricFragmentSummary> {
+        let by_id: HashMap<AtomId, &AtomNode> =
+            self.scene.atoms.iter().map(|a| (a.id, a)).collect();
+        let mut out = Vec::new();
+        for comp in connected_components(&self.scene) {
+            let Some(first) = comp.first().and_then(|id| by_id.get(id)) else {
+                continue;
+            };
+            let mol_id = first.molecule_id.clone();
+            let props = compute_component_properties(&self.scene, &comp);
+            let comp_set: HashSet<AtomId> = comp.iter().copied().collect();
+            let bond_ids: Vec<BondId> = self
+                .scene
+                .bonds
+                .iter()
+                .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
+                .map(|b| b.id)
+                .collect();
+
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for aid in &comp {
+                if let Some(a) = by_id.get(aid) {
+                    min_x = min_x.min(a.x);
+                    min_y = min_y.min(a.y);
+                    max_x = max_x.max(a.x);
+                    max_y = max_y.max(a.y);
+                }
+            }
+            let cached = self.molecule_names.get(&mol_id.0);
+            let name = cached
+                .map(|c| c.name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&props.formula)
+                .to_owned();
+            let smiles = cached.map(|c| c.smiles.clone()).unwrap_or_default();
+            let safety = self.molecule_safety_for(
+                &mol_id.0,
+                Some(&smiles),
+                Some(&props.formula),
+                Some(&name),
+            );
+
+            out.push(StoichiometricFragmentSummary {
+                id: mol_id,
+                name,
+                formula: props.formula,
+                molecular_weight: (props.molecular_weight > 0.0)
+                    .then_some((props.molecular_weight * 1000.0).round() / 1000.0),
+                exact_mass: (props.exact_mass > 0.0)
+                    .then_some((props.exact_mass * 1000.0).round() / 1000.0),
+                smiles,
+                atom_ids: comp,
+                bond_ids,
+                bounds: AgentBounds {
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
+                },
+                ghs_labels: safety.ghs_labels,
+                h_codes: safety.h_codes,
+                ghs_signal_word: safety.signal_word,
+            });
+        }
+        out
+    }
+
+    pub fn close_all_overlays(&mut self) {
+        self.overlay_registry
+            .set_open(OverlayId::ContextMenu, false);
+        self.overlay_registry
+            .set_open(OverlayId::ElementPicker, false);
+        self.overlay_registry
+            .set_open(OverlayId::RingTemplatePicker, false);
+        self.help_open = false;
+        self.settings_open = false;
+        self.text_panel_open = false;
+        self.active_editing_text_id = None;
+        if matches!(self.interaction, InteractionState::PendingTextCreate { .. }) {
+            self.interaction = InteractionState::Idle;
+        }
+        self.pending_overlay = OverlayRequest::CloseAll;
+    }
+}

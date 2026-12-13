@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "engine/bond-geometry",
+    "engine/rotation-gesture",
+    "engine/chem-core",
+    "engine/web-ui",
+    "engine/ui-primitives",
+    "engine/drawer",
+    "engine/wasm-app",
+]
+exclude = [
+    "scripts/wasm-bindings",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

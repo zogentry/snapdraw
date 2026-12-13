@@ -1,0 +1,18 @@
+{
+  "name": "snapdraw",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "preview": "node scripts/serve.mjs",
+    "lint:rust": "node scripts/rust.mjs --lint",
+    "test:rust": "node scripts/rust.mjs --test",
+    "test:e2e": "node tests/drawer-e2e.mjs && node tests/atom-label-spatial-e2e.mjs",
+    "test": "npm run lint:rust && npm run test:rust && npm run build && npm run test:e2e"
+  },
+  "devDependencies": {
+    "esbuild": "0.14.47",
+    "playwright": "1.57.0"
+  }
+}

@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const html = await readFile(join(root, 'dist/index.html'), 'utf8');
+
+const server = http.createServer((req, res) => {
+  const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (pathname === '/' || pathname === '/index.html') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(html);
+    return;
+  }
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204).end();
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const origin = `http://127.0.0.1:${port}`;
+
+const browser = await chromium
+  .launch({ headless: true })
+  .catch(() => chromium.launch({ channel: 'chrome', headless: true }));
+
+const pageErrors = [];
+const consoleErrors = [];
+const failedRequests = [];
+const externalRequests = [];
+
+try {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, acceptDownloads: true });
+  const page = await context.newPage();
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('requestfailed', req => failedRequests.push(`${req.url()} (${req.failure()?.errorText || 'failed'})`));
+  page.on('request', req => {
+    const url = req.url();
+    if (!url.startsWith(origin) && !url.startsWith('data:') && !url.startsWith('blob:')) {
+      externalRequests.push(url);
+    }
+  });
+
+  // 1. Default boot loads built-in Caffeine example cleanly
+  await page.goto(`${origin}/index.html`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
+  const defaultSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(defaultSnap.atoms.length >= 10, `expected default caffeine example atoms, got ${defaultSnap.atoms.length}`);
+
+  // 2. `?blank=1` starts completely empty
+  await page.goto(`${origin}/index.html?blank=1`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
+  const blankSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(blankSnap.atoms.length, 0, 'expected blank=1 to start with zero atoms');
+
+  // 3. Mouse hover + single-bond drawing + ring vertex share + ring bond fusion + undo/redo
+  const canvasBox = await page.locator('[data-testid="rust-canvas-stage"] canvas').first().boundingBox();
+  assert.ok(canvasBox && canvasBox.width > 300 && canvasBox.height > 250, 'canvas stage must be sized');
+
+  // Switch to 6-membered ring tool, hover preview, click blank stage -> 6 atoms, 6 bonds
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.move(canvasBox.x + 280, canvasBox.y + 240);
+  const hoverBlank = await page.evaluate(() => window.snapdraw.hover());
+  assert.ok(hoverBlank && hoverBlank.segmentCount === 6, `expected 6 preview segments on cyclohexane hover, got ${JSON.stringify(hoverBlank)}`);
+
+  await page.mouse.click(canvasBox.x + 280, canvasBox.y + 240);
+  const afterRing1 = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterRing1.atoms.length, 6, 'first ring click creates 6 atoms');
+  assert.equal(afterRing1.bonds.length, 6, 'first ring click creates 6 bonds');
+
+  // Plain vertex click on an existing atom shares 1 atom (6 + 5 = 11 atoms, 12 bonds)
+  const vertexPt = afterRing1.atoms[0];
+  await page.mouse.move(vertexPt.screenX, vertexPt.screenY);
+  await page.mouse.click(vertexPt.screenX, vertexPt.screenY);
+  const afterSpiro = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterSpiro.atoms.length, 11, `expected spiro vertex share (11 atoms), got ${afterSpiro.atoms.length}`);
+  assert.equal(afterSpiro.bonds.length, 12, `expected 12 bonds after spiro placement, got ${afterSpiro.bonds.length}`);
+
+  // Bond-center click fuses a 6-ring along shared bond (11 + 4 = 15 atoms, 12 + 5 = 17 bonds)
+  const bondMidPt = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    // Find a bond on the first ring away from the spiro atom
+    const b = s.bonds.find(edge => edge.a !== s.atoms[0].id && edge.b !== s.atoms[0].id);
+    const a1 = s.atoms.find(a => a.id === b.a);
+    const a2 = s.atoms.find(a => a.id === b.b);
+    return { x: 0.5 * (a1.screenX + a2.screenX), y: 0.5 * (a1.screenY + a2.screenY) };
+  });
+  await page.mouse.move(bondMidPt.x, bondMidPt.y);
+  await page.mouse.click(bondMidPt.x, bondMidPt.y);
+  const afterFused = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterFused.atoms.length, 15, `expected bond-center ring fusion (15 atoms), got ${afterFused.atoms.length}`);
+  assert.equal(afterFused.bonds.length, 17, `expected 17 bonds after bond fusion, got ${afterFused.bonds.length}`);
+
+  // Undo twice (back to 6 atoms), then redo once (11 atoms)
+  const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 11);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 6);
+  await page.keyboard.press(`${mod}+Shift+Z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 11);
+
+  // 4. Selection, 15-degree rotation & flip transform preserve bond connectivity
+  const xformRes = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const ids = s.atoms.map(a => a.id);
+    const r0 = window.snapdraw.execute('selection.set', { atomIds: ids });
+    const r1 = window.snapdraw.execute('transform.rotate', { degrees: 15 });
+    const r2 = window.snapdraw.execute('transform.flip', { axis: 'horizontal' });
+    return [r0.ok, r1.ok, r2.ok];
+  });
+  assert.deepEqual(xformRes, [true, true, true]);
+  const afterXform = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterXform.atoms.length, 11);
+  assert.equal(afterXform.bonds.length, 12);
+
+  // 5. Examples dropdown switches to Aspirin and updates scene
+  await page.getByTestId('snapdraw-examples').selectOption('aspirin');
+  const aspirinSmiles = await page.evaluate(() => window.snapdraw.exportSmiles());
+  assert.ok(aspirinSmiles.includes('C(=O)') || aspirinSmiles.includes('O=C'), `unexpected aspirin SMILES: ${aspirinSmiles}`);
+
+  // 6. Theme selector cycles light -> dark -> mocha -> nord cleanly
+  for (const themeId of ['dark', 'mocha', 'nord', 'light']) {
+    await page.getByTestId('snapdraw-theme-select').selectOption(themeId);
+    const applied = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    assert.equal(applied, themeId, `expected data-theme=${themeId}`);
+  }
+
+  // 7. Export API & Save `.snapdraw` download
+  const [svg, mol, v3] = await page.evaluate(() => [
+    window.snapdraw.exportSvg(),
+    window.snapdraw.exportMol(),
+    window.snapdraw.exportV3(),
+  ]);
+  assert.ok(svg.includes('<svg') && svg.includes('</svg>'), 'valid SVG expected');
+  assert.ok(mol.includes('M  END'), 'valid MOL block expected');
+  assert.ok(JSON.parse(v3).molecules.length >= 1, 'valid V3 JSON expected');
+
+  const downloadPromise = page.waitForEvent('download');
+  await page.getByTestId('snapdraw-save-btn').click();
+  const download = await downloadPromise;
+  assert.equal(download.suggestedFilename(), 'snapdraw-scene.snapdraw');
+
+  // 8. localStorage persistence across reload (without ?blank=1)
+  await page.goto(`${origin}/index.html`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
+  const reloadedSmiles = await page.evaluate(() => window.snapdraw.exportSmiles());
+  assert.equal(reloadedSmiles, aspirinSmiles, 'localStorage should persist last scene across reload');
+
+  // 9. Open Help modal & verify standalone copy (no notebook/cloud sync copy)
+  await page.getByTestId('drawer-help-btn').click();
+  await page.getByTestId('drawer-help-modal').waitFor({ state: 'visible', timeout: 5000 });
+  const helpText = await page.getByTestId('drawer-help-modal').innerText();
+  assert.ok(helpText.includes('SnapDraw Help'), 'help modal should title SnapDraw Help');
+  assert.ok(!/notebook|cloud sync|contact support/i.test(helpText), `help text must stay standalone: ${helpText}`);
+
+  assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
+  assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
+  assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
+  assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, rings, transforms, exports, themes, persistence & hygiene checks green');
+} finally {
+  await browser.close();
+  server.close();
+}

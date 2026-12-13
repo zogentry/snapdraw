@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust Clippy & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy native + wasm32
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown --lib -- -D warnings
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace
+
+  web-build-e2e:
+    name: WASM Bundle & Playwright E2E
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install Binaryen wasm-opt
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Install Node dependencies & Playwright Chromium
+        run: |
+          npm ci
+          npx playwright install chromium
+      - name: Build single-file dist/index.html
+        run: npm run build
+      - name: Run Playwright browser E2E suite
+        run: npm run test:e2e

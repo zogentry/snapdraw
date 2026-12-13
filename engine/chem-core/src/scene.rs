@@ -1,0 +1,1791 @@
+//! Pure-Rust molecular geometry, hit-testing, ring placement, drag-grow & hover
+//! planners, transforms, larger-fragment split/merge ownership, formula/MW/exact-mass
+//! calculation, and atomic undo/redo history.
+
+use crate::abbreviations::expand_label_composition;
+use crate::elements::{element_by_symbol, implicit_hydrogens, ELECTRON_MASS};
+use crate::model::{
+    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, MoleculeId, Point,
+    SceneSnapshot,
+};
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::f64::consts::PI;
+
+/// Default single bond length in world pixels (SnapChem 0.33.1 Theme.ts).
+pub const DEFAULT_BOND_LENGTH: f64 = 27.0;
+/// Atom hit radius in world pixels.
+pub const HIT_ATOM_RADIUS: f64 = 10.0;
+/// Bond hit distance threshold in world pixels.
+pub const HIT_BOND_DISTANCE: f64 = 8.0;
+
+// ---------- Hit Testing & Geometry ----------
+
+/// Shortest Euclidean distance from point `(px, py)` to segment `(x1, y1)-(x2, y2)`.
+#[must_use]
+pub fn dist_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 1e-8 {
+        return (px - x1).hypot(py - y1);
+    }
+    let t = (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0);
+    (px - (x1 + t * dx)).hypot(py - (y1 + t * dy))
+}
+
+/// Find the closest atom within [`HIT_ATOM_RADIUS`] of world coordinates `(wx, wy)`.
+#[must_use]
+pub fn hit_atom(scene: &SceneSnapshot, wx: f64, wy: f64) -> Option<&AtomNode> {
+    hit_atom_within(scene, wx, wy, HIT_ATOM_RADIUS)
+}
+
+/// Find the closest atom within `radius` world pixels of `(wx, wy)`.
+#[must_use]
+pub fn hit_atom_within(scene: &SceneSnapshot, wx: f64, wy: f64, radius: f64) -> Option<&AtomNode> {
+    let mut best: Option<&AtomNode> = None;
+    let mut best_dist = radius;
+    for atom in &scene.atoms {
+        let d = (atom.x - wx).hypot(atom.y - wy);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(atom);
+        }
+    }
+    best
+}
+
+/// Find the closest bond within [`HIT_BOND_DISTANCE`] of world coordinates `(wx, wy)`.
+#[must_use]
+pub fn hit_bond(scene: &SceneSnapshot, wx: f64, wy: f64) -> Option<&BondEdge> {
+    hit_bond_within(scene, wx, wy, HIT_BOND_DISTANCE)
+}
+
+/// Find the closest bond within `max_distance` world pixels of `(wx, wy)`.
+#[must_use]
+pub fn hit_bond_within(
+    scene: &SceneSnapshot,
+    wx: f64,
+    wy: f64,
+    max_distance: f64,
+) -> Option<&BondEdge> {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let mut best: Option<&BondEdge> = None;
+    let mut best_dist = max_distance;
+    for bond in &scene.bonds {
+        let (Some(a1), Some(a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
+            continue;
+        };
+        let d = dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(bond);
+        }
+    }
+    best
+}
+
+/// Compute the optimal extension angle (radians) from `atom_id` bisecting the largest
+/// open angular gap among incident bonds (matching `src/rust-app.ts`).
+#[must_use]
+pub fn optimal_extension_angle(scene: &SceneSnapshot, atom_id: AtomId) -> f64 {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let Some(atom) = by_id.get(&atom_id) else {
+        return -PI / 6.0;
+    };
+    let mut angles = Vec::new();
+    for bond in &scene.bonds {
+        let other = if bond.a == atom_id {
+            by_id.get(&bond.b)
+        } else if bond.b == atom_id {
+            by_id.get(&bond.a)
+        } else {
+            None
+        };
+        if let Some(o) = other {
+            angles.push((o.y - atom.y).atan2(o.x - atom.x));
+        }
+    }
+    match angles.len() {
+        0 => -PI / 6.0,
+        1 => angles[0] + 2.0 * PI / 3.0,
+        _ => {
+            angles.sort_by(f64::total_cmp);
+            let mut best_gap = -1.0;
+            let mut best_mid = 0.0;
+            for i in 0..angles.len() {
+                let cur = angles[i];
+                let next = if i + 1 < angles.len() {
+                    angles[i + 1]
+                } else {
+                    angles[0] + 2.0 * PI
+                };
+                let gap = next - cur;
+                if gap > best_gap {
+                    best_gap = gap;
+                    best_mid = cur + gap / 2.0;
+                }
+            }
+            best_mid
+        }
+    }
+}
+
+// ---------- Regular Polygon & Ring Placement ----------
+
+/// Vertices of a regular `sides`-gon centered at `(cx, cy)` with edge length `bond_length`.
+#[must_use]
+pub fn regular_polygon_blank(cx: f64, cy: f64, sides: usize, bond_length: f64) -> Vec<Point> {
+    if sides < 3 {
+        return Vec::new();
+    }
+    let r = bond_length / (2.0 * (PI / sides as f64).sin());
+    (0..sides)
+        .map(|i| {
+            let a = -PI / 2.0 + (i as f64 * 2.0 * PI) / sides as f64;
+            Point::new(cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+/// Return the `(sides - 1)` new vertices for a spiro ring sharing `anchor`, extending
+/// outward along `dir_angle` in cyclic order.
+#[must_use]
+pub fn spiro_polygon_points(
+    anchor: Point,
+    sides: usize,
+    dir_angle: f64,
+    bond_length: f64,
+) -> Vec<Point> {
+    if sides < 3 {
+        return Vec::new();
+    }
+    let r = bond_length / (2.0 * (PI / sides as f64).sin());
+    let cx = anchor.x + r * dir_angle.cos();
+    let cy = anchor.y + r * dir_angle.sin();
+    let start_angle = (anchor.y - cy).atan2(anchor.x - cx);
+    (1..sides)
+        .map(|i| {
+            let a = start_angle + (i as f64 * 2.0 * PI) / sides as f64;
+            Point::new(cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+/// Return the `(sides - 2)` new vertices for a ring fused along edge `(a1, a2)`,
+/// placed on the side toward `(cursor_x, cursor_y)`.
+#[must_use]
+pub fn fused_polygon_points(
+    a1: Point,
+    a2: Point,
+    sides: usize,
+    cursor_x: f64,
+    cursor_y: f64,
+    fallback_bond_length: f64,
+) -> Vec<Point> {
+    if sides < 3 {
+        return Vec::new();
+    }
+    let dx = a2.x - a1.x;
+    let dy = a2.y - a1.y;
+    let raw_len = dx.hypot(dy);
+    let edge_len = if raw_len > 1e-6 {
+        raw_len
+    } else {
+        fallback_bond_length
+    };
+    let mid_x = (a1.x + a2.x) / 2.0;
+    let mid_y = (a1.y + a2.y) / 2.0;
+    let apothem = edge_len / (2.0 * (PI / sides as f64).tan());
+    let mut nx = -dy / edge_len;
+    let mut ny = dx / edge_len;
+    if (cursor_x - mid_x) * nx + (cursor_y - mid_y) * ny < 0.0 {
+        nx = -nx;
+        ny = -ny;
+    }
+    let cx = mid_x + nx * apothem;
+    let cy = mid_y + ny * apothem;
+    let r = (a1.x - cx).hypot(a1.y - cy);
+    let ang1 = (a1.y - cy).atan2(a1.x - cx);
+    let ang2 = (a2.y - cy).atan2(a2.x - cx);
+    let mut diff = ang2 - ang1;
+    while diff > PI {
+        diff -= 2.0 * PI;
+    }
+    while diff < -PI {
+        diff += 2.0 * PI;
+    }
+    let step = if diff > 0.0 {
+        2.0 * PI / sides as f64
+    } else {
+        -2.0 * PI / sides as f64
+    };
+    (1..=sides - 2)
+        .map(|i| {
+            let a = ang2 + (i as f64) * step;
+            Point::new(cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+fn validate_ring_sides(sides: usize) -> Result<(), CoreError> {
+    if !(3..=8).contains(&sides) {
+        return Err(CoreError::InvalidRange(format!(
+            "Ring size must be 3..=8, got {sides}."
+        )));
+    }
+    Ok(())
+}
+
+/// Place a standalone ring on blank canvas, returning the newly created atom IDs.
+pub fn place_ring_blank(
+    scene: &mut SceneSnapshot,
+    cx: f64,
+    cy: f64,
+    sides: usize,
+    aromatic: bool,
+    bond_length: f64,
+) -> Result<Vec<AtomId>, CoreError> {
+    validate_ring_sides(sides)?;
+    let pts = regular_polygon_blank(cx, cy, sides, bond_length);
+    let mol_id = scene.allocate_molecule_id();
+    let mut ring_ids = Vec::with_capacity(sides);
+    for p in pts {
+        let id = scene.allocate_atom_id();
+        scene
+            .atoms
+            .push(AtomNode::carbon(id, p.x, p.y, mol_id.clone()));
+        ring_ids.push(id);
+    }
+    for i in 0..sides {
+        let order = if aromatic && i % 2 == 0 {
+            BondOrder::Double
+        } else {
+            BondOrder::Single
+        };
+        let bid = scene.allocate_bond_id();
+        scene.bonds.push(BondEdge::new(
+            bid,
+            ring_ids[i],
+            ring_ids[(i + 1) % sides],
+            order,
+            BondStereo::None,
+            None,
+        ));
+    }
+    Ok(ring_ids)
+}
+
+/// Place a spiro ring sharing `anchor_id` (adds `sides - 1` atoms and `sides` bonds).
+pub fn place_ring_spiro(
+    scene: &mut SceneSnapshot,
+    anchor_id: AtomId,
+    sides: usize,
+    aromatic: bool,
+    dir_angle: Option<f64>,
+    bond_length: f64,
+) -> Result<Vec<AtomId>, CoreError> {
+    validate_ring_sides(sides)?;
+    let anchor = scene
+        .atoms
+        .iter()
+        .find(|a| a.id == anchor_id)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("Anchor atom {anchor_id} not found.")))?;
+    let dir = dir_angle.unwrap_or_else(|| optimal_extension_angle(scene, anchor_id));
+    let pts = spiro_polygon_points(anchor.pos(), sides, dir, bond_length);
+    let mut ring_ids = Vec::with_capacity(sides);
+    let mut created_ids = Vec::with_capacity(sides - 1);
+    ring_ids.push(anchor_id);
+    for p in pts {
+        let id = scene.allocate_atom_id();
+        scene
+            .atoms
+            .push(AtomNode::carbon(id, p.x, p.y, anchor.molecule_id.clone()));
+        ring_ids.push(id);
+        created_ids.push(id);
+    }
+    for i in 0..ring_ids.len() {
+        let order = if aromatic && i % 2 == 1 {
+            BondOrder::Double
+        } else {
+            BondOrder::Single
+        };
+        let bid = scene.allocate_bond_id();
+        scene.bonds.push(BondEdge::new(
+            bid,
+            ring_ids[i],
+            ring_ids[(i + 1) % ring_ids.len()],
+            order,
+            BondStereo::None,
+            None,
+        ));
+    }
+    Ok(created_ids)
+}
+
+fn has_multiple_bond(scene: &SceneSnapshot, atom_id: AtomId) -> bool {
+    scene
+        .bonds
+        .iter()
+        .any(|b| (b.a == atom_id || b.b == atom_id) && b.order != BondOrder::Single)
+}
+
+/// Place a fused ring sharing `bond_id` (adds `sides - 2` atoms and `sides - 1` bonds).
+pub fn place_ring_fused(
+    scene: &mut SceneSnapshot,
+    bond_id: BondId,
+    sides: usize,
+    aromatic: bool,
+    cursor_x: f64,
+    cursor_y: f64,
+    fallback_bond_length: f64,
+) -> Result<Vec<AtomId>, CoreError> {
+    validate_ring_sides(sides)?;
+    let bond = scene
+        .bonds
+        .iter()
+        .find(|b| b.id == bond_id)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("Anchor bond {bond_id} not found.")))?;
+    let a1 = scene
+        .atoms
+        .iter()
+        .find(|a| a.id == bond.a)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("Bond endpoint {} not found.", bond.a)))?;
+    let a2 = scene
+        .atoms
+        .iter()
+        .find(|a| a.id == bond.b)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("Bond endpoint {} not found.", bond.b)))?;
+
+    let pts = fused_polygon_points(
+        a1.pos(),
+        a2.pos(),
+        sides,
+        cursor_x,
+        cursor_y,
+        fallback_bond_length,
+    );
+    let shared_or_adjacent_multiple = bond.order != BondOrder::Single
+        || has_multiple_bond(scene, bond.a)
+        || has_multiple_bond(scene, bond.b);
+
+    let mut ring_ids = Vec::with_capacity(sides);
+    let mut created_ids = Vec::with_capacity(sides - 2);
+    ring_ids.push(bond.a);
+    ring_ids.push(bond.b);
+    for p in pts {
+        let id = scene.allocate_atom_id();
+        scene
+            .atoms
+            .push(AtomNode::carbon(id, p.x, p.y, a1.molecule_id.clone()));
+        ring_ids.push(id);
+        created_ids.push(id);
+    }
+
+    for i in 1..ring_ids.len() {
+        let is_double = if !aromatic {
+            false
+        } else if shared_or_adjacent_multiple {
+            i % 2 == 0
+        } else {
+            i % 2 == 1
+        };
+        let order = if is_double {
+            BondOrder::Double
+        } else {
+            BondOrder::Single
+        };
+        let bid = scene.allocate_bond_id();
+        scene.bonds.push(BondEdge::new(
+            bid,
+            ring_ids[i],
+            ring_ids[(i + 1) % ring_ids.len()],
+            order,
+            BondStereo::None,
+            None,
+        ));
+    }
+    Ok(created_ids)
+}
+
+// ---------- Hover & Drag-Grow Planners ----------
+
+/// Active canvas drawing tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DrawingTool {
+    Select,
+    Lasso,
+    Pan,
+    Eraser,
+    Arrow,
+    Text,
+    SingleBond,
+    DoubleBond,
+    TripleBond,
+    WedgeBond,
+    DashBond,
+    RacemicBond,
+    Ring { sides: u8, aromatic: bool },
+    Element(String),
+}
+
+impl DrawingTool {
+    fn bond_spec(&self) -> Option<(BondOrder, BondStereo)> {
+        match self {
+            Self::SingleBond => Some((BondOrder::Single, BondStereo::None)),
+            Self::DoubleBond => Some((BondOrder::Double, BondStereo::None)),
+            Self::TripleBond => Some((BondOrder::Triple, BondStereo::None)),
+            Self::WedgeBond => Some((BondOrder::Single, BondStereo::Wedge)),
+            Self::DashBond => Some((BondOrder::Single, BondStereo::Dash)),
+            Self::RacemicBond => Some((BondOrder::Single, BondStereo::Racemic)),
+            _ => None,
+        }
+    }
+}
+
+/// High-level category of a hover/drag preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HoverKind {
+    None,
+    Bond,
+    Ring,
+    Atom,
+    Eraser,
+}
+
+/// Exact operation that will execute on click/release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HoverMode {
+    None,
+    Blank,
+    Spiro,
+    Fused,
+    Extend,
+    Cycle,
+    EraseAtom,
+    EraseBond,
+    SetElement,
+}
+
+/// Endpoint reference inside a [`PlannedBond`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlannedEndpoint {
+    Existing(AtomId),
+    New(usize),
+}
+
+/// Bond specification inside a [`HoverPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedBond {
+    pub a: PlannedEndpoint,
+    pub b: PlannedEndpoint,
+    pub order: BondOrder,
+    pub stereo: BondStereo,
+}
+
+/// Deterministic preview plan whose execution produces the exact previewed geometry & topology.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverPlan {
+    pub kind: HoverKind,
+    pub mode: HoverMode,
+    pub target_atom_id: Option<AtomId>,
+    pub target_bond_id: Option<BondId>,
+    pub segments: Vec<[f64; 4]>,
+    pub new_atoms: Vec<Point>,
+    pub new_bonds: Vec<PlannedBond>,
+    pub set_element: Option<String>,
+}
+
+impl HoverPlan {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            kind: HoverKind::None,
+            mode: HoverMode::None,
+            target_atom_id: None,
+            target_bond_id: None,
+            segments: Vec::new(),
+            new_atoms: Vec::new(),
+            new_bonds: Vec::new(),
+            set_element: None,
+        }
+    }
+}
+
+struct RingPlanSpec<'a> {
+    mode: HoverMode,
+    target_atom_id: Option<AtomId>,
+    target_bond_id: Option<BondId>,
+    new_atoms: Vec<Point>,
+    all_ring_points: &'a [Point],
+    endpoints: &'a [PlannedEndpoint],
+    aromatic: bool,
+    fused: bool,
+    shared_or_adjacent_multiple: bool,
+}
+
+fn ring_plan_from_points(spec: RingPlanSpec<'_>) -> HoverPlan {
+    let mut segments = Vec::new();
+    let mut new_bonds = Vec::new();
+    let start_idx = if spec.fused { 1 } else { 0 };
+    for i in start_idx..spec.endpoints.len() {
+        let j = (i + 1) % spec.endpoints.len();
+        let p1 = spec.all_ring_points[i];
+        let p2 = spec.all_ring_points[j];
+        segments.push([p1.x, p1.y, p2.x, p2.y]);
+        let is_double = if !spec.aromatic {
+            false
+        } else if spec.fused {
+            if spec.shared_or_adjacent_multiple {
+                i % 2 == 0
+            } else {
+                i % 2 == 1
+            }
+        } else if spec.target_atom_id.is_some() {
+            i % 2 == 1
+        } else {
+            i % 2 == 0
+        };
+        new_bonds.push(PlannedBond {
+            a: spec.endpoints[i],
+            b: spec.endpoints[j],
+            order: if is_double {
+                BondOrder::Double
+            } else {
+                BondOrder::Single
+            },
+            stereo: BondStereo::None,
+        });
+    }
+    HoverPlan {
+        kind: HoverKind::Ring,
+        mode: spec.mode,
+        target_atom_id: spec.target_atom_id,
+        target_bond_id: spec.target_bond_id,
+        segments,
+        new_atoms: spec.new_atoms,
+        new_bonds,
+        set_element: None,
+    }
+}
+
+/// Plan the hover preview (and exact click result) at world coordinates `(wx, wy)`.
+#[must_use]
+pub fn plan_hover(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+) -> HoverPlan {
+    let atom = hit_atom(scene, wx, wy);
+    let bond = if atom.is_some() {
+        None
+    } else {
+        hit_bond(scene, wx, wy)
+    };
+
+    if let DrawingTool::Ring { sides, aromatic } = *tool {
+        let sides_usize = usize::from(sides.clamp(3, 8));
+        if let Some(a) = atom {
+            let dir = optimal_extension_angle(scene, a.id);
+            let pts = spiro_polygon_points(a.pos(), sides_usize, dir, bond_length);
+            let mut all_pts = Vec::with_capacity(sides_usize);
+            all_pts.push(a.pos());
+            all_pts.extend_from_slice(&pts);
+            let mut endpoints = Vec::with_capacity(sides_usize);
+            endpoints.push(PlannedEndpoint::Existing(a.id));
+            endpoints.extend((0..pts.len()).map(PlannedEndpoint::New));
+            return ring_plan_from_points(RingPlanSpec {
+                mode: HoverMode::Spiro,
+                target_atom_id: Some(a.id),
+                target_bond_id: None,
+                new_atoms: pts,
+                all_ring_points: &all_pts,
+                endpoints: &endpoints,
+                aromatic,
+                fused: false,
+                shared_or_adjacent_multiple: false,
+            });
+        }
+        if let Some(b) = bond {
+            let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+            if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+                let pts =
+                    fused_polygon_points(a1.pos(), a2.pos(), sides_usize, wx, wy, bond_length);
+                let mut all_pts = Vec::with_capacity(sides_usize);
+                all_pts.push(a1.pos());
+                all_pts.push(a2.pos());
+                all_pts.extend_from_slice(&pts);
+                let mut endpoints = Vec::with_capacity(sides_usize);
+                endpoints.push(PlannedEndpoint::Existing(a1.id));
+                endpoints.push(PlannedEndpoint::Existing(a2.id));
+                endpoints.extend((0..pts.len()).map(PlannedEndpoint::New));
+                let mult = b.order != BondOrder::Single
+                    || has_multiple_bond(scene, b.a)
+                    || has_multiple_bond(scene, b.b);
+                return ring_plan_from_points(RingPlanSpec {
+                    mode: HoverMode::Fused,
+                    target_atom_id: None,
+                    target_bond_id: Some(b.id),
+                    new_atoms: pts,
+                    all_ring_points: &all_pts,
+                    endpoints: &endpoints,
+                    aromatic,
+                    fused: true,
+                    shared_or_adjacent_multiple: mult,
+                });
+            }
+        }
+        let pts = regular_polygon_blank(wx, wy, sides_usize, bond_length);
+        let endpoints: Vec<PlannedEndpoint> = (0..pts.len()).map(PlannedEndpoint::New).collect();
+        return ring_plan_from_points(RingPlanSpec {
+            mode: HoverMode::Blank,
+            target_atom_id: None,
+            target_bond_id: None,
+            new_atoms: pts.clone(),
+            all_ring_points: &pts,
+            endpoints: &endpoints,
+            aromatic,
+            fused: false,
+            shared_or_adjacent_multiple: false,
+        });
+    }
+
+    if let Some((order, stereo)) = tool.bond_spec() {
+        if let Some(a) = atom {
+            let ang = optimal_extension_angle(scene, a.id);
+            let next = Point::new(a.x + bond_length * ang.cos(), a.y + bond_length * ang.sin());
+            return HoverPlan {
+                kind: HoverKind::Bond,
+                mode: HoverMode::Extend,
+                target_atom_id: Some(a.id),
+                target_bond_id: None,
+                segments: vec![[a.x, a.y, next.x, next.y]],
+                new_atoms: vec![next],
+                new_bonds: vec![PlannedBond {
+                    a: PlannedEndpoint::Existing(a.id),
+                    b: PlannedEndpoint::New(0),
+                    order,
+                    stereo,
+                }],
+                set_element: None,
+            };
+        }
+        if let Some(b) = bond {
+            return HoverPlan {
+                kind: HoverKind::Bond,
+                mode: HoverMode::Cycle,
+                target_atom_id: None,
+                target_bond_id: Some(b.id),
+                segments: Vec::new(),
+                new_atoms: Vec::new(),
+                new_bonds: Vec::new(),
+                set_element: None,
+            };
+        }
+        let ang = -PI / 6.0;
+        let p1 = Point::new(wx, wy);
+        let p2 = Point::new(wx + bond_length * ang.cos(), wy + bond_length * ang.sin());
+        return HoverPlan {
+            kind: HoverKind::Bond,
+            mode: HoverMode::Blank,
+            target_atom_id: None,
+            target_bond_id: None,
+            segments: vec![[p1.x, p1.y, p2.x, p2.y]],
+            new_atoms: vec![p1, p2],
+            new_bonds: vec![PlannedBond {
+                a: PlannedEndpoint::New(0),
+                b: PlannedEndpoint::New(1),
+                order,
+                stereo,
+            }],
+            set_element: None,
+        };
+    }
+
+    match tool {
+        DrawingTool::Eraser => HoverPlan {
+            kind: HoverKind::Eraser,
+            mode: if atom.is_some() {
+                HoverMode::EraseAtom
+            } else if bond.is_some() {
+                HoverMode::EraseBond
+            } else {
+                HoverMode::None
+            },
+            target_atom_id: atom.map(|a| a.id),
+            target_bond_id: bond.map(|b| b.id),
+            segments: Vec::new(),
+            new_atoms: Vec::new(),
+            new_bonds: Vec::new(),
+            set_element: None,
+        },
+        DrawingTool::Element(el) => HoverPlan {
+            kind: if atom.is_some() {
+                HoverKind::Atom
+            } else {
+                HoverKind::None
+            },
+            mode: if atom.is_some() {
+                HoverMode::SetElement
+            } else {
+                HoverMode::None
+            },
+            target_atom_id: atom.map(|a| a.id),
+            target_bond_id: None,
+            segments: Vec::new(),
+            new_atoms: Vec::new(),
+            new_bonds: Vec::new(),
+            set_element: Some(el.clone()),
+        },
+        _ => HoverPlan {
+            kind: HoverKind::None,
+            mode: HoverMode::None,
+            target_atom_id: atom.map(|a| a.id),
+            target_bond_id: bond.map(|b| b.id),
+            segments: Vec::new(),
+            new_atoms: Vec::new(),
+            new_bonds: Vec::new(),
+            set_element: None,
+        },
+    }
+}
+
+/// Plan a drag-grow zig-zag alkyl chain (1..=24 bonds) from `anchor_atom_id` or blank `(start_x, start_y)`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_bond(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+) -> HoverPlan {
+    let (order, stereo) = tool
+        .bond_spec()
+        .unwrap_or((BondOrder::Single, BondStereo::None));
+    let anchor = anchor_atom_id.and_then(|id| scene.atoms.iter().find(|a| a.id == id));
+    let origin = anchor.map_or(Point::new(start_x, start_y), AtomNode::pos);
+    let dx = wx - origin.x;
+    let dy = wy - origin.y;
+    let dist = dx.hypot(dy);
+    let axis = dy.atan2(dx);
+    let snapped_axis = (axis / (PI / 6.0)).round() * (PI / 6.0);
+    let step_len = bond_length * (PI / 6.0).cos();
+    let count = if dist <= bond_length * 1.45 {
+        1usize
+    } else {
+        ((dist / step_len).round() as usize).clamp(2, 24)
+    };
+
+    let mut new_atoms = Vec::new();
+    let mut new_bonds = Vec::new();
+    let mut segments = Vec::new();
+    let mut px = origin.x;
+    let mut py = origin.y;
+
+    let mut prev_ep = if let Some(a) = anchor {
+        PlannedEndpoint::Existing(a.id)
+    } else {
+        new_atoms.push(Point::new(px, py));
+        PlannedEndpoint::New(0)
+    };
+
+    for i in 0..count {
+        let ang = if count == 1 {
+            snapped_axis
+        } else {
+            axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
+        };
+        let nx = px + bond_length * ang.cos();
+        let ny = py + bond_length * ang.sin();
+        segments.push([px, py, nx, ny]);
+        let next_idx = new_atoms.len();
+        new_atoms.push(Point::new(nx, ny));
+        let next_ep = PlannedEndpoint::New(next_idx);
+        new_bonds.push(PlannedBond {
+            a: prev_ep,
+            b: next_ep,
+            order: if i == 0 { order } else { BondOrder::Single },
+            stereo: if i == 0 { stereo } else { BondStereo::None },
+        });
+        prev_ep = next_ep;
+        px = nx;
+        py = ny;
+    }
+
+    HoverPlan {
+        kind: HoverKind::Bond,
+        mode: if anchor.is_some() {
+            HoverMode::Extend
+        } else {
+            HoverMode::Blank
+        },
+        target_atom_id: anchor.map(|a| a.id),
+        target_bond_id: None,
+        segments,
+        new_atoms,
+        new_bonds,
+        set_element: None,
+    }
+}
+
+/// Plan a drag-grow ring rotation / side flip from an anchor atom, anchor bond, or blank center.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_ring(
+    scene: &SceneSnapshot,
+    sides: u8,
+    aromatic: bool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    anchor_bond_id: Option<BondId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+) -> HoverPlan {
+    let sides_usize = usize::from(sides.clamp(3, 8));
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+
+    if let Some(aid) = anchor_atom_id {
+        if let Some(&anchor) = by_id.get(&aid) {
+            let raw_ang = (wy - anchor.y).atan2(wx - anchor.x);
+            let snapped = (raw_ang / (PI / 6.0)).round() * (PI / 6.0);
+            let pts = spiro_polygon_points(anchor.pos(), sides_usize, snapped, bond_length);
+            let mut all_pts = Vec::with_capacity(sides_usize);
+            all_pts.push(anchor.pos());
+            all_pts.extend_from_slice(&pts);
+            let mut endpoints = Vec::with_capacity(sides_usize);
+            endpoints.push(PlannedEndpoint::Existing(anchor.id));
+            endpoints.extend((0..pts.len()).map(PlannedEndpoint::New));
+            return ring_plan_from_points(RingPlanSpec {
+                mode: HoverMode::Spiro,
+                target_atom_id: Some(anchor.id),
+                target_bond_id: None,
+                new_atoms: pts,
+                all_ring_points: &all_pts,
+                endpoints: &endpoints,
+                aromatic,
+                fused: false,
+                shared_or_adjacent_multiple: false,
+            });
+        }
+    }
+
+    if let Some(bid) = anchor_bond_id {
+        if let Some(bond) = scene.bonds.iter().find(|b| b.id == bid) {
+            if let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) {
+                let pts =
+                    fused_polygon_points(a1.pos(), a2.pos(), sides_usize, wx, wy, bond_length);
+                let mut all_pts = Vec::with_capacity(sides_usize);
+                all_pts.push(a1.pos());
+                all_pts.push(a2.pos());
+                all_pts.extend_from_slice(&pts);
+                let mut endpoints = Vec::with_capacity(sides_usize);
+                endpoints.push(PlannedEndpoint::Existing(a1.id));
+                endpoints.push(PlannedEndpoint::Existing(a2.id));
+                endpoints.extend((0..pts.len()).map(PlannedEndpoint::New));
+                let mult = bond.order != BondOrder::Single
+                    || has_multiple_bond(scene, bond.a)
+                    || has_multiple_bond(scene, bond.b);
+                return ring_plan_from_points(RingPlanSpec {
+                    mode: HoverMode::Fused,
+                    target_atom_id: None,
+                    target_bond_id: Some(bond.id),
+                    new_atoms: pts,
+                    all_ring_points: &all_pts,
+                    endpoints: &endpoints,
+                    aromatic,
+                    fused: true,
+                    shared_or_adjacent_multiple: mult,
+                });
+            }
+        }
+    }
+
+    let base_ang = ((wy - start_y).atan2(wx - start_x) / (PI / 6.0)).round() * (PI / 6.0);
+    let r = bond_length / (2.0 * (PI / sides_usize as f64).sin());
+    let pts: Vec<Point> = (0..sides_usize)
+        .map(|i| {
+            let a = base_ang + (i as f64 * 2.0 * PI) / sides_usize as f64;
+            Point::new(start_x + r * a.cos(), start_y + r * a.sin())
+        })
+        .collect();
+    let endpoints: Vec<PlannedEndpoint> = (0..pts.len()).map(PlannedEndpoint::New).collect();
+    ring_plan_from_points(RingPlanSpec {
+        mode: HoverMode::Blank,
+        target_atom_id: None,
+        target_bond_id: None,
+        new_atoms: pts.clone(),
+        all_ring_points: &pts,
+        endpoints: &endpoints,
+        aromatic,
+        fused: false,
+        shared_or_adjacent_multiple: false,
+    })
+}
+
+/// Apply a [`HoverPlan`] to `scene` as one atomic transformation and reconcile
+/// larger-fragment ownership. Returns newly created atom IDs (if any).
+pub fn apply_hover_plan(
+    scene: &mut SceneSnapshot,
+    plan: &HoverPlan,
+    tool: &DrawingTool,
+) -> Result<Vec<AtomId>, CoreError> {
+    match plan.mode {
+        HoverMode::None => Ok(Vec::new()),
+        HoverMode::EraseAtom => {
+            if let Some(aid) = plan.target_atom_id {
+                delete_atoms(scene, &[aid]);
+            }
+            Ok(Vec::new())
+        }
+        HoverMode::EraseBond => {
+            if let Some(bid) = plan.target_bond_id {
+                let _ = delete_bond(scene, bid);
+            }
+            Ok(Vec::new())
+        }
+        HoverMode::SetElement => {
+            if let (Some(aid), Some(el)) = (plan.target_atom_id, &plan.set_element) {
+                if let Some(atom) = scene.atoms.iter_mut().find(|a| a.id == aid) {
+                    atom.element = el.clone();
+                    atom.label = None;
+                }
+            }
+            Ok(Vec::new())
+        }
+        HoverMode::Cycle => {
+            let Some(bid) = plan.target_bond_id else {
+                return Ok(Vec::new());
+            };
+            let (_, target_stereo) = tool
+                .bond_spec()
+                .unwrap_or((BondOrder::Single, BondStereo::None));
+            if let Some(b) = scene.bonds.iter_mut().find(|b| b.id == bid) {
+                if target_stereo != BondStereo::None {
+                    b.order = BondOrder::Single;
+                    b.stereo = if b.stereo == target_stereo {
+                        BondStereo::None
+                    } else {
+                        target_stereo
+                    };
+                    b.double_orient = None;
+                } else {
+                    b.order = match b.order {
+                        BondOrder::Single => BondOrder::Double,
+                        BondOrder::Double => BondOrder::Triple,
+                        BondOrder::Triple => BondOrder::Single,
+                    };
+                    b.stereo = BondStereo::None;
+                    b.double_orient = None;
+                }
+            }
+            Ok(Vec::new())
+        }
+        HoverMode::Blank | HoverMode::Spiro | HoverMode::Fused | HoverMode::Extend => {
+            let anchor_mol = plan
+                .target_atom_id
+                .and_then(|aid| scene.atoms.iter().find(|a| a.id == aid))
+                .or_else(|| {
+                    plan.target_bond_id
+                        .and_then(|bid| scene.bonds.iter().find(|b| b.id == bid))
+                        .and_then(|b| scene.atoms.iter().find(|a| a.id == b.a))
+                })
+                .map(|a| a.molecule_id.clone());
+
+            let mol_id = anchor_mol.unwrap_or_else(|| scene.allocate_molecule_id());
+            let mut new_ids = Vec::with_capacity(plan.new_atoms.len());
+            for pt in &plan.new_atoms {
+                if !pt.is_finite() {
+                    return Err(CoreError::InvalidInput(
+                        "Planned atom coordinate is not finite.".to_owned(),
+                    ));
+                }
+                let id = scene.allocate_atom_id();
+                scene
+                    .atoms
+                    .push(AtomNode::carbon(id, pt.x, pt.y, mol_id.clone()));
+                new_ids.push(id);
+            }
+
+            for pb in &plan.new_bonds {
+                let resolve = |ep: PlannedEndpoint| -> Result<AtomId, CoreError> {
+                    match ep {
+                        PlannedEndpoint::Existing(id) => Ok(id),
+                        PlannedEndpoint::New(idx) => new_ids.get(idx).copied().ok_or_else(|| {
+                            CoreError::InvalidRange(format!(
+                                "Planned atom index {idx} out of bounds."
+                            ))
+                        }),
+                    }
+                };
+                let a = resolve(pb.a)?;
+                let b = resolve(pb.b)?;
+                let bid = scene.allocate_bond_id();
+                scene
+                    .bonds
+                    .push(BondEdge::new(bid, a, b, pb.order, pb.stereo, None));
+            }
+
+            reconcile_fragment_ownership(scene);
+            Ok(new_ids)
+        }
+    }
+}
+
+// ---------- Selection, Transforms & Deletions ----------
+
+/// Axis for geometric reflection of selected atoms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FlipAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Return IDs of all atoms inside the axis-aligned box `[x1, y1]..[x2, y2]` (inclusive).
+#[must_use]
+pub fn box_select(scene: &SceneSnapshot, x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<AtomId> {
+    let min_x = x1.min(x2);
+    let max_x = x1.max(x2);
+    let min_y = y1.min(y2);
+    let max_y = y1.max(y2);
+    scene
+        .atoms
+        .iter()
+        .filter(|a| a.x >= min_x && a.x <= max_x && a.y >= min_y && a.y <= max_y)
+        .map(|a| a.id)
+        .collect()
+}
+
+/// Return IDs of all atoms inside `polygon` using the half-open ray-casting rule
+/// matching `engine/src/interactions.rs`.
+#[must_use]
+pub fn lasso_select(scene: &SceneSnapshot, polygon: &[Point]) -> Vec<AtomId> {
+    if polygon.len() < 3 {
+        return Vec::new();
+    }
+    scene
+        .atoms
+        .iter()
+        .filter(|a| {
+            let mut prev = polygon[polygon.len() - 1];
+            let mut inside = false;
+            for &next in polygon {
+                if (next.y > a.y) != (prev.y > a.y)
+                    && (a.x < (prev.x - next.x) * (a.y - next.y) / (prev.y - next.y) + next.x)
+                {
+                    inside = !inside;
+                }
+                prev = next;
+            }
+            inside
+        })
+        .map(|a| a.id)
+        .collect()
+}
+
+fn selection_centroid(scene: &SceneSnapshot, id_set: &HashSet<AtomId>) -> Option<Point> {
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut count = 0usize;
+    for a in &scene.atoms {
+        if id_set.contains(&a.id) {
+            sx += a.x;
+            sy += a.y;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| Point::new(sx / count as f64, sy / count as f64))
+}
+
+/// Rotate the specified atoms around `pivot` (or their centroid if `None`) by `degrees`.
+pub fn rotate_atoms(
+    scene: &mut SceneSnapshot,
+    atom_ids: &[AtomId],
+    degrees: f64,
+    pivot: Option<Point>,
+) -> bool {
+    if !degrees.is_finite() {
+        return false;
+    }
+    let id_set: HashSet<AtomId> = atom_ids.iter().copied().collect();
+    if id_set.is_empty() {
+        return false;
+    }
+    let Some(center) = pivot.or_else(|| selection_centroid(scene, &id_set)) else {
+        return false;
+    };
+    if !center.is_finite() {
+        return false;
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let mut changed = false;
+    for a in &mut scene.atoms {
+        if id_set.contains(&a.id) {
+            let dx = a.x - center.x;
+            let dy = a.y - center.y;
+            a.x = center.x + dx * cos - dy * sin;
+            a.y = center.y + dx * sin + dy * cos;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Flip the specified atoms across `axis` around `pivot` (or their centroid if `None`).
+pub fn flip_atoms(
+    scene: &mut SceneSnapshot,
+    atom_ids: &[AtomId],
+    axis: FlipAxis,
+    pivot: Option<Point>,
+) -> bool {
+    let id_set: HashSet<AtomId> = atom_ids.iter().copied().collect();
+    if id_set.is_empty() {
+        return false;
+    }
+    let Some(center) = pivot.or_else(|| selection_centroid(scene, &id_set)) else {
+        return false;
+    };
+    if !center.is_finite() {
+        return false;
+    }
+    let mut changed = false;
+    for a in &mut scene.atoms {
+        if id_set.contains(&a.id) {
+            match axis {
+                FlipAxis::Horizontal => a.x = 2.0 * center.x - a.x,
+                FlipAxis::Vertical => a.y = 2.0 * center.y - a.y,
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Translate the specified atoms by `(dx, dy)` world pixels.
+pub fn nudge_atoms(scene: &mut SceneSnapshot, atom_ids: &[AtomId], dx: f64, dy: f64) -> bool {
+    if !dx.is_finite() || !dy.is_finite() {
+        return false;
+    }
+    let id_set: HashSet<AtomId> = atom_ids.iter().copied().collect();
+    let mut changed = false;
+    for a in &mut scene.atoms {
+        if id_set.contains(&a.id) {
+            a.x += dx;
+            a.y += dy;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Duplicate the selected atoms and all internal bonds offset by `(dx, dy)`,
+/// assigning fresh IDs and reconciling component molecule IDs. Returns new atom IDs.
+pub fn duplicate_atoms(
+    scene: &mut SceneSnapshot,
+    atom_ids: &[AtomId],
+    dx: f64,
+    dy: f64,
+) -> Vec<AtomId> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return Vec::new();
+    }
+    let id_set: HashSet<AtomId> = atom_ids.iter().copied().collect();
+    let source_atoms: Vec<AtomNode> = scene
+        .atoms
+        .iter()
+        .filter(|a| id_set.contains(&a.id))
+        .cloned()
+        .collect();
+    if source_atoms.is_empty() {
+        return Vec::new();
+    }
+    let source_bonds: Vec<BondEdge> = scene
+        .bonds
+        .iter()
+        .filter(|b| id_set.contains(&b.a) && id_set.contains(&b.b))
+        .cloned()
+        .collect();
+
+    let mol_id = scene.allocate_molecule_id();
+    let mut id_map = HashMap::with_capacity(source_atoms.len());
+    let mut new_ids = Vec::with_capacity(source_atoms.len());
+
+    for a in source_atoms {
+        let new_id = scene.allocate_atom_id();
+        id_map.insert(a.id, new_id);
+        new_ids.push(new_id);
+        scene.atoms.push(AtomNode {
+            id: new_id,
+            x: a.x + dx,
+            y: a.y + dy,
+            element: a.element,
+            label: a.label,
+            charge: a.charge,
+            isotope: a.isotope,
+            molecule_id: mol_id.clone(),
+        });
+    }
+
+    for b in source_bonds {
+        if let (Some(&na), Some(&nb)) = (id_map.get(&b.a), id_map.get(&b.b)) {
+            let new_bid = scene.allocate_bond_id();
+            scene.bonds.push(BondEdge {
+                id: new_bid,
+                a: na,
+                b: nb,
+                order: b.order,
+                stereo: b.stereo,
+                double_orient: b.double_orient,
+            });
+        }
+    }
+
+    reconcile_fragment_ownership(scene);
+    new_ids
+}
+
+/// Delete the given atoms and any incident bonds, then reconcile fragment ownership.
+pub fn delete_atoms(scene: &mut SceneSnapshot, atom_ids: &[AtomId]) {
+    let remove: HashSet<AtomId> = atom_ids.iter().copied().collect();
+    if remove.is_empty() {
+        return;
+    }
+    scene.atoms.retain(|a| !remove.contains(&a.id));
+    scene
+        .bonds
+        .retain(|b| !remove.contains(&b.a) && !remove.contains(&b.b));
+    reconcile_fragment_ownership(scene);
+}
+
+/// Delete a single bond by ID and reconcile fragment ownership (handling splits).
+pub fn delete_bond(scene: &mut SceneSnapshot, bond_id: BondId) -> bool {
+    let before = scene.bonds.len();
+    scene.bonds.retain(|b| b.id != bond_id);
+    if scene.bonds.len() == before {
+        return false;
+    }
+    reconcile_fragment_ownership(scene);
+    true
+}
+
+/// Delete all atoms belonging to `mol_id` and their incident bonds.
+pub fn delete_molecule(scene: &mut SceneSnapshot, mol_id: &MoleculeId) {
+    let remove: Vec<AtomId> = scene
+        .atoms
+        .iter()
+        .filter(|a| &a.molecule_id == mol_id)
+        .map(|a| a.id)
+        .collect();
+    delete_atoms(scene, &remove);
+}
+
+/// Find the centroid of the smallest 3..=8-membered cycle containing `(a, b)`, if any.
+#[must_use]
+pub fn shortest_cycle_centroid(scene: &SceneSnapshot, a: AtomId, b: AtomId) -> Option<Point> {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|at| (at.id, at)).collect();
+    let mut adj: HashMap<AtomId, Vec<AtomId>> = HashMap::new();
+    for atom in &scene.atoms {
+        adj.insert(atom.id, Vec::new());
+    }
+    for bond in &scene.bonds {
+        if let (Some(va), Some(vb)) = (by_id.get(&bond.a), by_id.get(&bond.b)) {
+            let _ = (va, vb);
+            adj.entry(bond.a).or_default().push(bond.b);
+            adj.entry(bond.b).or_default().push(bond.a);
+        }
+    }
+
+    let mut queue = VecDeque::from([vec![a]]);
+    let mut visited = HashSet::from([a]);
+    while let Some(path) = queue.pop_front() {
+        if path.len() >= 8 {
+            continue;
+        }
+        let cur = *path.last()?;
+        for &next in adj.get(&cur).map(Vec::as_slice).unwrap_or(&[]) {
+            if cur == a && next == b {
+                continue;
+            }
+            if next == b && path.len() >= 2 {
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                let mut n = 0usize;
+                for id in path.iter().copied().chain(std::iter::once(b)) {
+                    if let Some(node) = by_id.get(&id) {
+                        sx += node.x;
+                        sy += node.y;
+                        n += 1;
+                    }
+                }
+                return (n > 0).then(|| Point::new(sx / n as f64, sy / n as f64));
+            }
+            if visited.insert(next) {
+                let mut next_path = path.clone();
+                next_path.push(next);
+                queue.push_back(next_path);
+            }
+        }
+    }
+    None
+}
+
+// ---------- Connected Components & Larger-Fragment Split/Merge Ownership ----------
+
+/// Partition all atoms in `scene` into connected components (preserving first-seen order).
+#[must_use]
+pub fn connected_components(scene: &SceneSnapshot) -> Vec<Vec<AtomId>> {
+    let mut adj: HashMap<AtomId, Vec<AtomId>> = HashMap::with_capacity(scene.atoms.len());
+    for atom in &scene.atoms {
+        adj.insert(atom.id, Vec::new());
+    }
+    for bond in &scene.bonds {
+        if adj.contains_key(&bond.a) && adj.contains_key(&bond.b) {
+            adj.get_mut(&bond.a).expect("checked").push(bond.b);
+            adj.get_mut(&bond.b).expect("checked").push(bond.a);
+        }
+    }
+
+    let mut seen = HashSet::with_capacity(scene.atoms.len());
+    let mut components = Vec::new();
+    for atom in &scene.atoms {
+        if !seen.insert(atom.id) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::from([atom.id]);
+        while let Some(cur) = queue.pop_front() {
+            comp.push(cur);
+            for &next in &adj[&cur] {
+                if seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        components.push(comp);
+    }
+    components
+}
+
+/// Rank candidate fragments using SnapChem's exact ownership tiebreaker
+/// (`engine/src/fragments.rs`):
+/// 1. Most heavy atoms (`element != "H"`)
+/// 2. Most retained explicitly drawn atoms
+/// 3. Lowest minimum stable [`AtomId`]
+#[must_use]
+pub fn pick_surviving_fragment(groups: &[&[&AtomNode]]) -> Option<usize> {
+    groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.is_empty())
+        .max_by_key(|(_, g)| {
+            let heavy = g.iter().filter(|a| a.element != "H").count();
+            let total = g.len();
+            let min_id = g.iter().map(|a| a.id.0).min().unwrap_or(u64::MAX);
+            (heavy, total, Reverse(min_id))
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Reconcile [`MoleculeId`] ownership across all connected components after a split, merge,
+/// or bond edit:
+/// - On merge: the higher-ranked pre-existing fragment transfers its `MoleculeId` to the merged component.
+/// - On split: the higher-ranked fragment retains the original `MoleculeId`; smaller fragments get fresh IDs.
+pub fn reconcile_fragment_ownership(scene: &mut SceneSnapshot) {
+    let components = connected_components(scene);
+    if components.is_empty() {
+        scene.molecule_safety.clear();
+        return;
+    }
+
+    let idx_by_id: HashMap<AtomId, usize> = scene
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.id, i))
+        .collect();
+
+    // Step 1: resolve merges / unassigned components, grouping components by surviving MoleculeId.
+    let mut by_old_id: BTreeMap<String, Vec<Vec<AtomId>>> = BTreeMap::new();
+    let mut fresh_components: Vec<Vec<AtomId>> = Vec::new();
+
+    for comp in components {
+        let mut distinct_ids: Vec<String> = Vec::new();
+        for &aid in &comp {
+            let mol_id = scene.atoms[idx_by_id[&aid]].molecule_id.as_str();
+            if !mol_id.is_empty() && !distinct_ids.iter().any(|s| s == mol_id) {
+                distinct_ids.push(mol_id.to_owned());
+            }
+        }
+        match distinct_ids.len() {
+            0 => {
+                fresh_components.push(comp);
+            }
+            1 => {
+                by_old_id
+                    .entry(distinct_ids.remove(0))
+                    .or_default()
+                    .push(comp);
+            }
+            _ => {
+                let grouped_nodes: Vec<Vec<&AtomNode>> = distinct_ids
+                    .iter()
+                    .map(|mid| {
+                        comp.iter()
+                            .map(|aid| &scene.atoms[idx_by_id[aid]])
+                            .filter(|a| a.molecule_id.as_str() == mid)
+                            .collect()
+                    })
+                    .collect();
+                let group_slices: Vec<&[&AtomNode]> =
+                    grouped_nodes.iter().map(Vec::as_slice).collect();
+                let winner_idx = pick_surviving_fragment(&group_slices).unwrap_or(0);
+                let winner_id = distinct_ids.swap_remove(winner_idx);
+                for &aid in &comp {
+                    scene.atoms[idx_by_id[&aid]].molecule_id = MoleculeId(winner_id.clone());
+                }
+                by_old_id.entry(winner_id).or_default().push(comp);
+            }
+        }
+    }
+
+    for comp in fresh_components {
+        let new_id = scene.allocate_molecule_id();
+        for aid in comp {
+            scene.atoms[idx_by_id[&aid]].molecule_id = new_id.clone();
+        }
+    }
+
+    // Step 2: resolve splits where one original MoleculeId now spans multiple components.
+    for (mol_id, comps) in by_old_id {
+        if comps.len() <= 1 {
+            continue;
+        }
+        let comp_nodes: Vec<Vec<&AtomNode>> = comps
+            .iter()
+            .map(|c| c.iter().map(|aid| &scene.atoms[idx_by_id[aid]]).collect())
+            .collect();
+        let slices: Vec<&[&AtomNode]> = comp_nodes.iter().map(Vec::as_slice).collect();
+        let winner_idx = pick_surviving_fragment(&slices).unwrap_or(0);
+        for (idx, comp) in comps.into_iter().enumerate() {
+            let assigned = if idx == winner_idx {
+                MoleculeId(mol_id.clone())
+            } else {
+                scene.allocate_molecule_id()
+            };
+            for aid in comp {
+                scene.atoms[idx_by_id[&aid]].molecule_id = assigned.clone();
+            }
+        }
+    }
+
+    if !scene.molecule_safety.is_empty() {
+        let active_mols: HashSet<&str> =
+            scene.atoms.iter().map(|a| a.molecule_id.as_str()).collect();
+        let stale: Vec<String> = scene
+            .molecule_safety
+            .keys()
+            .filter(|k| !active_mols.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for k in stale {
+            scene.molecule_safety.remove(&k);
+        }
+    }
+}
+
+// ---------- Formula, Molecular Weight & Monoisotopic Exact Mass ----------
+
+/// Calculated molecular composition and mass descriptors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MolecularProperties {
+    pub formula: String,
+    pub molecular_weight: f64,
+    pub exact_mass: f64,
+    pub element_counts: BTreeMap<String, u32>,
+    pub total_charge: i32,
+}
+
+fn hill_formula(counts: &BTreeMap<String, u32>) -> String {
+    let mut out = String::new();
+    let push_entry = |buf: &mut String, sym: &str, count: u32| {
+        if count > 0 {
+            buf.push_str(sym);
+            if count > 1 {
+                buf.push_str(&count.to_string());
+            }
+        }
+    };
+
+    if let Some(&c) = counts.get("C") {
+        push_entry(&mut out, "C", c);
+        if let Some(&h) = counts.get("H") {
+            push_entry(&mut out, "H", h);
+        }
+        for (sym, &count) in counts {
+            if sym != "C" && sym != "H" {
+                push_entry(&mut out, sym, count);
+            }
+        }
+    } else {
+        for (sym, &count) in counts {
+            push_entry(&mut out, sym, count);
+        }
+    }
+    out
+}
+
+/// Compute Hill formula, average molecular weight (g/mol), and nuclide monoisotopic
+/// exact mass (u) for a connected molecular subgraph.
+#[must_use]
+pub fn compute_molecular_properties(
+    atoms: &[&AtomNode],
+    bonds: &[&BondEdge],
+) -> MolecularProperties {
+    let ids: HashSet<AtomId> = atoms.iter().map(|a| a.id).collect();
+    let mut bond_order_sum: HashMap<AtomId, i32> = atoms.iter().map(|a| (a.id, 0)).collect();
+    for bond in bonds {
+        if ids.contains(&bond.a) && ids.contains(&bond.b) {
+            *bond_order_sum.entry(bond.a).or_insert(0) += bond.order.as_i32();
+            *bond_order_sum.entry(bond.b).or_insert(0) += bond.order.as_i32();
+        }
+    }
+
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut mw = 0.0;
+    let mut exact = 0.0;
+    let mut total_charge = 0i32;
+
+    let add_element_mass = |sym: &str, count: u32, mw: &mut f64, exact: &mut f64| {
+        let (avg, mono) = element_by_symbol(sym)
+            .map(|el| (el.atomic_mass, el.monoisotopic_mass))
+            .unwrap_or((12.011, 12.0));
+        *mw += f64::from(count) * avg;
+        *exact += f64::from(count) * mono;
+    };
+
+    for &atom in atoms {
+        let used = bond_order_sum.get(&atom.id).copied().unwrap_or(0);
+        if let Some(raw_label) = atom
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(expanded) = expand_label_composition(raw_label, used, atom.charge) {
+                total_charge += expanded.total_charge;
+                for (sym, count) in expanded.element_counts {
+                    *counts.entry(sym.clone()).or_insert(0) += count;
+                    add_element_mass(&sym, count, &mut mw, &mut exact);
+                }
+                continue;
+            }
+        }
+
+        total_charge += atom.charge;
+        *counts.entry(atom.element.clone()).or_insert(0) += 1;
+        add_element_mass(&atom.element, 1, &mut mw, &mut exact);
+        let h = implicit_hydrogens(&atom.element, used, atom.charge);
+        if h > 0 {
+            *counts.entry("H".to_owned()).or_insert(0) += h;
+            add_element_mass("H", h, &mut mw, &mut exact);
+        }
+    }
+
+    if total_charge != 0 {
+        exact -= f64::from(total_charge) * ELECTRON_MASS;
+    }
+
+    MolecularProperties {
+        formula: hill_formula(&counts),
+        molecular_weight: (mw * 10_000.0).round() / 10_000.0,
+        exact_mass: (exact * 1_000_000.0).round() / 1_000_000.0,
+        element_counts: counts,
+        total_charge,
+    }
+}
+
+/// Compute molecular properties for a specific subset of atom IDs in `scene`.
+#[must_use]
+pub fn compute_component_properties(
+    scene: &SceneSnapshot,
+    atom_ids: &[AtomId],
+) -> MolecularProperties {
+    let set: HashSet<AtomId> = atom_ids.iter().copied().collect();
+    let atoms: Vec<&AtomNode> = scene.atoms.iter().filter(|a| set.contains(&a.id)).collect();
+    let bonds: Vec<&BondEdge> = scene
+        .bonds
+        .iter()
+        .filter(|b| set.contains(&b.a) && set.contains(&b.b))
+        .collect();
+    compute_molecular_properties(&atoms, &bonds)
+}
+
+/// Compute molecular properties for all atoms carrying `mol_id`.
+#[must_use]
+pub fn compute_molecule_properties(
+    scene: &SceneSnapshot,
+    mol_id: &MoleculeId,
+) -> Option<MolecularProperties> {
+    let atoms: Vec<&AtomNode> = scene
+        .atoms
+        .iter()
+        .filter(|a| &a.molecule_id == mol_id)
+        .collect();
+    if atoms.is_empty() {
+        return None;
+    }
+    let set: HashSet<AtomId> = atoms.iter().map(|a| a.id).collect();
+    let bonds: Vec<&BondEdge> = scene
+        .bonds
+        .iter()
+        .filter(|b| set.contains(&b.a) && set.contains(&b.b))
+        .collect();
+    Some(compute_molecular_properties(&atoms, &bonds))
+}
+
+/// Compute [`MolecularProperties`] for each connected component in `scene`.
+#[must_use]
+pub fn compute_scene_component_properties(
+    scene: &SceneSnapshot,
+) -> Vec<(MoleculeId, Vec<AtomId>, MolecularProperties)> {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    connected_components(scene)
+        .into_iter()
+        .filter_map(|comp| {
+            let first = by_id.get(comp.first()?)?;
+            let props = compute_component_properties(scene, &comp);
+            Some((first.molecule_id.clone(), comp, props))
+        })
+        .collect()
+}
+
+// ---------- Atomic Undo / Redo History ----------
+
+/// Generic atomic snapshot history supporting multi-step undo/redo and branch pruning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoHistory<T> {
+    current: T,
+    undo_stack: Vec<T>,
+    redo_stack: Vec<T>,
+    max_entries: usize,
+}
+
+impl<T: Default> Default for UndoHistory<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> UndoHistory<T> {
+    pub const DEFAULT_MAX_ENTRIES: usize = 256;
+
+    #[must_use]
+    pub fn new(initial: T) -> Self {
+        Self::with_max_entries(initial, Self::DEFAULT_MAX_ENTRIES)
+    }
+
+    #[must_use]
+    pub fn with_max_entries(initial: T, max_entries: usize) -> Self {
+        Self {
+            current: initial,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> &T {
+        &self.current
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Commit a new state as one undoable edit, clearing any redo branch.
+    pub fn commit(&mut self, next: T) {
+        let prev = std::mem::replace(&mut self.current, next);
+        self.undo_stack.push(prev);
+        if self.undo_stack.len() > self.max_entries {
+            let overflow = self.undo_stack.len() - self.max_entries;
+            self.undo_stack.drain(0..overflow);
+        }
+        self.redo_stack.clear();
+    }
+
+    /// Clone current state into a draft, run `mutator`, and commit as one undoable step.
+    pub fn apply<R>(&mut self, mutator: impl FnOnce(&mut T) -> R) -> R
+    where
+        T: Clone,
+    {
+        let mut draft = self.current.clone();
+        let output = mutator(&mut draft);
+        self.commit(draft);
+        output
+    }
+
+    /// Step backward one edit if available.
+    pub fn undo(&mut self) -> Option<&T> {
+        let prev = self.undo_stack.pop()?;
+        let cur = std::mem::replace(&mut self.current, prev);
+        self.redo_stack.push(cur);
+        Some(&self.current)
+    }
+
+    /// Step forward one undone edit if available.
+    pub fn redo(&mut self) -> Option<&T> {
+        let next = self.redo_stack.pop()?;
+        let cur = std::mem::replace(&mut self.current, next);
+        self.undo_stack.push(cur);
+        Some(&self.current)
+    }
+
+    /// Clear undo and redo stacks while keeping the current state.
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Replace current state and clear all undo/redo stacks (e.g., on page switch/load).
+    pub fn reset(&mut self, initial: T) {
+        self.current = initial;
+        self.clear_history();
+    }
+}

@@ -1,0 +1,555 @@
+#![deny(clippy::all)]
+#![forbid(unsafe_code)]
+
+pub mod examples;
+pub mod theme;
+
+#[cfg(target_arch = "wasm32")]
+mod web_app {
+    use crate::examples::{build_example_scene, EXAMPLES};
+    use crate::theme::{apply_theme_vars, ensure_shell_styles, system_prefers_dark};
+    use js_sys::{Array, Reflect, JSON};
+    use serde_json::Value;
+    use snapdraw_drawer::{DrawerOptions, SnapChemDrawer};
+    use snapdraw_ui_primitives::ui::icons::{
+        render_svg_class, ICON_EXPORT, ICON_FOLDER_OPEN, ICON_SNAPCHEM_TREE,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use wasm_bindgen::{prelude::*, JsCast};
+    use web_sys::{
+        Blob, BlobPropertyBag, Document, Event, FileReader, HtmlAnchorElement, HtmlButtonElement,
+        HtmlElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement, Storage, Url,
+        UrlSearchParams, Window,
+    };
+
+    const SCENE_STORAGE_KEY: &str = "snapdraw.scene.v3";
+    const THEME_STORAGE_KEY: &str = "snapdraw.theme";
+
+    fn local_storage(win: &Window) -> Option<Storage> {
+        win.local_storage().ok().flatten()
+    }
+
+    fn query_param_is_truthy(win: &Window, name: &str) -> bool {
+        let Ok(search) = win.location().search() else {
+            return false;
+        };
+        let Ok(params) = UrlSearchParams::new_with_str(&search) else {
+            return false;
+        };
+        matches!(params.get(name).as_deref(), Some("1" | "true" | "yes"))
+    }
+
+    fn download_text_file(doc: &Document, filename: &str, mime: &str, content: &str) {
+        let parts = Array::new();
+        parts.push(&JsValue::from_str(content));
+        let bag = BlobPropertyBag::new();
+        bag.set_type(mime);
+        let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &bag) else {
+            return;
+        };
+        let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+            return;
+        };
+        if let Ok(el) = doc.create_element("a") {
+            if let Ok(a) = el.dyn_into::<HtmlAnchorElement>() {
+                a.set_href(&url);
+                a.set_download(filename);
+                a.set_attribute("style", "display:none").ok();
+                if let Some(body) = doc.body() {
+                    let _ = body.append_child(&a);
+                    a.click();
+                    let _ = body.remove_child(&a);
+                }
+            }
+        }
+        let _ = Url::revoke_object_url(&url);
+    }
+
+    fn normalize_theme_mode(raw: &str) -> &str {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => "auto",
+            "dark" => "dark",
+            "mocha" => "mocha",
+            "nord" => "nord",
+            _ => "light",
+        }
+    }
+
+    fn serde_to_js(value: &Value) -> JsValue {
+        serde_json::to_string(value)
+            .ok()
+            .and_then(|s| JSON::parse(&s).ok())
+            .unwrap_or(JsValue::NULL)
+    }
+
+    fn js_to_serde(val: &JsValue) -> Value {
+        if val.is_undefined() || val.is_null() {
+            return Value::Object(serde_json::Map::new());
+        }
+        JSON::stringify(val)
+            .ok()
+            .and_then(|s| s.as_string())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+    }
+
+    fn install_window_bridge(
+        win: &Window,
+        drawer: SnapChemDrawer,
+        theme_select: HtmlSelectElement,
+        examples_select: HtmlSelectElement,
+        suppress_save: Rc<Cell<bool>>,
+    ) -> Result<(), JsValue> {
+        let obj = js_sys::Object::new();
+        Reflect::set(&obj, &JsValue::from_str("ready"), &JsValue::TRUE)?;
+
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move |command: String, args: JsValue| {
+                let res = d.execute_drawer_command(&command, js_to_serde(&args));
+                serde_to_js(&serde_json::to_value(res).unwrap_or(Value::Null))
+            }) as Box<dyn FnMut(String, JsValue) -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("execute"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || {
+                serde_to_js(&serde_json::to_value(d.drawer_manifest()).unwrap_or(Value::Null))
+            }) as Box<dyn FnMut() -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("manifest"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb =
+                Closure::wrap(Box::new(move || serde_to_js(&d.snapshot_json()))
+                    as Box<dyn FnMut() -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("snapshot"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || {
+                serde_to_js(&serde_json::to_value(d.hover_summary()).unwrap_or(Value::Null))
+            }) as Box<dyn FnMut() -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("hover"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move |raw: String| match d.import_v3(&raw) {
+                Ok(()) => JsValue::TRUE,
+                Err(err) => {
+                    web_sys::console::error_1(&JsValue::from_str(&err.to_string()));
+                    JsValue::FALSE
+                }
+            }) as Box<dyn FnMut(String) -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("importV3"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || match d.export_v3() {
+                Ok(v3) => JsValue::from_str(&v3),
+                Err(_) => JsValue::from_str("{}"),
+            }) as Box<dyn FnMut() -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("exportV3"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let sel = theme_select.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |id: String| {
+                let mode = normalize_theme_mode(&id);
+                d.set_system_prefers_dark(system_prefers_dark());
+                match d.set_theme(mode) {
+                    Ok(_) => {
+                        sel.set_value(mode);
+                        if let Some(ls) = local_storage(&w) {
+                            let _ = ls.set_item(THEME_STORAGE_KEY, mode);
+                        }
+                        JsValue::TRUE
+                    }
+                    Err(_) => JsValue::FALSE,
+                }
+            }) as Box<dyn FnMut(String) -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("setTheme"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || {
+                let arr = Array::new();
+                for id in d.list_themes() {
+                    arr.push(&JsValue::from_str(&id));
+                }
+                arr.push(&JsValue::from_str("system"));
+                arr.into()
+            }) as Box<dyn FnMut() -> JsValue>);
+            Reflect::set(&obj, &JsValue::from_str("listThemes"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move |tool: String| d.set_tool(&tool).is_ok())
+                as Box<dyn FnMut(String) -> bool>);
+            Reflect::set(&obj, &JsValue::from_str("setTool"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || {
+                d.render_now();
+            }) as Box<dyn FnMut()>);
+            Reflect::set(&obj, &JsValue::from_str("renderNow"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let ex_sel = examples_select.clone();
+            let sup = suppress_save.clone();
+            let cb = Closure::wrap(Box::new(move |id: String| {
+                if let Some(scene) = build_example_scene(&id) {
+                    sup.set(true);
+                    d.load_scene(scene, false, true);
+                    d.zoom_to_fit();
+                    d.render_now();
+                    sup.set(false);
+                    ex_sel.set_value(&id);
+                    true
+                } else {
+                    false
+                }
+            }) as Box<dyn FnMut(String) -> bool>);
+            Reflect::set(&obj, &JsValue::from_str("loadExample"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || d.export_svg()) as Box<dyn FnMut() -> String>);
+            Reflect::set(&obj, &JsValue::from_str("exportSvg"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb =
+                Closure::wrap(Box::new(move || d.export_smiles()) as Box<dyn FnMut() -> String>);
+            Reflect::set(&obj, &JsValue::from_str("exportSmiles"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || d.export_mol()) as Box<dyn FnMut() -> String>);
+            Reflect::set(&obj, &JsValue::from_str("exportMol"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move || d.export_sdf()) as Box<dyn FnMut() -> String>);
+            Reflect::set(&obj, &JsValue::from_str("exportSdf"), cb.as_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer;
+            let cb = Closure::wrap(Box::new(move || d.export_cdxml().unwrap_or_default())
+                as Box<dyn FnMut() -> String>);
+            Reflect::set(&obj, &JsValue::from_str("exportCdxml"), cb.as_ref())?;
+            cb.forget();
+        }
+
+        Reflect::set(win.as_ref(), &JsValue::from_str("snapdraw"), &obj)?;
+        Ok(())
+    }
+
+    fn add_option(
+        doc: &Document,
+        select: &HtmlSelectElement,
+        value: &str,
+        label: &str,
+    ) -> Result<(), JsValue> {
+        let opt: HtmlOptionElement = doc.create_element("option")?.dyn_into()?;
+        opt.set_value(value);
+        opt.set_text_content(Some(label));
+        select.append_child(&opt)?;
+        Ok(())
+    }
+
+    #[wasm_bindgen]
+    pub fn boot_snapdraw() -> Result<(), JsValue> {
+        let win = web_sys::window().ok_or_else(|| JsValue::from_str("No window"))?;
+        let doc = win
+            .document()
+            .ok_or_else(|| JsValue::from_str("No document"))?;
+        let root = doc
+            .get_element_by_id("root")
+            .ok_or_else(|| JsValue::from_str("Missing #root mount element"))?;
+        root.set_inner_html("");
+        ensure_shell_styles(&doc);
+
+        let shell: HtmlElement = doc.create_element("div")?.dyn_into()?;
+        shell.set_class_name("sd-shell");
+        root.append_child(&shell)?;
+
+        let header = doc.create_element("header")?;
+        header.set_class_name("sd-header");
+        header.set_attribute("data-testid", "snapdraw-header")?;
+        shell.append_child(&header)?;
+
+        let brand = doc.create_element("div")?;
+        brand.set_class_name("sd-brand");
+        brand.set_inner_html(&render_svg_class(ICON_SNAPCHEM_TREE, ""));
+        let brand_lbl = doc.create_element("span")?;
+        brand_lbl.set_text_content(Some("SnapDraw"));
+        brand.append_child(&brand_lbl)?;
+        header.append_child(&brand)?;
+
+        let controls = doc.create_element("div")?;
+        controls.set_class_name("sd-controls");
+        header.append_child(&controls)?;
+
+        let examples_select: HtmlSelectElement = doc.create_element("select")?.dyn_into()?;
+        examples_select.set_class_name("sd-select");
+        examples_select.set_attribute("data-testid", "snapdraw-examples")?;
+        examples_select.set_attribute("aria-label", "Load example structure")?;
+        for ex in EXAMPLES {
+            add_option(&doc, &examples_select, ex.id, ex.label)?;
+        }
+        controls.append_child(&examples_select)?;
+
+        let file_input: HtmlInputElement = doc.create_element("input")?.dyn_into()?;
+        file_input.set_type("file");
+        file_input.set_accept(".snapdraw,.json,.mol,.sdf,.cdxml,.smi");
+        file_input.set_attribute("style", "display:none")?;
+        file_input.set_attribute("data-testid", "snapdraw-file-input")?;
+        controls.append_child(&file_input)?;
+
+        let open_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        open_btn.set_type("button");
+        open_btn.set_class_name("sd-control-btn");
+        open_btn.set_attribute("data-testid", "snapdraw-open-btn")?;
+        open_btn.set_inner_html(&format!(
+            "{}<span>Open</span>",
+            render_svg_class(ICON_FOLDER_OPEN, "w-3.5 h-3.5")
+        ));
+        controls.append_child(&open_btn)?;
+
+        let save_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        save_btn.set_type("button");
+        save_btn.set_class_name("sd-control-btn");
+        save_btn.set_attribute("data-testid", "snapdraw-save-btn")?;
+        save_btn.set_inner_html(&format!(
+            "{}<span>Save .snapdraw</span>",
+            render_svg_class(ICON_EXPORT, "w-3.5 h-3.5")
+        ));
+        controls.append_child(&save_btn)?;
+
+        let theme_select: HtmlSelectElement = doc.create_element("select")?.dyn_into()?;
+        theme_select.set_class_name("sd-select");
+        theme_select.set_attribute("data-testid", "snapdraw-theme-select")?;
+        theme_select.set_attribute("aria-label", "Theme")?;
+        for (id, label) in [
+            ("auto", "Theme: System"),
+            ("light", "Theme: Light"),
+            ("dark", "Theme: Dark"),
+            ("mocha", "Theme: Mocha"),
+            ("nord", "Theme: Nord"),
+        ] {
+            add_option(&doc, &theme_select, id, label)?;
+        }
+        controls.append_child(&theme_select)?;
+
+        let gh_link = doc.create_element("a")?;
+        gh_link.set_class_name("sd-link");
+        gh_link.set_attribute("href", "https://github.com/zogentry/snapdraw")?;
+        gh_link.set_attribute("target", "_blank")?;
+        gh_link.set_attribute("rel", "noopener noreferrer")?;
+        gh_link.set_text_content(Some("GitHub"));
+        controls.append_child(&gh_link)?;
+
+        let stage = doc.create_element("main")?;
+        stage.set_class_name("sd-stage");
+        shell.append_child(&stage)?;
+
+        let drawer_host = doc.create_element("div")?;
+        drawer_host.set_class_name("sd-drawer-host");
+        stage.append_child(&drawer_host)?;
+
+        let saved_theme = local_storage(&win)
+            .and_then(|s| s.get_item(THEME_STORAGE_KEY).ok().flatten())
+            .map(|t| normalize_theme_mode(&t).to_owned())
+            .unwrap_or_else(|| "light".to_owned());
+
+        let drawer = SnapChemDrawer::new(DrawerOptions {
+            initial_theme_id: saved_theme.clone(),
+            ..DrawerOptions::default()
+        });
+        drawer.set_system_prefers_dark(system_prefers_dark());
+        drawer
+            .mount(&drawer_host)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+        theme_select.set_value(&saved_theme);
+        apply_theme_vars(&doc, &drawer.active_theme());
+
+        let suppress_save = Rc::new(Cell::new(true));
+
+        // Initial scene restore unless `?blank=1` is requested
+        let start_blank = query_param_is_truthy(&win, "blank");
+        if start_blank {
+            examples_select.set_value("blank");
+        } else if let Some(saved_v3) =
+            local_storage(&win).and_then(|s| s.get_item(SCENE_STORAGE_KEY).ok().flatten())
+        {
+            if drawer.import_v3(&saved_v3).is_ok() {
+                drawer.render_now();
+            }
+        } else if let Some(caffeine) = build_example_scene("caffeine") {
+            drawer.load_scene(caffeine, false, false);
+            drawer.zoom_to_fit();
+            drawer.render_now();
+            examples_select.set_value("caffeine");
+        }
+        suppress_save.set(false);
+
+        // Persist scene changes locally in localStorage
+        {
+            let d = drawer.clone();
+            let w = win.clone();
+            let sup = suppress_save.clone();
+            drawer.on_scene_change(move |_| {
+                if sup.get() {
+                    return;
+                }
+                if let (Some(ls), Ok(v3)) = (local_storage(&w), d.export_v3()) {
+                    let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
+                }
+            });
+        }
+
+        // Sync theme selector + document variables on theme change
+        {
+            let doc_c = doc.clone();
+            drawer.on_theme_change(move |active| {
+                apply_theme_vars(&doc_c, active);
+            });
+        }
+
+        // Example selector handler
+        {
+            let d = drawer.clone();
+            let sel = examples_select.clone();
+            let sup = suppress_save.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                let val = sel.value();
+                if let Some(scene) = build_example_scene(&val) {
+                    sup.set(true);
+                    d.load_scene(scene, false, true);
+                    d.zoom_to_fit();
+                    d.render_now();
+                    sup.set(false);
+                    if val == "blank" {
+                        if let Some(ls) = local_storage(&w) {
+                            let _ = ls.remove_item(SCENE_STORAGE_KEY);
+                        }
+                    } else if let (Some(ls), Ok(v3)) = (local_storage(&w), d.export_v3()) {
+                        let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
+                    }
+                }
+            }) as Box<dyn FnMut(Event)>);
+            examples_select
+                .add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        // Open button + file input handler
+        {
+            let fi = file_input.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                fi.click();
+            }) as Box<dyn FnMut(Event)>);
+            open_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+        {
+            let d = drawer.clone();
+            let fi = file_input.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                let Some(files) = fi.files() else { return };
+                let Some(file) = files.item(0) else { return };
+                let file_name = file.name();
+                let Ok(reader) = FileReader::new() else {
+                    return;
+                };
+                let reader_c = reader.clone();
+                let d_c = d.clone();
+                let onload = Closure::wrap(Box::new(move |_: Event| {
+                    if let Ok(res) = reader_c.result() {
+                        if let Some(text) = res.as_string() {
+                            if d_c.import_text_auto(&text, Some(&file_name), true).is_err() {
+                                let _ = d_c.import_v3(&text);
+                            }
+                            d_c.render_now();
+                        }
+                    }
+                }) as Box<dyn FnMut(Event)>);
+                reader.set_onload(Some(onload.as_ref().unchecked_ref()));
+                onload.forget();
+                let _ = reader.read_as_text(&file);
+                fi.set_value("");
+            }) as Box<dyn FnMut(Event)>);
+            file_input.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        // Save .snapdraw handler
+        {
+            let d = drawer.clone();
+            let doc_c = doc.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                if let Ok(v3) = d.export_v3() {
+                    download_text_file(&doc_c, "snapdraw-scene.snapdraw", "application/json", &v3);
+                }
+            }) as Box<dyn FnMut(Event)>);
+            save_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        // Theme selector handler
+        {
+            let d = drawer.clone();
+            let sel = theme_select.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                let mode = normalize_theme_mode(&sel.value()).to_owned();
+                d.set_system_prefers_dark(system_prefers_dark());
+                if d.set_theme(&mode).is_ok() {
+                    if let Some(ls) = local_storage(&w) {
+                        let _ = ls.set_item(THEME_STORAGE_KEY, &mode);
+                    }
+                }
+            }) as Box<dyn FnMut(Event)>);
+            theme_select.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        // System dark mode listener
+        if let Ok(Some(mql)) = win.match_media("(prefers-color-scheme: dark)") {
+            let d = drawer.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                d.set_system_prefers_dark(system_prefers_dark());
+            }) as Box<dyn FnMut(Event)>);
+            let _ = mql.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+
+        install_window_bridge(&win, drawer, theme_select, examples_select, suppress_save)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use web_app::boot_snapdraw;

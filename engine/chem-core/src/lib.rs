@@ -1,0 +1,82 @@
+#![deny(clippy::all)]
+#![forbid(unsafe_code)]
+
+//! Pure-Rust chemical domain kernel, geometry & interaction planners, SnapDraw v3
+//! (`"3.0.0"`) JSON codec, ELN stoichiometry/protocol state, and composable UI registries.
+//!
+//! Zero `web-sys`, zero `wasm-bindgen`, zero unsafe code — compiles identically on native
+//! targets (`cargo test`) and `wasm32-unknown-unknown`.
+
+pub mod abbreviations;
+pub mod codec;
+pub mod elements;
+pub mod experiment;
+pub mod ghs;
+pub mod import;
+pub mod ionic;
+pub mod layout;
+pub mod model;
+pub mod registries;
+pub mod scene;
+pub mod stereo;
+
+pub use abbreviations::{
+    abbreviation_by_symbol, all_abbreviations, derive_element_from_label, expand_label_composition,
+    filter_label_suggestions, get_all_label_suggestions, Abbreviation, CondensedExpansion,
+    LabelSuggestion, SuggestionKind, ABBREVIATIONS,
+};
+pub use codec::{
+    ChemicalCodec, ChemicalFormat, CodecCapabilities, CodecDescriptor, CodecRegistry,
+    EncodeOptions, SnapDrawV3Codec,
+};
+pub use elements::{
+    all_elements, cpk_color, element_by_atomic_number, element_by_symbol, implicit_hydrogens,
+    is_element_symbol, should_use_cpk, ChemicalElement, ELECTRON_MASS, ELEMENTS,
+};
+pub use experiment::{
+    compute_line_diff, format_reagent_chip_text, insert_into_protocol_section,
+    is_inorganic_formula, suggest_protocol_completions, DiffLineKind, ExperimentMoleculeSync,
+    ExperimentRole, ExperimentState, GramsPerMl, GramsPerMol, Milligrams, Milliliters, Millimoles,
+    Molar, ProtocolCompletion, ProtocolDiffLine, ProtocolDiffSummary, ProtocolDocument,
+    QuantityBasis, QuantityInputs, ReactionConditions, ReagentRow, PROTOCOL_SECTION_ORDER,
+};
+pub use ghs::{
+    derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, ghs_label, ghs_tooltip,
+    h_statement, GhsSafetyData,
+};
+pub use model::{
+    scene_to_v3_json, v3_json_to_scene, ArrowKind, ArrowNode, AtomId, AtomNode, BondEdge, BondId,
+    BondOrder, BondStereo, CoreError, DoubleOrient, MoleculeId, Point, SceneSnapshot, TextNode,
+    VisualRectNode, MAX_CANVAS_ID, V3_FORMAT_VERSION,
+};
+pub use registries::{
+    dark_theme, light_theme, mocha_theme, nord_theme, normalize_key_chord, AgentAtomInfo,
+    AgentBondInfo, AgentBounds, AgentEvent, AgentManifest, AgentMoleculeInfo, AgentPageInfo,
+    AgentSnapshot, AgentTemplateSummary, AgentTextInfo, AgentThemeInfo, AgentThemeSummary,
+    AgentViewportInfo, AppMode, CanvasPalette, ColorScheme, CommandCategory, CommandDescriptor,
+    CommandExecutionResult, CommandParamSchema, KeyBinding, KeyEventInput, KeymapRegistry,
+    OverlayId, OverlayRegistry, OverlayState, PanelRegistry, PanelSlot, PanelState, ParamType,
+    ThemeDefinition, ThemeRegistry,
+};
+pub use scene::{
+    apply_hover_plan, box_select, compute_component_properties, compute_molecular_properties,
+    compute_molecule_properties, compute_scene_component_properties, connected_components,
+    delete_atoms, delete_bond, delete_molecule, dist_to_segment, duplicate_atoms, flip_atoms,
+    fused_polygon_points, hit_atom, hit_atom_within, hit_bond, hit_bond_within, lasso_select,
+    nudge_atoms, optimal_extension_angle, pick_surviving_fragment, place_ring_blank,
+    place_ring_fused, place_ring_spiro, plan_drag_grow_bond, plan_drag_grow_ring, plan_hover,
+    reconcile_fragment_ownership, regular_polygon_blank, rotate_atoms, shortest_cycle_centroid,
+    spiro_polygon_points, DrawingTool, FlipAxis, HoverKind, HoverMode, HoverPlan,
+    MolecularProperties, PlannedBond, PlannedEndpoint, UndoHistory, DEFAULT_BOND_LENGTH,
+    HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
+};
+
+pub use import::{parse_cdxml, parse_formula_mw, parse_mol, parse_sdf, parse_smiles};
+pub use ionic::{
+    counterion_key, counterion_spec, extract_smiles_elements, has_inorganic_elements,
+    is_ionic_compound, net_charge_from_smiles, next_counterion, parent_charge_for_counterion,
+    preferred_charge_mode, should_render_as_inorganic_text, ChargeMode, CounterionSpec,
+    CATION_START_INDEX, COUNTERION_CYCLE, ORGANIC_ELEMENTS,
+};
+pub use layout::{clean_scene_2d, layout_2d_graph, normalize_scene_scale, CANONICAL_BOND_LENGTH};
+pub use stereo::{perceive_stereochemistry, DoubleBondStereo, StereoAnnotation, TetrahedralStereo};

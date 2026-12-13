@@ -1,0 +1,494 @@
+use super::common::{
+    assign_molecule_ids, build_bond_edges, count_distinct_molecules, kekulize_aromatic_bonds,
+    normalize_atom_symbol, IMPORT_CENTER_X, IMPORT_CENTER_Y,
+};
+use crate::elements::{element_by_atomic_number, element_by_symbol};
+use crate::layout::normalize_scene_scale;
+use crate::model::{
+    ArrowNode, AtomId, AtomNode, BondEdge, BondOrder, BondStereo, CoreError, MoleculeId,
+    SceneSnapshot, TextNode,
+};
+use std::collections::HashMap;
+
+struct RawAtom {
+    xml_id: String,
+    x: f64,
+    y: f64,
+    element: String,
+    label: Option<String>,
+    charge: i32,
+    isotope: Option<u32>,
+}
+
+struct RawBond {
+    b_xml: String,
+    e_xml: String,
+    order: BondOrder,
+    is_arom: bool,
+    stereo: BondStereo,
+    swap_dir: bool,
+}
+
+struct OpenText {
+    x: f64,
+    y: f64,
+    text: String,
+    attached_to_atom: Option<usize>,
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn parse_xml_attr_value(attr_str: &str, bytes: &[u8], i: &mut usize) -> String {
+    let len = bytes.len();
+    if bytes[*i] == b'"' || bytes[*i] == b'\'' {
+        let quote = bytes[*i];
+        *i += 1;
+        let val_start = *i;
+        while *i < len && bytes[*i] != quote {
+            *i += 1;
+        }
+        let slice = &attr_str[val_start..*i];
+        if *i < len {
+            *i += 1;
+        }
+        xml_unescape(slice)
+    } else {
+        let val_start = *i;
+        while *i < len && !bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        xml_unescape(&attr_str[val_start..*i])
+    }
+}
+
+fn parse_xml_attrs(attr_str: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = attr_str.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        if i == key_start {
+            i += 1;
+            continue;
+        }
+        let key = &attr_str[key_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val = parse_xml_attr_value(attr_str, bytes, &mut i);
+        map.insert(key.to_owned(), val);
+    }
+    map
+}
+
+fn parse_pair_f64(raw: &str) -> Option<(f64, f64)> {
+    let mut it = raw.split_whitespace();
+    let x: f64 = it.next()?.parse().ok()?;
+    let y: f64 = it.next()?.parse().ok()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+#[derive(Default)]
+struct CdxmlParseState {
+    raw_atoms: Vec<RawAtom>,
+    raw_bonds: Vec<RawBond>,
+    raw_arrows: Vec<(f64, f64, f64, f64)>,
+    raw_texts: Vec<(f64, f64, String)>,
+    node_stack: Vec<usize>,
+    text_stack: Vec<OpenText>,
+    in_s_tag: bool,
+    tag_stack: Vec<String>,
+}
+
+impl CdxmlParseState {
+    fn handle_close_tag(&mut self, name: &str) {
+        if name == "s" {
+            self.in_s_tag = false;
+        } else if name == "t" {
+            if let Some(done_t) = self.text_stack.pop() {
+                let clean = done_t.text.trim().to_owned();
+                if !clean.is_empty() {
+                    if let Some(a_idx) = done_t.attached_to_atom {
+                        if self.raw_atoms[a_idx].label.is_none() {
+                            let (elem, lbl) = normalize_atom_symbol(&clean);
+                            self.raw_atoms[a_idx].element = elem;
+                            self.raw_atoms[a_idx].label = lbl.or_else(|| {
+                                // Preserve element symbol if multi-atom group wasn't explicit
+                                (clean != self.raw_atoms[a_idx].element).then_some(clean)
+                            });
+                        }
+                    } else {
+                        self.raw_texts.push((done_t.x, done_t.y, clean));
+                    }
+                }
+            }
+        } else if name == "n" && self.tag_stack.last().map(String::as_str) == Some("n") {
+            self.node_stack.pop();
+        }
+        if let Some(pos) = self.tag_stack.iter().rposition(|t| t == name) {
+            self.tag_stack.truncate(pos);
+        }
+    }
+
+    fn push_node_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
+        let xml_id = attrs.get("id").cloned().unwrap_or_default();
+        let (x, y) = attrs
+            .get("p")
+            .and_then(|p| parse_pair_f64(p))
+            .unwrap_or((0.0, 0.0));
+        let elem_num: u8 = attrs
+            .get("Element")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(6);
+        let default_sym = element_by_atomic_number(elem_num)
+            .map_or("C", |e| e.symbol)
+            .to_owned();
+        let (elem, label) = if let Some(lbl) = attrs.get("Label") {
+            let (e, custom) = normalize_atom_symbol(lbl);
+            (e, custom.or_else(|| Some(lbl.clone())))
+        } else {
+            (default_sym, None)
+        };
+        let charge: i32 = attrs
+            .get("Charge")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let isotope: Option<u32> = attrs
+            .get("Isotope")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0);
+        let idx = self.raw_atoms.len();
+        self.raw_atoms.push(RawAtom {
+            xml_id,
+            x,
+            y,
+            element: elem,
+            label,
+            charge,
+            isotope,
+        });
+        if !self_closing {
+            self.node_stack.push(idx);
+            self.tag_stack.push("n".to_owned());
+        }
+    }
+
+    fn push_bond_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
+        let b_xml = attrs.get("B").cloned().unwrap_or_default();
+        let e_xml = attrs.get("E").cloned().unwrap_or_default();
+        if !b_xml.is_empty() && !e_xml.is_empty() {
+            let order_raw = attrs.get("Order").map(String::as_str).unwrap_or("1");
+            let (order, is_arom) = match order_raw {
+                "2" => (BondOrder::Double, false),
+                "3" => (BondOrder::Triple, false),
+                "1.5" => (BondOrder::Single, true),
+                _ => (BondOrder::Single, false),
+            };
+            let disp = attrs.get("Display").map(String::as_str).unwrap_or("");
+            let (stereo, swap_dir) = match disp {
+                "WedgeBegin" => (BondStereo::Wedge, false),
+                "WedgeEnd" => (BondStereo::Wedge, true),
+                "WedgedHashBegin" | "HashBegin" => (BondStereo::Dash, false),
+                "WedgedHashEnd" | "HashEnd" => (BondStereo::Dash, true),
+                "Wavy" if order == BondOrder::Double => (BondStereo::DoubleEither, false),
+                "Wavy" => (BondStereo::Racemic, false),
+                _ => (BondStereo::None, false),
+            };
+            self.raw_bonds.push(RawBond {
+                b_xml,
+                e_xml,
+                order,
+                is_arom,
+                stereo,
+                swap_dir,
+            });
+        }
+        if !self_closing {
+            self.tag_stack.push("b".to_owned());
+        }
+    }
+
+    fn push_graphic_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
+        let has_arrow = attrs.contains_key("ArrowType")
+            || attrs.get("GraphicType").is_some_and(|v| v == "Line");
+        if has_arrow {
+            if let (Some(tail), Some(head)) = (
+                attrs.get("Tail3D").and_then(|v| parse_pair_f64(v)),
+                attrs.get("Head3D").and_then(|v| parse_pair_f64(v)),
+            ) {
+                self.raw_arrows.push((tail.0, tail.1, head.0, head.1));
+            } else if let Some(bb) = attrs.get("BoundingBox") {
+                let nums: Vec<f64> = bb
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f64>().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    // Matches export_scene_cdxml convention BoundingBox="x2 y2 x1 y1"
+                    self.raw_arrows.push((nums[2], nums[3], nums[0], nums[1]));
+                }
+            }
+        }
+        if !self_closing {
+            self.tag_stack.push("graphic".to_owned());
+        }
+    }
+
+    fn handle_open_tag(&mut self, trimmed: &str) {
+        let self_closing = trimmed.ends_with('/');
+        let tag_body = trimmed.trim_end_matches('/').trim();
+        let (tag_name, attr_str) = match tag_body.find(char::is_whitespace) {
+            Some(sp) => (&tag_body[..sp], &tag_body[sp..]),
+            None => (tag_body, ""),
+        };
+        let attrs = parse_xml_attrs(attr_str);
+
+        match tag_name {
+            "n" => self.push_node_tag(&attrs, self_closing),
+            "b" => self.push_bond_tag(&attrs, self_closing),
+            "t" if !self_closing => {
+                let (x, y) = attrs
+                    .get("p")
+                    .and_then(|p| parse_pair_f64(p))
+                    .unwrap_or((IMPORT_CENTER_X, IMPORT_CENTER_Y));
+                self.text_stack.push(OpenText {
+                    x,
+                    y,
+                    text: String::new(),
+                    attached_to_atom: self.node_stack.last().copied(),
+                });
+                self.tag_stack.push("t".to_owned());
+            }
+            "s" if !self_closing => {
+                self.in_s_tag = true;
+                self.tag_stack.push("s".to_owned());
+            }
+            "graphic" => self.push_graphic_tag(&attrs, self_closing),
+            _ if !self_closing => self.tag_stack.push(tag_name.to_owned()),
+            _ => {}
+        }
+    }
+}
+
+fn parse_cdxml_stream(input: &str) -> CdxmlParseState {
+    let mut state = CdxmlParseState::default();
+    let mut rest = input;
+    while let Some(lt) = rest.find('<') {
+        let text_before = &rest[..lt];
+        if state.in_s_tag {
+            if let Some(top_t) = state.text_stack.last_mut() {
+                top_t.text.push_str(&xml_unescape(text_before));
+            }
+        }
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let inner = &after_lt[..gt];
+        rest = &after_lt[gt + 1..];
+
+        let trimmed = inner.trim();
+        if trimmed.is_empty() || trimmed.starts_with('?') || trimmed.starts_with('!') {
+            continue;
+        }
+        if let Some(close_name) = trimmed.strip_prefix('/') {
+            state.handle_close_tag(close_name.trim());
+        } else {
+            state.handle_open_tag(trimmed);
+        }
+    }
+    state
+}
+
+fn build_cdxml_atoms(
+    raw_atoms: Vec<RawAtom>,
+) -> (
+    Vec<AtomNode>,
+    HashMap<String, usize>,
+    Vec<&'static str>,
+    Vec<i32>,
+) {
+    let mut xml_to_idx = HashMap::with_capacity(raw_atoms.len());
+    let mut atoms = Vec::with_capacity(raw_atoms.len());
+    let mut atom_elements = Vec::with_capacity(raw_atoms.len());
+    let mut atom_charges = Vec::with_capacity(raw_atoms.len());
+
+    for (idx, ra) in raw_atoms.into_iter().enumerate() {
+        if !ra.xml_id.is_empty() {
+            xml_to_idx.insert(ra.xml_id, idx);
+        }
+        atom_elements.push(element_by_symbol(&ra.element).map_or("C", |e| e.symbol));
+        atom_charges.push(ra.charge);
+        atoms.push(AtomNode {
+            id: AtomId((idx + 1) as u64),
+            x: ra.x,
+            y: ra.y,
+            element: ra.element,
+            label: ra.label,
+            charge: ra.charge,
+            isotope: ra.isotope,
+            molecule_id: MoleculeId::new("mol-1"),
+        });
+    }
+
+    (atoms, xml_to_idx, atom_elements, atom_charges)
+}
+
+fn build_cdxml_bonds(
+    raw_bonds: Vec<RawBond>,
+    xml_to_idx: &HashMap<String, usize>,
+    atoms: &[AtomNode],
+    atom_elements: &[&str],
+    atom_charges: &[i32],
+) -> Vec<BondEdge> {
+    let mut bond_pairs = Vec::with_capacity(raw_bonds.len());
+    let mut bond_orders = Vec::with_capacity(raw_bonds.len());
+    let mut bond_arom = Vec::with_capacity(raw_bonds.len());
+    let mut bond_stereos = Vec::with_capacity(raw_bonds.len());
+
+    for rb in raw_bonds {
+        let (Some(&ib), Some(&ie)) = (xml_to_idx.get(&rb.b_xml), xml_to_idx.get(&rb.e_xml)) else {
+            continue;
+        };
+        if ib == ie {
+            continue;
+        }
+        let (u, v) = if rb.swap_dir { (ie, ib) } else { (ib, ie) };
+        bond_pairs.push((u, v));
+        bond_orders.push(rb.order);
+        bond_arom.push(rb.is_arom);
+        bond_stereos.push(rb.stereo);
+    }
+
+    let atom_aromatic = vec![false; atoms.len()];
+    let atom_exp_h = vec![None; atoms.len()];
+    kekulize_aromatic_bonds(
+        atom_elements,
+        atom_charges,
+        &atom_aromatic,
+        &atom_exp_h,
+        &bond_pairs,
+        &mut bond_orders,
+        &bond_arom,
+    );
+
+    build_bond_edges(atoms, &bond_pairs, &bond_orders, &bond_stereos)
+}
+
+fn scale_cdxml_overlays(
+    atoms: &mut [AtomNode],
+    bonds: &[BondEdge],
+    raw_arrows: Vec<(f64, f64, f64, f64)>,
+    raw_texts: Vec<(f64, f64, String)>,
+) -> (Vec<ArrowNode>, Vec<TextNode>) {
+    // Track bounding box before scaling so arrows/texts scale together cleanly with atoms
+    let mut scale_factor = 1.0f64;
+    let mut shift = (0.0f64, 0.0f64);
+    if !atoms.is_empty() {
+        let before: Vec<(f64, f64)> = atoms.iter().map(|a| (a.x, a.y)).collect();
+        assign_molecule_ids(atoms, bonds);
+        normalize_scene_scale(atoms, bonds, false, IMPORT_CENTER_X, IMPORT_CENTER_Y);
+        if atoms.len() >= 2 {
+            let dx0 = (before[1].0 - before[0].0).hypot(before[1].1 - before[0].1);
+            let dx1 = (atoms[1].x - atoms[0].x).hypot(atoms[1].y - atoms[0].y);
+            if dx0 > 1e-6 && dx1 > 1e-6 {
+                scale_factor = dx1 / dx0;
+            }
+        }
+        shift = (
+            atoms[0].x - before[0].0 * scale_factor,
+            atoms[0].y - before[0].1 * scale_factor,
+        );
+    }
+
+    let arrows = raw_arrows
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x1, y1, x2, y2))| {
+            ArrowNode::reaction(
+                format!("arrow-{}", i + 1),
+                x1 * scale_factor + shift.0,
+                y1 * scale_factor + shift.1,
+                x2 * scale_factor + shift.0,
+                y2 * scale_factor + shift.1,
+            )
+        })
+        .collect();
+
+    let texts = raw_texts
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y, content))| {
+            TextNode::new(
+                format!("text-{}", i + 1),
+                x * scale_factor + shift.0,
+                y * scale_factor + shift.1,
+                content,
+            )
+        })
+        .collect();
+
+    (arrows, texts)
+}
+
+/// Decode a CambridgeSoft `.cdxml` document into a scaled [`SceneSnapshot`].
+pub fn parse_cdxml(input: &str) -> Result<SceneSnapshot, CoreError> {
+    if !input.contains("<CDXML") && !input.contains("<cdxml") {
+        return Err(CoreError::InvalidInput(
+            "Input is not a valid CDXML document.".to_owned(),
+        ));
+    }
+
+    let state = parse_cdxml_stream(input);
+    if state.raw_atoms.is_empty() && state.raw_arrows.is_empty() && state.raw_texts.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "CDXML document contains no atoms, arrows, or annotations.".to_owned(),
+        ));
+    }
+
+    let (mut atoms, xml_to_idx, atom_elements, atom_charges) = build_cdxml_atoms(state.raw_atoms);
+    let bonds = build_cdxml_bonds(
+        state.raw_bonds,
+        &xml_to_idx,
+        &atoms,
+        &atom_elements,
+        &atom_charges,
+    );
+    let (arrows, texts) =
+        scale_cdxml_overlays(&mut atoms, &bonds, state.raw_arrows, state.raw_texts);
+    let next_molecule_seq = count_distinct_molecules(&atoms);
+
+    Ok(SceneSnapshot {
+        next_atom_id: (atoms.len() + 1) as u64,
+        next_bond_id: (bonds.len() + 1) as u64,
+        next_molecule_seq,
+        atoms,
+        bonds,
+        arrows,
+        texts,
+        molecule_safety: Default::default(),
+        rects: Vec::new(),
+    })
+}

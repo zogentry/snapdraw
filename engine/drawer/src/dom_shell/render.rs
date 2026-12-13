@@ -1,0 +1,641 @@
+use super::helpers::css_var;
+use super::DomShell;
+use crate::render_cache::{estimate_text_box_size, RenderCache, ATOM_FONT_FAMILY, BOND_PERIOD};
+use crate::session::DrawerSession;
+use snapdraw_core::elements::cpk_color;
+use snapdraw_core::model::{AtomId, AtomNode, BondOrder, BondStereo};
+use snapdraw_core::registries::{CanvasPalette, ThemeDefinition};
+use snapdraw_core::scene::HoverKind;
+use snapdraw_web_ui::atom_label::SUPERSCRIPT_FONT_RATIO;
+use std::collections::{HashMap, HashSet};
+use wasm_bindgen::{JsCast, JsValue};
+use web_sys::{CanvasRenderingContext2d, HtmlElement};
+
+impl DomShell {
+    pub(super) fn ensure_cache_browser(&self, session: &mut DrawerSession) -> RenderCache {
+        let vp = &self.viewport;
+        let ctx_opt: Option<CanvasRenderingContext2d> = vp
+            .canvas()
+            .get_context("2d")
+            .ok()
+            .flatten()
+            .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok());
+        let atom_font_size = session.style.atom_font_size_px;
+        session
+            .ensure_render_cache_with_text(
+                move |el, text, charge, anchor_right| {
+                    if let Ok(vec) = vp.measure_atom_label_anchored(
+                        el,
+                        text,
+                        charge,
+                        anchor_right,
+                        atom_font_size,
+                        ATOM_FONT_FAMILY,
+                    ) {
+                        if vec.len() == 4 {
+                            return [vec[0], vec[1], vec[2], vec[3]];
+                        }
+                    }
+                    [-8.0, -8.0, 8.0, 8.0]
+                },
+                |content, font_size, font_family| {
+                    measure_canvas_text(&ctx_opt, content, font_size, font_family)
+                },
+            )
+            .clone()
+    }
+
+    fn paint_vertex_underglow(
+        &self,
+        atom: &AtomNode,
+        cache: &RenderCache,
+        color: &str,
+    ) -> Result<(), JsValue> {
+        if let Some(lbl) = cache.formatted_labels.get(&atom.id) {
+            let [min_x, min_y, max_x, max_y] = lbl.clip_rect;
+            self.viewport.paint_underglow_rect(
+                atom.x + min_x - 2.0,
+                atom.y + min_y - 2.0,
+                (max_x - min_x) + 4.0,
+                (max_y - min_y) + 4.0,
+                4.0,
+                color,
+            );
+        } else {
+            self.viewport
+                .paint_atom_highlight(atom.x, atom.y, 6.0, color, "", 0.0)?;
+        }
+        Ok(())
+    }
+
+    pub fn render_now(&mut self, session: &mut DrawerSession) -> Result<(), JsValue> {
+        let cache = self.ensure_cache_browser(session);
+        let theme: ThemeDefinition = session.theme_registry.active().clone();
+        let palette = &theme.canvas;
+        let is_dark = theme.is_dark;
+
+        self.update_canvas_cursor(session);
+        self.viewport.begin_frame(&palette.bg)?;
+        self.update_empty_crosshair(session);
+
+        self.render_visual_rects(session, palette)?;
+
+        let by_id: HashMap<AtomId, &AtomNode> =
+            session.scene.atoms.iter().map(|a| (a.id, a)).collect();
+        let selection_color = css_var(
+            &self.doc,
+            &self.win,
+            "--accent-underglow",
+            &palette.bond_selected,
+        );
+        let hover_color = css_var(&self.doc, &self.win, "--border-strong", &palette.bond_hover);
+        let error_color = css_var(&self.doc, &self.win, "--accent-error", "#d20f39");
+
+        self.render_selection_underglow(session, &cache, &by_id, &selection_color)?;
+        self.render_hover_and_drag_underglow(session, &cache, &by_id, &hover_color, &error_color)?;
+        self.render_styled_bonds(session, &cache, &by_id, &palette.bond)?;
+        self.render_atom_labels_and_charges(session, &cache, palette, is_dark)?;
+        self.render_arrows_and_texts(session, palette, &error_color)?;
+        self.render_pivot_indicator(session, &palette.bond_selected)?;
+        self.render_hover_ghost(session, &palette.ghost)?;
+        self.render_drag_selection_overlay(session, palette)?;
+        self.render_stereo_annotations(session, is_dark)?;
+
+        self.viewport.end_frame();
+        Ok(())
+    }
+
+    fn update_canvas_cursor(&self, session: &DrawerSession) {
+        let cursor = if session.interaction.is_panning() {
+            "grabbing"
+        } else if session.hovered_text_id.is_some()
+            && matches!(session.active_tool.as_str(), "select" | "lasso" | "text")
+        {
+            "grab"
+        } else if session.active_tool == "text" {
+            "text"
+        } else {
+            "crosshair"
+        };
+        if let Ok(canvas_html) = self.viewport.canvas().dyn_into::<HtmlElement>() {
+            let _ = canvas_html.style().set_property("cursor", cursor);
+        }
+    }
+
+    fn update_empty_crosshair(&self, session: &DrawerSession) {
+        let is_empty = session.scene.atoms.is_empty()
+            && session.scene.arrows.is_empty()
+            && session.scene.texts.is_empty()
+            && session.scene.rects.is_empty();
+        let _ = self
+            .empty_crosshair_el
+            .style()
+            .set_property("display", if is_empty { "" } else { "none" });
+    }
+
+    fn render_visual_rects(
+        &self,
+        session: &DrawerSession,
+        palette: &CanvasPalette,
+    ) -> Result<(), JsValue> {
+        let rect_default_stroke = css_var(
+            &self.doc,
+            &self.win,
+            "--accent-primary",
+            &palette.bond_selected,
+        );
+        for rect in &session.scene.rects {
+            self.viewport.paint_visual_rect(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                rect.stroke.as_deref().unwrap_or(&rect_default_stroke),
+                rect.fill.as_deref().unwrap_or(""),
+                rect.stroke_width.unwrap_or(1.5),
+                rect.dashed,
+                rect.label.as_deref().unwrap_or(""),
+                &session.style.text_font_family,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn render_selection_underglow(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        by_id: &HashMap<AtomId, &AtomNode>,
+        selection_color: &str,
+    ) -> Result<(), JsValue> {
+        let mut glow_atom_ids: HashSet<AtomId> =
+            session.selected_atom_ids.iter().copied().collect();
+        if let Some(mid) = &session.hovered_mol_id {
+            for a in &session.scene.atoms {
+                if &a.molecule_id == mid {
+                    glow_atom_ids.insert(a.id);
+                }
+            }
+        }
+        if !glow_atom_ids.is_empty() {
+            let mut segs = Vec::new();
+            for b in &session.scene.bonds {
+                if glow_atom_ids.contains(&b.a) && glow_atom_ids.contains(&b.b) {
+                    if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+                        if !session.hidden_molecules.contains(a1.molecule_id.as_str()) {
+                            segs.extend_from_slice(&[a1.x, a1.y, a2.x, a2.y]);
+                        }
+                    }
+                }
+            }
+            if !segs.is_empty() {
+                self.viewport
+                    .paint_underglow_bonds(&segs, selection_color, 10.0);
+            }
+            for a in &session.scene.atoms {
+                if glow_atom_ids.contains(&a.id)
+                    && !session.hidden_molecules.contains(a.molecule_id.as_str())
+                {
+                    self.paint_vertex_underglow(a, cache, selection_color)?;
+                }
+            }
+        }
+
+        for txt in &session.scene.texts {
+            if session.selected_text_ids.contains(&txt.id)
+                && session.active_editing_text_id.as_deref() != Some(txt.id.as_str())
+            {
+                self.paint_text_underglow_box(txt, cache, selection_color);
+            }
+        }
+        Ok(())
+    }
+
+    fn render_hover_and_drag_underglow(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        by_id: &HashMap<AtomId, &AtomNode>,
+        hover_color: &str,
+        error_color: &str,
+    ) -> Result<(), JsValue> {
+        let active_hover_color = if session.hover.kind == HoverKind::Eraser {
+            error_color
+        } else {
+            hover_color
+        };
+        if let Some(tid) = session.hover.target_atom_id {
+            if let Some(a) = by_id.get(&tid) {
+                self.paint_vertex_underglow(a, cache, active_hover_color)?;
+            }
+        }
+        if let Some(bid) = session.hover.target_bond_id {
+            if let Some(b) = session.scene.bonds.iter().find(|b| b.id == bid) {
+                if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+                    self.viewport.paint_bond_highlight(
+                        a1.x,
+                        a1.y,
+                        a2.x,
+                        a2.y,
+                        active_hover_color,
+                        10.0,
+                        1.0,
+                    );
+                }
+            }
+        }
+
+        let drag_sel = session.atoms_inside_drag_selection();
+        if !drag_sel.is_empty() {
+            let drag_set: HashSet<AtomId> = drag_sel.iter().copied().collect();
+            let mut segs = Vec::new();
+            for b in &session.scene.bonds {
+                if drag_set.contains(&b.a) && drag_set.contains(&b.b) {
+                    if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+                        segs.extend_from_slice(&[a1.x, a1.y, a2.x, a2.y]);
+                    }
+                }
+            }
+            if !segs.is_empty() {
+                self.viewport
+                    .paint_underglow_bonds(&segs, hover_color, 10.0);
+            }
+            for aid in drag_sel {
+                if let Some(a) = by_id.get(&aid) {
+                    self.paint_vertex_underglow(a, cache, hover_color)?;
+                }
+            }
+        }
+        for tid in session.texts_inside_drag_selection() {
+            if let Some(txt) = session.scene.texts.iter().find(|t| t.id == tid) {
+                self.paint_text_underglow_box(txt, cache, hover_color);
+            }
+        }
+        Ok(())
+    }
+
+    fn paint_text_underglow_box(
+        &self,
+        txt: &snapdraw_core::model::TextNode,
+        cache: &RenderCache,
+        color: &str,
+    ) {
+        let (w, h) = cache.text_boxes.get(&txt.id).map_or_else(
+            || estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0)),
+            |tb| (tb.width, tb.height),
+        );
+        self.viewport
+            .paint_underglow_rect(txt.x - 3.0, txt.y - 2.0, w + 6.0, h + 4.0, 4.0, color);
+    }
+
+    fn render_styled_bonds(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        by_id: &HashMap<AtomId, &AtomNode>,
+        bond_color: &str,
+    ) -> Result<(), JsValue> {
+        if session.hidden_molecules.is_empty() {
+            if !cache.bond_shapes.is_empty() {
+                self.viewport.paint_bonds_styled_batch(
+                    &cache.bond_coords,
+                    &cache.bond_shapes,
+                    &cache.bond_orients,
+                    &cache.bond_labels,
+                    &cache.bond_ends,
+                    &cache.bond_clips,
+                    bond_color,
+                    session.style.bond_thickness_px,
+                    session.style.bond_spacing_px,
+                    session.style.double_bond_shortening,
+                    session.style.bond_wedge_px,
+                    BOND_PERIOD,
+                    1.0,
+                )?;
+            }
+            return Ok(());
+        }
+        let mut coords = Vec::new();
+        let mut shapes = Vec::new();
+        let mut orients = Vec::new();
+        let mut labels = Vec::new();
+        let mut ends = Vec::new();
+        let mut clips = Vec::new();
+        for (idx, bond) in session.scene.bonds.iter().enumerate() {
+            let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
+                continue;
+            };
+            if session.hidden_molecules.contains(a1.molecule_id.as_str())
+                || session.hidden_molecules.contains(a2.molecule_id.as_str())
+            {
+                continue;
+            }
+            coords.extend_from_slice(&cache.bond_coords[idx * 4..(idx + 1) * 4]);
+            shapes.push(cache.bond_shapes[idx]);
+            orients.push(cache.bond_orients[idx]);
+            labels.push(cache.bond_labels[idx]);
+            ends.push(cache.bond_ends[idx]);
+            clips.extend_from_slice(&cache.bond_clips[idx * 8..(idx + 1) * 8]);
+        }
+        if !shapes.is_empty() {
+            self.viewport.paint_bonds_styled_batch(
+                &coords,
+                &shapes,
+                &orients,
+                &labels,
+                &ends,
+                &clips,
+                bond_color,
+                session.style.bond_thickness_px,
+                session.style.bond_spacing_px,
+                session.style.double_bond_shortening,
+                session.style.bond_wedge_px,
+                BOND_PERIOD,
+                1.0,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn render_atom_labels_and_charges(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        palette: &CanvasPalette,
+        is_dark: bool,
+    ) -> Result<(), JsValue> {
+        for atom in &session.scene.atoms {
+            if session.hidden_molecules.contains(atom.molecule_id.as_str()) {
+                continue;
+            }
+            let atom_color = if session.style.use_cpk_colors {
+                cpk_color(&atom.element, is_dark)
+            } else {
+                palette.atom_default.as_str()
+            };
+            if let Some(lbl) = cache.formatted_labels.get(&atom.id) {
+                self.viewport.paint_atom_label_anchored(
+                    atom.x + lbl.dx,
+                    atom.y + lbl.dy,
+                    &atom.element,
+                    &lbl.display_text,
+                    0,
+                    lbl.anchor_right,
+                    atom_color,
+                    session.style.atom_font_size_px,
+                    ATOM_FONT_FAMILY,
+                    1.0,
+                )?;
+            }
+            if let Some(chg) = cache.placed_charges.get(&atom.id) {
+                if chg.circled {
+                    self.viewport.paint_formal_charge(
+                        chg.x,
+                        chg.y,
+                        chg.charge,
+                        session.style.atom_font_size_px * 0.78,
+                        ATOM_FONT_FAMILY,
+                        atom_color,
+                    )?;
+                } else {
+                    let sup_size =
+                        (session.style.atom_font_size_px * SUPERSCRIPT_FONT_RATIO).max(7.5);
+                    self.viewport.paint_charge_glyph(
+                        chg.x,
+                        chg.y,
+                        &chg.text,
+                        sup_size,
+                        ATOM_FONT_FAMILY,
+                        atom_color,
+                        1.0,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn render_arrows_and_texts(
+        &self,
+        session: &DrawerSession,
+        palette: &CanvasPalette,
+        error_color: &str,
+    ) -> Result<(), JsValue> {
+        let (def_ptr_len, def_ptr_w) = session.style.arrow_head_size.dimensions();
+        for arrow in &session.scene.arrows {
+            self.viewport.paint_arrow(
+                arrow.x1,
+                arrow.y1,
+                arrow.x2,
+                arrow.y2,
+                arrow.stroke.as_deref().unwrap_or(&palette.bond),
+                arrow.stroke_width.unwrap_or(2.0),
+                arrow.pointer_length.unwrap_or(def_ptr_len),
+                arrow.pointer_width.unwrap_or(def_ptr_w),
+            )?;
+        }
+        for txt in &session.scene.texts {
+            if session.active_editing_text_id.as_deref() == Some(txt.id.as_str()) {
+                continue;
+            }
+            let is_hovered = session.hovered_text_id.as_deref() == Some(txt.id.as_str());
+            let fill = if is_hovered {
+                if session.active_tool == "eraser" {
+                    error_color
+                } else {
+                    "#10B981"
+                }
+            } else {
+                txt.fill
+                    .as_deref()
+                    .or(session.style.text_color.as_deref())
+                    .unwrap_or(&palette.atom_default)
+            };
+            self.viewport.paint_text(
+                txt.x,
+                txt.y,
+                &txt.content,
+                txt.font_size.unwrap_or(session.style.text_font_size_px),
+                txt.font_family
+                    .as_deref()
+                    .unwrap_or(&session.style.text_font_family),
+                fill,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn render_pivot_indicator(
+        &self,
+        session: &DrawerSession,
+        selected_color: &str,
+    ) -> Result<(), JsValue> {
+        if let Some(rot) = session.interaction.rotate_session() {
+            self.viewport
+                .paint_pivot(rot.center.x, rot.center.y, selected_color)?;
+        } else if let Some(piv) = session.custom_pivot {
+            self.viewport.paint_pivot(piv.x, piv.y, selected_color)?;
+        }
+        Ok(())
+    }
+
+    fn render_hover_ghost(
+        &self,
+        session: &DrawerSession,
+        ghost_color: &str,
+    ) -> Result<(), JsValue> {
+        let segs = &session.hover.segments;
+        if segs.is_empty() {
+            return Ok(());
+        }
+        let mut sx_sum = 0.0;
+        let mut sy_sum = 0.0;
+        for seg in segs {
+            sx_sum += seg[0] + seg[2];
+            sy_sum += seg[1] + seg[3];
+        }
+        let rcx = sx_sum / (segs.len() as f64 * 2.0);
+        let rcy = sy_sum / (segs.len() as f64 * 2.0);
+
+        let count = segs.len();
+        let mut coords = Vec::with_capacity(count * 4);
+        let mut shapes = Vec::with_capacity(count);
+        let mut orients = Vec::with_capacity(count);
+        let labels = vec![0u32; count];
+        let ends = vec![0u32; count];
+
+        for (idx, seg) in segs.iter().enumerate() {
+            coords.extend_from_slice(seg);
+            let planned = session.hover.new_bonds.get(idx);
+            let shape = match planned.map(|pb| (pb.order, pb.stereo)) {
+                Some((BondOrder::Single, BondStereo::Wedge)) => 3,
+                Some((BondOrder::Single, BondStereo::Dash)) => 4,
+                Some((BondOrder::Single, BondStereo::Racemic)) => 5,
+                Some((BondOrder::Double, BondStereo::DoubleEither)) => 6,
+                Some((BondOrder::Double, _)) => 1,
+                Some((BondOrder::Triple, _)) => 2,
+                _ => 0,
+            };
+            shapes.push(shape);
+            let orient = if shape == 1 && count >= 3 {
+                let cross = (seg[2] - seg[0]) * (rcy - seg[1]) - (seg[3] - seg[1]) * (rcx - seg[0]);
+                if cross >= 0.0 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                2
+            };
+            orients.push(orient);
+        }
+        self.viewport.paint_bonds_styled_batch(
+            &coords,
+            &shapes,
+            &orients,
+            &labels,
+            &ends,
+            &[],
+            ghost_color,
+            session.style.bond_thickness_px,
+            session.style.bond_spacing_px,
+            session.style.double_bond_shortening,
+            session.style.bond_wedge_px,
+            BOND_PERIOD,
+            0.5,
+        )
+    }
+
+    fn render_drag_selection_overlay(
+        &self,
+        session: &DrawerSession,
+        palette: &CanvasPalette,
+    ) -> Result<(), JsValue> {
+        if let Some([x1, y1, x2, y2]) = session.interaction.marquee_rect() {
+            self.viewport.paint_marquee(
+                x1.min(x2),
+                y1.min(y2),
+                (x2 - x1).abs(),
+                (y2 - y1).abs(),
+                &palette.marquee_fill,
+                &palette.marquee_stroke,
+            )?;
+        }
+        if let Some(pts) = session.interaction.lasso_points() {
+            if pts.len() >= 4 {
+                self.viewport
+                    .paint_lasso(pts, &palette.marquee_fill, &palette.marquee_stroke)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn render_stereo_annotations(
+        &self,
+        session: &DrawerSession,
+        is_dark: bool,
+    ) -> Result<(), JsValue> {
+        if !session.show_stereo_labels {
+            return Ok(());
+        }
+        let stereo_color = if is_dark { "#60a5fa" } else { "#2563eb" };
+        for ann in session.stereo_annotations() {
+            if let Some(aid) = ann.atom_id {
+                if let Some(atom) = session.scene.atoms.iter().find(|a| a.id == aid) {
+                    self.viewport.paint_text(
+                        atom.x + 10.0,
+                        atom.y - 12.0,
+                        &ann.label,
+                        11.0,
+                        ATOM_FONT_FAMILY,
+                        stereo_color,
+                    )?;
+                }
+            } else if let Some(bid) = ann.bond_id {
+                if let Some(bond) = session.scene.bonds.iter().find(|b| b.id == bid) {
+                    if let (Some(a1), Some(a2)) = (
+                        session.scene.atoms.iter().find(|a| a.id == bond.a),
+                        session.scene.atoms.iter().find(|a| a.id == bond.b),
+                    ) {
+                        let mx = 0.5 * (a1.x + a2.x) + 8.0;
+                        let my = 0.5 * (a1.y + a2.y) - 10.0;
+                        self.viewport.paint_text(
+                            mx,
+                            my,
+                            &ann.label,
+                            11.0,
+                            ATOM_FONT_FAMILY,
+                            stereo_color,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn measure_canvas_text(
+    ctx_opt: &Option<CanvasRenderingContext2d>,
+    content: &str,
+    font_size: f64,
+    font_family: &str,
+) -> (f64, f64) {
+    if let Some(ctx) = ctx_opt {
+        ctx.save();
+        ctx.set_font(&format!("normal normal {font_size}px {font_family}"));
+        let mut lines = 0usize;
+        let mut max_w = 0.0_f64;
+        for line in content.split('\n') {
+            lines += 1;
+            if let Ok(m) = ctx.measure_text(line) {
+                max_w = max_w.max(m.width());
+            }
+        }
+        ctx.restore();
+        if max_w.is_finite() && max_w > 0.0 {
+            return (max_w.max(16.0), (lines.max(1) as f64) * font_size * 1.2);
+        }
+    }
+    estimate_text_box_size(content, font_size)
+}

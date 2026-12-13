@@ -1,0 +1,169 @@
+<!-- SnapChem drawing toolbar. Geometry and icons match the recovered editor. -->
+<div data-tool-strip class="flex items-center gap-1 px-2 py-1.5" style="border-bottom:1px solid var(--frame-border)">
+  <button type="button" data-tool="single" title="Single Bond (1)">
+    <svg viewBox="0 0 24 20" class="text-foreground" stroke="currentColor" fill="none" width="28" height="22">
+      <line x1="4" y1="10" x2="20" y2="10" stroke-width="1.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="wedge" title="Wedge Bond (W)">
+    <svg viewBox="0 0 24 20" class="text-foreground" stroke="currentColor" fill="none" width="28" height="22">
+      <polygon points="4,10 20,7 20,13" fill="currentColor"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="dash" title="Dash Bond (Q)">
+    <svg viewBox="0 0 24 20" class="text-foreground" stroke="currentColor" fill="none" width="28" height="22">
+      <line x1="5" y1="9" x2="5" y2="11" stroke-width="1.5"/>
+      <line x1="8" y1="8.5" x2="8" y2="11.5" stroke-width="1.5"/>
+      <line x1="11" y1="8" x2="11" y2="12" stroke-width="1.5"/>
+      <line x1="14" y1="7.5" x2="14" y2="12.5" stroke-width="1.5"/>
+      <line x1="17" y1="7" x2="17" y2="13" stroke-width="1.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="double" title="Double Bond (2)">
+    <svg viewBox="0 0 24 20" class="text-foreground" stroke="currentColor" fill="none" width="28" height="22">
+      <line x1="4" y1="7" x2="20" y2="7" stroke-width="1.5"/>
+      <line x1="4" y1="13" x2="20" y2="13" stroke-width="1.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="triple" title="Triple Bond (3)">
+    <svg viewBox="0 0 24 20" class="text-foreground" stroke="currentColor" fill="none" width="28" height="22">
+      <line x1="4" y1="5" x2="20" y2="5" stroke-width="1.5"/>
+      <line x1="4" y1="10" x2="20" y2="10" stroke-width="1.5"/>
+      <line x1="4" y1="15" x2="20" y2="15" stroke-width="1.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="charge-plus" title="Increase Charge (+)">
+    <svg viewBox="0 0 16 16" fill="none" width="20" height="20" stroke="var(--positive)">
+      <circle cx="8" cy="8" r="6.5" stroke-width="1"/>
+      <line x1="8" y1="4.5" x2="8" y2="11.5" stroke-width="1.5"/>
+      <line x1="4.5" y1="8" x2="11.5" y2="8" stroke-width="1.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="charge-minus" title="Decrease Charge (-)">
+    <svg viewBox="0 0 16 16" fill="none" width="20" height="20" stroke="var(--negative)">
+      <circle cx="8" cy="8" r="6.5" stroke-width="1"/>
+      <line x1="4.5" y1="8" x2="11.5" y2="8" stroke-width="1.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="ionic" data-testid="drawer-ionic-btn" title="Ionic Bond (zero-order)">
+    <svg viewBox="0 0 28 16" fill="none" width="28" height="22">
+      <circle cx="5" cy="8" r="4" stroke-width="1" fill="none" stroke="var(--negative)"/>
+      <line x1="3" y1="8" x2="7" y2="8" stroke-width="1.5" stroke="var(--negative)"/>
+      <line x1="10" y1="8" x2="18" y2="8" stroke-width="1" stroke-dasharray="2 1" stroke="var(--ionic-line)"/>
+      <circle cx="23" cy="8" r="4" stroke-width="1" fill="none" stroke="var(--positive)"/>
+      <line x1="23" y1="5" x2="23" y2="11" stroke-width="1.5" stroke="var(--positive)"/>
+      <line x1="20" y1="8" x2="26" y2="8" stroke-width="1.5" stroke="var(--positive)"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="phenyl" title="Phenyl (Benzene)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 19.8,7.5 19.8,16.5 12.0,21.0 4.2,16.5 4.2,7.5"/>
+      <circle cx="12" cy="12" r="5" stroke-width="1.5" fill="none"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="ring-3" title="Cyclopropane (3-ring)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 19.8,16.5 4.2,16.5"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="ring-4" title="Cyclobutane (4-ring)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 21.0,12.0 12.0,21.0 3.0,12.0"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="ring-5" title="Cyclopentane (5-ring)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 20.6,9.2 17.3,19.3 6.7,19.3 3.4,9.2"/>
+      <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="9" font-weight="600" fill="currentColor" stroke="none">5</text>
+    </svg>
+  </button>
+  <button type="button" data-tool="ring-6" title="Cyclohexane (6-ring)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 19.8,7.5 19.8,16.5 12.0,21.0 4.2,16.5 4.2,7.5"/>
+      <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="9" font-weight="600" fill="currentColor" stroke="none">6</text>
+    </svg>
+  </button>
+  <button type="button" data-tool="ring-7" title="Cycloheptane (7-ring)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 19.0,6.4 20.8,14.0 15.9,20.1 8.1,20.1 3.2,14.0 5.0,6.4"/>
+      <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="9" font-weight="600" fill="currentColor" stroke="none">7</text>
+    </svg>
+  </button>
+  <button type="button" data-tool="ring-8" title="Cyclooctane (8-ring)">
+    <svg viewBox="0 0 24 24" class="text-foreground" fill="none" stroke="currentColor" width="26" height="26">
+      <polygon stroke-width="1.5" fill="none" points="12.0,3.0 18.4,5.6 21.0,12.0 18.4,18.4 12.0,21.0 5.6,18.4 3.0,12.0 5.6,5.6"/>
+      <text x="12" y="12" text-anchor="middle" dominant-baseline="central" font-size="9" font-weight="600" fill="currentColor" stroke="none">8</text>
+    </svg>
+  </button>
+  <button type="button" data-action="ring-templates" title="Ring Templates">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor" class="w-6 h-6">
+      <path d="M224,224a8,8,0,0,1-8,8H40a8,8,0,0,1,0-16H216A8,8,0,0,1,224,224Zm0-80v40a16,16,0,0,1-16,16H48a16,16,0,0,1-16-16V144a16,16,0,0,1,16-16h56.43L88.72,54.71A32,32,0,0,1,120,16h16a32,32,0,0,1,31.29,38.71L151.57,128H208A16,16,0,0,1,224,144ZM120.79,128h14.42l16.43-76.65A16,16,0,0,0,136,32H120a16,16,0,0,0-15.65,19.35ZM208,184V144H48v40H208Z"/>
+    </svg>
+  </button>
+  <button type="button" data-tool="atom-C" title="Carbon (C)">
+    <span class="text-[15px] font-mono font-semibold">C</span>
+  </button>
+  <button type="button" data-tool="atom-H" title="Hydrogen (H)">
+    <span class="text-[15px] font-mono font-semibold">H</span>
+  </button>
+  <button type="button" data-tool="atom-O" title="Oxygen (O)">
+    <span class="text-[15px] font-mono font-semibold">O</span>
+  </button>
+  <button type="button" data-tool="atom-N" title="Nitrogen (N)">
+    <span class="text-[15px] font-mono font-semibold">N</span>
+  </button>
+  <button type="button" data-tool="atom-S" title="Sulfur (S)">
+    <span class="text-[15px] font-mono font-semibold">S</span>
+  </button>
+  <button type="button" data-tool="atom-F" title="Fluorine (F)">
+    <span class="text-[15px] font-mono font-semibold">F</span>
+  </button>
+  <button type="button" data-tool="atom-Cl" title="Chlorine (Cl)">
+    <span class="text-[13px] font-mono font-semibold">Cl</span>
+  </button>
+  <button type="button" data-tool="atom-Br" title="Bromine (Br)">
+    <span class="text-[13px] font-mono font-semibold">Br</span>
+  </button>
+  <button type="button" data-action="periodic-table" title="Periodic Table">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor" class="w-6 h-6">
+      <path d="M216,48H40A16,16,0,0,0,24,64V192a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V64A16,16,0,0,0,216,48ZM104,144V112h48v32Zm48,16v32H104V160ZM40,112H88v32H40Zm64-16V64h48V96Zm64,16h48v32H168Zm48-16H168V64h48ZM88,64V96H40V64ZM40,160H88v32H40Zm176,32H168V160h48v32Z"/>
+    </svg>
+  </button>
+</div>
+<div data-canvas-tools class="absolute top-full left-0 z-10 flex items-center gap-1 px-2 py-1 bg-elevated rounded-br-md" style="border-bottom:1px solid var(--frame-border);border-right:1px solid var(--frame-border)">
+  <button type="button" data-tool="eraser" title="Eraser (delete on click)">
+    <svg xmlns="http://www.w3.org/2000/svg" data-phosphor-icon="eraser" aria-hidden="true" width="1em" height="1em" pointer-events="none" display="inline-block" fill="currentColor" viewBox="0 0 256 256" class="h-5 w-5">
+      <path d="M225 80.4 183.6 39a24 24 0 0 0-33.94 0L31 157.66a24 24 0 0 0 0 33.94l30.06 30.06a8 8 0 0 0 5.68 2.34H216a8 8 0 0 0 0-16h-84.7l93.7-93.66a24 24 0 0 0 0-33.94M108.68 208H70.05l-27.72-27.72a8 8 0 0 1 0-11.31L96 115.31 148.69 168Zm105-105L160 156.69 107.31 104 161 50.34a8 8 0 0 1 11.32 0l41.38 41.38a8 8 0 0 1 0 11.31Z"/>
+    </svg>
+  </button>
+  <button type="button" data-action="selection" data-tour="selection-toggle" title="Box Select (click to switch to Lasso)">
+    <svg xmlns="http://www.w3.org/2000/svg" data-phosphor-icon="rectangle-dashed" aria-hidden="true" width="1em" height="1em" pointer-events="none" display="inline-block" fill="currentColor" viewBox="0 0 256 256" class="h-5 w-5">
+      <path d="M80 48a8 8 0 0 1-8 8H40v16a8 8 0 0 1-16 0V56a16 16 0 0 1 16-16h32a8 8 0 0 1 8 8M32 152a8 8 0 0 0 8-8v-32a8 8 0 0 0-16 0v32a8 8 0 0 0 8 8m40 48H40v-16a8 8 0 0 0-16 0v16a16 16 0 0 0 16 16h32a8 8 0 0 0 0-16m72 0h-32a8 8 0 0 0 0 16h32a8 8 0 0 0 0-16m80-24a8 8 0 0 0-8 8v16h-32a8 8 0 0 0 0 16h32a16 16 0 0 0 16-16v-16a8 8 0 0 0-8-8m0-72a8 8 0 0 0-8 8v32a8 8 0 0 0 16 0v-32a8 8 0 0 0-8-8m-8-64h-32a8 8 0 0 0 0 16h32v16a8 8 0 0 0 16 0V56a16 16 0 0 0-16-16m-72 0h-32a8 8 0 0 0 0 16h32a8 8 0 0 0 0-16"/>
+    </svg>
+  </button>
+  <button type="button" data-action="arrow" data-tour="arrow-tool" data-testid="drawer-arrow-btn" title="Add Reaction Arrow">
+    <span>
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" class="h-5 w-5">
+        <text x="12" y="7" font-size="9" font-weight="bold" fill="currentColor" text-anchor="middle" dominant-baseline="middle" font-family="system-ui, sans-serif">
+            RXN
+          </text>
+        <line x1="3" y1="15" x2="18" y2="15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <polyline points="16,11 20,15 16,19" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </svg>
+    </span>
+  </button>
+  <div data-placeholder class="relative inline-flex">
+    <div>
+      <div class="flex items-center justify-center w-8 h-8 rounded-sm opacity-40 cursor-default" title="Visual Shapes (Coming Soon)">
+        <svg xmlns="http://www.w3.org/2000/svg" data-phosphor-icon="bounding-box" aria-hidden="true" width="1em" height="1em" pointer-events="none" display="inline-block" fill="currentColor" viewBox="0 0 256 256" class="h-5 w-5 text-muted-foreground">
+          <path d="M208 96a16 16 0 0 0 16-16V48a16 16 0 0 0-16-16h-32a16 16 0 0 0-16 16v8H96v-8a16 16 0 0 0-16-16H48a16 16 0 0 0-16 16v32a16 16 0 0 0 16 16h8v64h-8a16 16 0 0 0-16 16v32a16 16 0 0 0 16 16h32a16 16 0 0 0 16-16v-8h64v8a16 16 0 0 0 16 16h32a16 16 0 0 0 16-16v-32a16 16 0 0 0-16-16h-8V96Zm-32-48h32v32h-32ZM48 48h32v15.9a.5.5 0 0 0 0 .2V80H48Zm32 160H48v-32h32v15.9a.5.5 0 0 0 0 .2zm128 0h-32v-32h32Zm-24-48h-8a16 16 0 0 0-16 16v8H96v-8a16 16 0 0 0-16-16h-8V96h8a16 16 0 0 0 16-16v-8h64v8a16 16 0 0 0 16 16h8Z"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+</div>
+<template data-lasso>
+  <svg xmlns="http://www.w3.org/2000/svg" data-phosphor-icon="lasso" aria-hidden="true" width="1em" height="1em" pointer-events="none" display="inline-block" fill="currentColor" viewBox="0 0 256 256" class="h-5 w-5">
+    <path d="M205.73 59.93C184.85 47.08 157.24 40 128 40s-56.85 7.08-77.73 19.93C28.17 73.52 16 92 16 112s12.17 38.44 34.27 52c19 11.67 43.49 18.56 69.73 19.73a37.35 37.35 0 0 1-18.58 33c-14.64 8.86-34.62 9.52-49.72 1.64a8 8 0 1 0-7.4 14.18A66.4 66.4 0 0 0 75 240a67.3 67.3 0 0 0 34.74-9.5c17-10.27 26.29-26.86 26.29-46.7 26.24-1.17 50.76-8.06 69.73-19.73C227.83 150.44 240 132 240 112s-12.17-38.48-34.27-52.07M67.41 155.18c5.24-9.55 15.44-12 23.53-11 10.9 1.42 21.86 9.13 26.61 23.42-18.44-1.15-35.7-5.44-50.14-12.42m129.94-4.77c-16.95 10.43-39.17 16.53-63.13 17.43a54.4 54.4 0 0 0-11.39-23.07A47.17 47.17 0 0 0 93 128.35c-17-2.2-31.72 5.11-39.38 18.7C39.64 137 32 124.73 32 112c0-14.21 9.47-27.86 26.65-38.43C77.05 62.23 101.68 56 128 56s51 6.23 69.35 17.55C214.53 84.12 224 97.77 224 112s-9.47 27.84-26.65 38.41"/>
+  </svg>
+</template>

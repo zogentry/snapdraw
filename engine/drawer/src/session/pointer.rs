@@ -1,0 +1,744 @@
+use super::{
+    BondStyleName, DragGrowState, DrawerSession, InteractionState, SelectionDragSession,
+    TextDragSession,
+};
+use crate::render_cache::RenderCache;
+use snapdraw_core::model::{AtomId, Point, SceneSnapshot};
+use snapdraw_core::scene::{
+    apply_hover_plan, box_select, connected_components, hit_atom, hit_bond, lasso_select,
+    plan_drag_grow_bond, plan_drag_grow_ring, plan_hover, DrawingTool, HoverKind, HoverMode,
+    HoverPlan,
+};
+use std::collections::BTreeSet;
+
+impl DrawerSession {
+    #[must_use]
+    pub fn compute_hover_at(&self, wx: f64, wy: f64) -> HoverPlan {
+        if self.shift_held && !matches!(self.active_tool.as_str(), "select" | "lasso") {
+            return HoverPlan::empty();
+        }
+        let Some(tool) = self.core_drawing_tool() else {
+            let atom = hit_atom(&self.scene, wx, wy);
+            let bond = if atom.is_some() {
+                None
+            } else {
+                hit_bond(&self.scene, wx, wy)
+            };
+            return HoverPlan {
+                kind: if atom.is_some() {
+                    HoverKind::Atom
+                } else {
+                    HoverKind::None
+                },
+                mode: HoverMode::None,
+                target_atom_id: atom.map(|a| a.id),
+                target_bond_id: bond.map(|b| b.id),
+                segments: Vec::new(),
+                new_atoms: Vec::new(),
+                new_bonds: Vec::new(),
+                set_element: None,
+            };
+        };
+        plan_hover(&self.scene, &tool, wx, wy, self.effective_bond_length())
+    }
+
+    fn lasso_poly_points(pts: &[f64]) -> Option<Vec<Point>> {
+        if pts.len() < 6 {
+            return None;
+        }
+        Some(
+            pts.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|xy| Point::new(xy[0], xy[1]))
+                .collect(),
+        )
+    }
+
+    fn texts_in_rect(&self, [x1, y1, x2, y2]: [f64; 4]) -> Vec<String> {
+        let min_x = x1.min(x2);
+        let max_x = x1.max(x2);
+        let min_y = y1.min(y2);
+        let max_y = y1.max(y2);
+        self.scene
+            .texts
+            .iter()
+            .filter(|t| {
+                let [tx, ty, tw, th] = self.text_bounds(t);
+                tx + tw >= min_x && tx <= max_x && ty + th >= min_y && ty <= max_y
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    fn texts_in_lasso(&self, pts: &[f64]) -> Vec<String> {
+        let Some(poly) = Self::lasso_poly_points(pts) else {
+            return Vec::new();
+        };
+        self.scene
+            .texts
+            .iter()
+            .filter(|t| {
+                let [tx, ty, tw, th] = self.text_bounds(t);
+                point_in_polygon(tx + tw * 0.5, ty + th * 0.5, &poly)
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    fn apply_enclosed_selection(
+        &mut self,
+        enclosed_atoms: Vec<AtomId>,
+        enclosed_texts: Vec<String>,
+        shift: bool,
+    ) {
+        if !shift {
+            self.selected_atom_ids.clear();
+            self.selected_text_ids.clear();
+        }
+        for id in enclosed_atoms {
+            self.selected_atom_ids.insert(id);
+        }
+        for tid in enclosed_texts {
+            self.selected_text_ids.insert(tid);
+        }
+        self.selection_version = self.selection_version.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub fn atoms_inside_drag_selection(&self) -> Vec<AtomId> {
+        match &self.interaction {
+            InteractionState::Marquee {
+                rect: [x1, y1, x2, y2],
+            } => box_select(&self.scene, *x1, *y1, *x2, *y2),
+            InteractionState::Lasso { points } => Self::lasso_poly_points(points)
+                .map_or_else(Vec::new, |poly| lasso_select(&self.scene, &poly)),
+            _ => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn texts_inside_drag_selection(&self) -> Vec<String> {
+        match &self.interaction {
+            InteractionState::Marquee { rect } => self.texts_in_rect(*rect),
+            InteractionState::Lasso { points } => self.texts_in_lasso(points),
+            _ => Vec::new(),
+        }
+    }
+
+    fn connected_component_of(&self, atom_id: AtomId) -> Vec<AtomId> {
+        for comp in connected_components(&self.scene) {
+            if comp.contains(&atom_id) {
+                return comp;
+            }
+        }
+        vec![atom_id]
+    }
+
+    fn handle_modifier_atom_click(&mut self, atom_id: AtomId, shift: bool, ctrl_or_meta: bool) {
+        if ctrl_or_meta {
+            if !self.selected_atom_ids.remove(&atom_id) {
+                self.selected_atom_ids.insert(atom_id);
+            }
+            self.selection_version = self.selection_version.wrapping_add(1);
+            return;
+        }
+        if shift {
+            let comp = self.connected_component_of(atom_id);
+            let comp_set: BTreeSet<AtomId> = comp.iter().copied().collect();
+            if self.selected_atom_ids == comp_set {
+                self.selected_atom_ids.clear();
+            } else {
+                self.selected_atom_ids = comp_set;
+            }
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+    }
+
+    fn handle_modifier_text_click(&mut self, text_id: &str, shift: bool, ctrl_or_meta: bool) {
+        if ctrl_or_meta || shift {
+            if !self.selected_text_ids.remove(text_id) {
+                self.selected_text_ids.insert(text_id.to_owned());
+            }
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+    }
+
+    fn begin_selection_drag(&mut self, wx: f64, wy: f64) {
+        let origin_atoms = self
+            .scene
+            .atoms
+            .iter()
+            .filter(|a| self.selected_atom_ids.contains(&a.id))
+            .map(|a| (a.id, a.pos()))
+            .collect();
+        let origin_texts = self
+            .scene
+            .texts
+            .iter()
+            .filter(|t| self.selected_text_ids.contains(&t.id))
+            .map(|t| (t.id.clone(), Point::new(t.x, t.y)))
+            .collect();
+        self.interaction = InteractionState::SelectionDrag(SelectionDragSession {
+            start_x: wx,
+            start_y: wy,
+            origin_atoms,
+            origin_texts,
+            moved: false,
+        });
+    }
+
+    fn commit_single_click(&mut self, wx: f64, wy: f64) {
+        if self.try_commit_special_click(wx, wy) {
+            return;
+        }
+        if let Some(tool) = self.core_drawing_tool() {
+            let saved_shift = self.shift_held;
+            self.shift_held = false;
+            let bond_len = self.effective_bond_length();
+            let plan = plan_hover(&self.scene, &tool, wx, wy, bond_len);
+            self.shift_held = saved_shift;
+            if plan.mode != HoverMode::None {
+                self.commit_mutation(|draft| {
+                    let _ = apply_hover_plan(draft, &plan, &tool);
+                });
+                return;
+            }
+            if matches!(tool, DrawingTool::Eraser) {
+                if let Some(tid) = self.hit_text(wx, wy) {
+                    let _ = self.delete_text(&tid);
+                }
+            }
+        }
+    }
+
+    fn try_commit_special_click(&mut self, wx: f64, wy: f64) -> bool {
+        match self.active_tool.as_str() {
+            "charge-plus" | "charge-minus" => {
+                let delta = if self.active_tool == "charge-plus" {
+                    1
+                } else {
+                    -1
+                };
+                if let Some(atom_id) = hit_atom(&self.scene, wx, wy).map(|a| a.id) {
+                    let _ = self.increment_atom_charge(atom_id, delta);
+                }
+                true
+            }
+            "arrow" => {
+                let _ = self.create_default_reaction_arrow(Some(wx), Some(wy));
+                true
+            }
+            "text" => {
+                if let Some(tid) = self.hit_text(wx, wy) {
+                    let _ = self.open_text_editor_for(&tid);
+                } else if self.has_dom_text_editor {
+                    self.open_text_editor_at(wx, wy);
+                } else {
+                    let _ = self.insert_styled_text(Some(wx), Some(wy), "rt, 12 h");
+                }
+                true
+            }
+            "ionic" => self.try_commit_ionic_click(wx, wy),
+            _ => false,
+        }
+    }
+
+    fn try_commit_ionic_click(&mut self, wx: f64, wy: f64) -> bool {
+        if let Some(atom_id) = hit_atom(&self.scene, wx, wy).map(|a| a.id) {
+            let _ = self.cycle_atom_counterion(atom_id);
+            return true;
+        }
+        if let Some(bond_id) = hit_bond(&self.scene, wx, wy).map(|b| b.id) {
+            let _ = self.set_bond_style(bond_id, BondStyleName::Single);
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_pointer(
+        &mut self,
+        kind: super::PointerKind,
+        sx: f64,
+        sy: f64,
+        wx: f64,
+        wy: f64,
+        button: i32,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        self.shift_held = shift;
+        self.last_pointer_world = Some(Point::new(wx, wy));
+
+        match kind {
+            super::PointerKind::Move => self.handle_pointer_move(sx, sy, wx, wy, shift),
+            super::PointerKind::Up | super::PointerKind::Cancel => {
+                self.handle_pointer_release(kind, wx, wy, shift);
+            }
+            super::PointerKind::Down => {
+                self.handle_pointer_down(
+                    Point::new(sx, sy),
+                    Point::new(wx, wy),
+                    button,
+                    shift,
+                    ctrl_or_meta,
+                );
+            }
+        }
+    }
+
+    fn handle_pointer_move(&mut self, sx: f64, sy: f64, wx: f64, wy: f64, shift: bool) {
+        if self.step_active_interaction(sx, sy, wx, wy, shift) {
+            return;
+        }
+        self.hover = self.compute_hover_at(wx, wy);
+        self.hovered_text_id =
+            if self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none() {
+                self.hit_text(wx, wy)
+            } else {
+                None
+            };
+        if self.active_tool == "eraser" && self.hovered_text_id.is_some() {
+            self.hover.kind = HoverKind::Eraser;
+        }
+    }
+
+    fn step_active_interaction(&mut self, sx: f64, sy: f64, wx: f64, wy: f64, shift: bool) -> bool {
+        match &mut self.interaction {
+            InteractionState::Panning { start_screen } => {
+                self.camera.pan_by(sx - start_screen.x, sy - start_screen.y);
+                *start_screen = Point::new(sx, sy);
+                true
+            }
+            InteractionState::TextDrag(td) => {
+                step_text_drag(
+                    td,
+                    &mut self.scene,
+                    &mut self.scene_revision,
+                    &mut self.render_cache,
+                    wx,
+                    wy,
+                    shift,
+                );
+                true
+            }
+            InteractionState::SelectionDrag(sel_drag) => {
+                step_selection_drag(
+                    sel_drag,
+                    &mut self.scene,
+                    &mut self.scene_revision,
+                    &mut self.render_cache,
+                    wx,
+                    wy,
+                    shift,
+                );
+                true
+            }
+            InteractionState::Marquee { rect } => {
+                rect[2] = wx;
+                rect[3] = wy;
+                true
+            }
+            InteractionState::Lasso { points } => {
+                let n = points.len();
+                if n >= 2 && (wx - points[n - 2]).hypot(wy - points[n - 1]) >= 3.0 {
+                    points.push(wx);
+                    points.push(wy);
+                }
+                true
+            }
+            InteractionState::DragGrow(drag) => {
+                step_drag_grow(
+                    drag,
+                    &self.scene,
+                    &self.active_tool,
+                    self.style.bond_length_px,
+                    &mut self.hover,
+                    wx,
+                    wy,
+                );
+                true
+            }
+            InteractionState::Idle
+            | InteractionState::PendingTextCreate { .. }
+            | InteractionState::Rotating(_) => false,
+        }
+    }
+
+    fn handle_pointer_release(&mut self, kind: super::PointerKind, wx: f64, wy: f64, shift: bool) {
+        if matches!(
+            self.interaction,
+            InteractionState::Idle | InteractionState::Rotating(_)
+        ) {
+            return;
+        }
+        let is_up = kind == super::PointerKind::Up;
+        match std::mem::take(&mut self.interaction) {
+            InteractionState::Idle
+            | InteractionState::Rotating(_)
+            | InteractionState::Panning { .. } => {}
+            InteractionState::TextDrag(td) => self.finish_text_drag(td, is_up),
+            InteractionState::PendingTextCreate { at } => {
+                if is_up {
+                    self.open_text_editor_at(at.x, at.y);
+                }
+            }
+            InteractionState::SelectionDrag(sd) => self.finish_selection_drag(sd, is_up),
+            InteractionState::DragGrow(drag) => self.finish_drag_grow(drag, is_up, wx, wy),
+            InteractionState::Marquee { rect } => {
+                if is_up {
+                    let enclosed_atoms =
+                        box_select(&self.scene, rect[0], rect[1], rect[2], rect[3]);
+                    let enclosed_texts = self.texts_in_rect(rect);
+                    self.apply_enclosed_selection(enclosed_atoms, enclosed_texts, shift);
+                }
+            }
+            InteractionState::Lasso { points } => {
+                if is_up {
+                    let enclosed_atoms = Self::lasso_poly_points(&points)
+                        .map_or_else(Vec::new, |poly| lasso_select(&self.scene, &poly));
+                    let enclosed_texts = self.texts_in_lasso(&points);
+                    self.apply_enclosed_selection(enclosed_atoms, enclosed_texts, shift);
+                }
+            }
+        }
+    }
+
+    fn finish_text_drag(&mut self, td: TextDragSession, is_up: bool) {
+        if is_up && td.moved {
+            let after = self.scene.clone();
+            self.history.commit(after);
+            self.after_scene_change(true);
+        } else if td.moved {
+            self.scene = self.history.current().clone();
+            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.render_cache = None;
+        } else if is_up {
+            let _ = self.open_text_editor_for(&td.text_id);
+        }
+    }
+
+    fn finish_selection_drag(&mut self, sel_drag: SelectionDragSession, is_up: bool) {
+        if is_up && sel_drag.moved {
+            let after = self.scene.clone();
+            self.history.commit(after);
+            self.after_scene_change(true);
+        } else if sel_drag.moved {
+            self.scene = self.history.current().clone();
+            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.render_cache = None;
+        }
+    }
+
+    fn finish_drag_grow(&mut self, drag: DragGrowState, is_up: bool, wx: f64, wy: f64) {
+        if is_up {
+            if drag.moved {
+                if let (Some(plan), Some(tool)) = (drag.preview, self.core_drawing_tool()) {
+                    self.commit_mutation(|draft| {
+                        let _ = apply_hover_plan(draft, &plan, &tool);
+                    });
+                }
+            } else {
+                self.commit_single_click(drag.start_x, drag.start_y);
+            }
+        }
+        self.hover = self.compute_hover_at(wx, wy);
+    }
+
+    fn handle_pointer_down(
+        &mut self,
+        screen: Point,
+        world: Point,
+        button: i32,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        if button == 1 || self.active_tool == "pan" || self.space_held {
+            self.interaction = InteractionState::Panning {
+                start_screen: screen,
+            };
+            return;
+        }
+        if button != 0 {
+            return;
+        }
+        let (wx, wy) = (world.x, world.y);
+        if self.try_pointer_down_select(wx, wy, shift, ctrl_or_meta) {
+            return;
+        }
+        if self.try_pointer_down_text(wx, wy) {
+            return;
+        }
+        if self.try_pointer_down_drag_grow(wx, wy) {
+            return;
+        }
+        self.commit_single_click(wx, wy);
+    }
+
+    fn try_pointer_down_select(
+        &mut self,
+        wx: f64,
+        wy: f64,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) -> bool {
+        let is_select_tool = matches!(self.active_tool.as_str(), "select" | "lasso");
+        if !(is_select_tool || shift || ctrl_or_meta) {
+            return false;
+        }
+        if let Some(atom_id) = hit_atom(&self.scene, wx, wy).map(|a| a.id) {
+            self.handle_select_atom_down(atom_id, wx, wy, shift, ctrl_or_meta);
+            return true;
+        }
+        if let Some(text_id) = self.hit_text(wx, wy) {
+            self.handle_select_text_down(text_id, wx, wy, shift, ctrl_or_meta);
+            return true;
+        }
+        if is_select_tool || shift {
+            self.interaction = if self.active_tool == "lasso" {
+                InteractionState::Lasso {
+                    points: vec![wx, wy],
+                }
+            } else {
+                InteractionState::Marquee {
+                    rect: [wx, wy, wx, wy],
+                }
+            };
+            return true;
+        }
+        false
+    }
+
+    fn handle_select_atom_down(
+        &mut self,
+        atom_id: AtomId,
+        wx: f64,
+        wy: f64,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        if shift || ctrl_or_meta {
+            self.handle_modifier_atom_click(atom_id, shift, ctrl_or_meta);
+            if shift && self.selected_atom_ids.contains(&atom_id) {
+                self.begin_selection_drag(wx, wy);
+            }
+            return;
+        }
+        if !self.selected_atom_ids.contains(&atom_id) {
+            self.selected_atom_ids.clear();
+            self.selected_text_ids.clear();
+            self.selected_atom_ids.insert(atom_id);
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+        self.begin_selection_drag(wx, wy);
+    }
+
+    fn handle_select_text_down(
+        &mut self,
+        text_id: String,
+        wx: f64,
+        wy: f64,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        if shift || ctrl_or_meta {
+            self.handle_modifier_text_click(&text_id, shift, ctrl_or_meta);
+            if shift && self.selected_text_ids.contains(&text_id) {
+                self.begin_selection_drag(wx, wy);
+            }
+            return;
+        }
+        if !self.selected_text_ids.contains(&text_id) {
+            self.selected_atom_ids.clear();
+            self.selected_text_ids.clear();
+            self.selected_text_ids.insert(text_id);
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+        self.begin_selection_drag(wx, wy);
+    }
+
+    fn try_pointer_down_text(&mut self, wx: f64, wy: f64) -> bool {
+        if self.active_tool != "text" {
+            return false;
+        }
+        if let Some(tid) = self.hit_text(wx, wy) {
+            if let Some(txt) = self.scene.texts.iter().find(|t| t.id == tid) {
+                self.interaction = InteractionState::TextDrag(TextDragSession {
+                    text_id: tid,
+                    start_x: wx,
+                    start_y: wy,
+                    origin: Point::new(txt.x, txt.y),
+                    moved: false,
+                });
+                return true;
+            }
+        }
+        if self.has_dom_text_editor {
+            self.interaction = InteractionState::PendingTextCreate {
+                at: Point::new(wx, wy),
+            };
+            return true;
+        }
+        false
+    }
+
+    fn try_pointer_down_drag_grow(&mut self, wx: f64, wy: f64) -> bool {
+        let (is_ring, sides, aromatic) = if let Some((sides, aromatic)) = self.ring_spec() {
+            (true, sides, aromatic)
+        } else if self.is_bond_tool() {
+            (false, 0, false)
+        } else {
+            return false;
+        };
+        let atom_id = hit_atom(&self.scene, wx, wy).map(|a| a.id);
+        let bond_id = if atom_id.is_some() {
+            None
+        } else {
+            hit_bond(&self.scene, wx, wy).map(|b| b.id)
+        };
+        self.interaction = InteractionState::DragGrow(DragGrowState {
+            is_ring,
+            sides,
+            aromatic,
+            start_x: wx,
+            start_y: wy,
+            anchor_atom_id: atom_id,
+            anchor_bond_id: bond_id,
+            moved: false,
+            preview: None,
+        });
+        true
+    }
+}
+
+fn point_in_polygon(cx: f64, cy: f64, poly: &[Point]) -> bool {
+    let mut prev = poly[poly.len() - 1];
+    let mut inside = false;
+    for &next in poly {
+        if (next.y > cy) != (prev.y > cy)
+            && (cx < (prev.x - next.x) * (cy - next.y) / (prev.y - next.y) + next.x)
+        {
+            inside = !inside;
+        }
+        prev = next;
+    }
+    inside
+}
+
+fn constrain_axis_delta(dx: f64, dy: f64, shift: bool) -> (f64, f64) {
+    if !shift {
+        return (dx, dy);
+    }
+    if dx.abs() >= dy.abs() {
+        (dx, 0.0)
+    } else {
+        (0.0, dy)
+    }
+}
+
+fn step_text_drag(
+    td: &mut TextDragSession,
+    scene: &mut SceneSnapshot,
+    scene_revision: &mut u64,
+    render_cache: &mut Option<RenderCache>,
+    wx: f64,
+    wy: f64,
+    shift: bool,
+) {
+    let raw_dx = wx - td.start_x;
+    let raw_dy = wy - td.start_y;
+    if !td.moved && raw_dx.hypot(raw_dy) < 4.0 {
+        return;
+    }
+    td.moved = true;
+    let (dx, dy) = constrain_axis_delta(raw_dx, raw_dy, shift);
+    if let Some(txt) = scene.texts.iter_mut().find(|t| t.id == td.text_id) {
+        txt.x = td.origin.x + dx;
+        txt.y = td.origin.y + dy;
+    }
+    *scene_revision = scene_revision.wrapping_add(1);
+    *render_cache = None;
+}
+
+fn step_selection_drag(
+    sel_drag: &mut SelectionDragSession,
+    scene: &mut SceneSnapshot,
+    scene_revision: &mut u64,
+    render_cache: &mut Option<RenderCache>,
+    wx: f64,
+    wy: f64,
+    shift: bool,
+) {
+    let raw_dx = wx - sel_drag.start_x;
+    let raw_dy = wy - sel_drag.start_y;
+    if !sel_drag.moved && raw_dx.hypot(raw_dy) < 4.0 {
+        return;
+    }
+    sel_drag.moved = true;
+    let (dx, dy) = constrain_axis_delta(raw_dx, raw_dy, shift);
+    for atom in &mut scene.atoms {
+        if let Some(orig) = sel_drag.origin_atoms.get(&atom.id) {
+            atom.x = orig.x + dx;
+            atom.y = orig.y + dy;
+        }
+    }
+    for txt in &mut scene.texts {
+        if let Some(orig) = sel_drag.origin_texts.get(&txt.id) {
+            txt.x = orig.x + dx;
+            txt.y = orig.y + dy;
+        }
+    }
+    *scene_revision = scene_revision.wrapping_add(1);
+    *render_cache = None;
+}
+
+fn step_drag_grow(
+    drag: &mut DragGrowState,
+    scene: &SceneSnapshot,
+    active_tool: &str,
+    bond_length_px: f64,
+    hover: &mut HoverPlan,
+    wx: f64,
+    wy: f64,
+) {
+    if (wx - drag.start_x).hypot(wy - drag.start_y) < 6.0 {
+        return;
+    }
+    drag.moved = true;
+    let preview = if drag.is_ring {
+        plan_drag_grow_ring(
+            scene,
+            drag.sides,
+            drag.aromatic,
+            drag.start_x,
+            drag.start_y,
+            drag.anchor_atom_id,
+            drag.anchor_bond_id,
+            wx,
+            wy,
+            bond_length_px,
+        )
+    } else {
+        let tool = match active_tool {
+            "double" => DrawingTool::DoubleBond,
+            "triple" => DrawingTool::TripleBond,
+            "wedge" => DrawingTool::WedgeBond,
+            "dash" => DrawingTool::DashBond,
+            "mixed-double" => DrawingTool::RacemicBond,
+            _ => DrawingTool::SingleBond,
+        };
+        plan_drag_grow_bond(
+            scene,
+            &tool,
+            drag.start_x,
+            drag.start_y,
+            drag.anchor_atom_id,
+            wx,
+            wy,
+            bond_length_px,
+        )
+    };
+    drag.preview = Some(preview.clone());
+    *hover = preview;
+}

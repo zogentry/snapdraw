@@ -1,0 +1,406 @@
+use serde::{Deserialize, Serialize};
+use snapdraw_core::experiment::{ExperimentMoleculeSync, GramsPerMol};
+use snapdraw_core::model::{AtomId, BondId, CoreError, MoleculeId, Point, SceneSnapshot};
+use snapdraw_core::registries::{AgentBounds, AppMode, OverlayId};
+use snapdraw_core::scene::HoverPlan;
+use std::collections::HashMap;
+use std::fmt;
+
+/// Typed errors returned by [`crate::SnapChemDrawer`] and [`crate::session::DrawerSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrawerError {
+    InvalidInput(String),
+    NotFound(String),
+    UnknownTool(String),
+    UnknownCommand(String),
+    Core(CoreError),
+    Dom(String),
+}
+
+impl fmt::Display for DrawerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(m)
+            | Self::NotFound(m)
+            | Self::UnknownTool(m)
+            | Self::UnknownCommand(m)
+            | Self::Dom(m) => f.write_str(m),
+            Self::Core(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for DrawerError {}
+
+impl From<CoreError> for DrawerError {
+    fn from(value: CoreError) -> Self {
+        Self::Core(value)
+    }
+}
+
+/// Supported bond style presets for context menu and `bond.setStyle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BondStyleName {
+    Single,
+    Wedge,
+    Dash,
+    Racemic,
+    Double,
+    DoubleLeft,
+    DoubleRight,
+    DoubleEither,
+    Triple,
+}
+
+impl BondStyleName {
+    pub fn parse(raw: &str) -> Result<Self, DrawerError> {
+        match raw.trim() {
+            "single" => Ok(Self::Single),
+            "wedge" => Ok(Self::Wedge),
+            "dash" => Ok(Self::Dash),
+            "racemic" => Ok(Self::Racemic),
+            "double" => Ok(Self::Double),
+            "double-left" => Ok(Self::DoubleLeft),
+            "double-right" => Ok(Self::DoubleRight),
+            "double-either" => Ok(Self::DoubleEither),
+            "triple" => Ok(Self::Triple),
+            other => Err(DrawerError::InvalidInput(format!(
+                "Unknown bond style \"{other}\"."
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Wedge => "wedge",
+            Self::Dash => "dash",
+            Self::Racemic => "racemic",
+            Self::Double => "double",
+            Self::DoubleLeft => "double-left",
+            Self::DoubleRight => "double-right",
+            Self::DoubleEither => "double-either",
+            Self::Triple => "triple",
+        }
+    }
+}
+
+/// Pointer event phase forwarded from Canvas2D or headless tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+impl PointerKind {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pointerdown" | "down" => Some(Self::Down),
+            "pointermove" | "move" => Some(Self::Move),
+            "pointerup" | "up" => Some(Self::Up),
+            "pointercancel" | "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// Selection tool mode persisted between box and lasso toggles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SelectionMode {
+    #[default]
+    Box,
+    Lasso,
+}
+
+/// Configuration for initializing a [`crate::SnapChemDrawer`].
+#[derive(Debug, Clone)]
+pub struct DrawerOptions {
+    pub mode: AppMode,
+    pub initial_theme_id: String,
+    pub bind_document_theme: bool,
+    pub fill_viewport: bool,
+    pub minimal: bool,
+    pub enabled_panels: Option<Vec<String>>,
+    pub enabled_overlays: Option<Vec<OverlayId>>,
+    pub initial_width: f64,
+    pub initial_height: f64,
+}
+
+impl Default for DrawerOptions {
+    fn default() -> Self {
+        Self {
+            mode: AppMode::Standalone,
+            initial_theme_id: "light".to_owned(),
+            bind_document_theme: true,
+            fill_viewport: true,
+            minimal: false,
+            enabled_panels: None,
+            enabled_overlays: None,
+            initial_width: 800.0,
+            initial_height: 520.0,
+        }
+    }
+}
+
+/// Summary of the current hover preview for inspection and test telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoverSummary {
+    pub kind: &'static str,
+    pub mode: &'static str,
+    pub target_atom_id: Option<u64>,
+    pub target_bond_id: Option<u64>,
+    pub segment_count: usize,
+}
+
+/// Connected-component chemical telemetry exposed to the host ELN notebook so it
+/// can compute stoichiometry rows without duplicating chemistry logic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoichiometricFragmentSummary {
+    pub id: MoleculeId,
+    pub name: String,
+    pub formula: String,
+    pub molecular_weight: Option<f64>,
+    pub exact_mass: Option<f64>,
+    pub smiles: String,
+    pub atom_ids: Vec<AtomId>,
+    pub bond_ids: Vec<BondId>,
+    pub bounds: AgentBounds,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ghs_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghs_signal_word: Option<String>,
+}
+
+impl StoichiometricFragmentSummary {
+    /// Convert to [`ExperimentMoleculeSync`] for [`snapdraw_core::ExperimentState::sync_page`].
+    #[must_use]
+    pub fn to_experiment_sync(&self) -> ExperimentMoleculeSync {
+        ExperimentMoleculeSync {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            formula: self.formula.clone(),
+            molecular_weight: self.molecular_weight.and_then(|w| GramsPerMol::new(w).ok()),
+            exact_mass: self.exact_mass,
+        }
+    }
+}
+
+/// Camera transform mirrored cleanly on both native and browser hosts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraState {
+    pub tx: f64,
+    pub ty: f64,
+    pub scale: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            tx: 0.0,
+            ty: 0.0,
+            scale: 1.0,
+            width: 800.0,
+            height: 520.0,
+        }
+    }
+}
+
+impl CameraState {
+    #[must_use]
+    pub fn screen_to_world(self, sx: f64, sy: f64) -> Point {
+        Point::new((sx - self.tx) / self.scale, (sy - self.ty) / self.scale)
+    }
+
+    #[must_use]
+    pub fn world_to_screen(self, wx: f64, wy: f64) -> Point {
+        Point::new(wx * self.scale + self.tx, wy * self.scale + self.ty)
+    }
+
+    pub fn pan_by(&mut self, dx: f64, dy: f64) {
+        if dx.is_finite() && dy.is_finite() {
+            self.tx += dx;
+            self.ty += dy;
+        }
+    }
+
+    pub fn zoom_at(&mut self, sx: f64, sy: f64, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let next = (self.scale * factor).clamp(0.1, 10.0);
+        let world = self.screen_to_world(sx, sy);
+        self.scale = next;
+        self.tx = sx - world.x * next;
+        self.ty = sy - world.y * next;
+    }
+
+    pub fn reset(&mut self) {
+        self.tx = 0.0;
+        self.ty = 0.0;
+        self.scale = 1.0;
+    }
+}
+
+/// Drag-grow state for extending alkyl chains or orienting rings.
+#[derive(Debug, Clone)]
+pub struct DragGrowState {
+    pub is_ring: bool,
+    pub sides: u8,
+    pub aromatic: bool,
+    pub start_x: f64,
+    pub start_y: f64,
+    pub anchor_atom_id: Option<AtomId>,
+    pub anchor_bond_id: Option<BondId>,
+    pub moved: bool,
+    pub preview: Option<HoverPlan>,
+}
+
+/// Active selected-items translation drag committed atomically on release.
+#[derive(Debug, Clone)]
+pub struct SelectionDragSession {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub origin_atoms: HashMap<AtomId, Point>,
+    pub origin_texts: HashMap<String, Point>,
+    pub moved: bool,
+}
+
+/// Active free-text annotation drag session under `tool == "text"`.
+#[derive(Debug, Clone)]
+pub struct TextDragSession {
+    pub text_id: String,
+    pub start_x: f64,
+    pub start_y: f64,
+    pub origin: Point,
+    pub moved: bool,
+}
+
+/// Active rotation-dial session committed atomically on completion.
+#[derive(Debug, Clone)]
+pub struct RotateSession {
+    pub before: SceneSnapshot,
+    pub origin_atoms: HashMap<AtomId, Point>,
+    pub center: Point,
+    pub total_deg: f64,
+}
+
+/// Transient overlay requests triggered programmatically or by UI actions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayRequest {
+    None,
+    ElementPicker {
+        atom_id: Option<AtomId>,
+    },
+    RingTemplates {
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    ContextMenu {
+        atom_id: Option<AtomId>,
+        bond_id: Option<BondId>,
+        wx: f64,
+        wy: f64,
+        client_x: f64,
+        client_y: f64,
+    },
+    TextEditor {
+        text_id: Option<String>,
+        wx: f64,
+        wy: f64,
+    },
+    CloseAll,
+}
+
+/// Exclusive active pointer/dial gesture state for [`crate::session::DrawerSession`],
+/// making overlapping modal canvas interactions unrepresentable at compile time.
+#[derive(Debug, Clone, Default)]
+pub enum InteractionState {
+    #[default]
+    Idle,
+    Panning {
+        start_screen: Point,
+    },
+    Marquee {
+        rect: [f64; 4],
+    },
+    Lasso {
+        points: Vec<f64>,
+    },
+    DragGrow(DragGrowState),
+    SelectionDrag(SelectionDragSession),
+    TextDrag(TextDragSession),
+    PendingTextCreate {
+        at: Point,
+    },
+    Rotating(RotateSession),
+}
+
+impl InteractionState {
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    #[must_use]
+    pub const fn is_panning(&self) -> bool {
+        matches!(self, Self::Panning { .. })
+    }
+
+    #[must_use]
+    pub const fn marquee_rect(&self) -> Option<[f64; 4]> {
+        match self {
+            Self::Marquee { rect } => Some(*rect),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn lasso_points(&self) -> Option<&[f64]> {
+        match self {
+            Self::Lasso { points } => Some(points.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn drag_grow(&self) -> Option<&DragGrowState> {
+        match self {
+            Self::DragGrow(drag) => Some(drag),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn rotate_session(&self) -> Option<&RotateSession> {
+        match self {
+            Self::Rotating(rot) => Some(rot),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Panning { .. } => "panning",
+            Self::Marquee { .. } => "marquee",
+            Self::Lasso { .. } => "lasso",
+            Self::DragGrow(_) => "drag-grow",
+            Self::SelectionDrag(_) => "selection-drag",
+            Self::TextDrag(_) => "text-drag",
+            Self::PendingTextCreate { .. } => "pending-text-create",
+            Self::Rotating(_) => "rotating",
+        }
+    }
+}

@@ -1,0 +1,2038 @@
+use snapdraw_core::*;
+use std::collections::{BTreeMap, HashSet};
+
+#[test]
+fn all_103_elements_and_cpk_colors_match_catalog() {
+    let els = all_elements();
+    assert_eq!(els.len(), 103);
+    for (idx, el) in els.iter().enumerate() {
+        assert_eq!(el.atomic_number, (idx + 1) as u8);
+        assert!(el.atomic_mass > 0.0);
+        assert!(el.monoisotopic_mass > 0.0);
+        assert!(is_element_symbol(el.symbol));
+        assert_eq!(element_by_atomic_number(el.atomic_number), Some(el));
+        assert_eq!(element_by_symbol(el.symbol), Some(el));
+    }
+    assert_eq!(els[0].symbol, "H");
+    assert_eq!(els[102].symbol, "Lr");
+
+    // Nuclide & reference monoisotopic masses
+    assert!((element_by_symbol("C").unwrap().monoisotopic_mass - 12.0).abs() < 1e-9);
+    assert!((element_by_symbol("H").unwrap().monoisotopic_mass - 1.007825035).abs() < 1e-9);
+    assert!((element_by_symbol("Cl").unwrap().monoisotopic_mass - 34.96885268).abs() < 1e-8);
+    assert!((element_by_symbol("Br").unwrap().monoisotopic_mass - 78.9183371).abs() < 1e-8);
+
+    // Implicit hydrogens parity
+    assert_eq!(implicit_hydrogens("C", 1, 0), 3);
+    assert_eq!(implicit_hydrogens("N", 0, 1), 4);
+    assert_eq!(implicit_hydrogens("B", 4, -1), 0);
+    assert_eq!(implicit_hydrogens("B", 0, -1), 4);
+    assert_eq!(implicit_hydrogens("Cl", 0, -1), 0);
+
+    // CPK light/dark + case normalization + fallback
+    assert_eq!(cpk_color("O", true), "#FF8E8E");
+    assert_eq!(cpk_color("O", false), "#DC2626");
+    assert_eq!(cpk_color("N", true), "#82AEFF");
+    assert_eq!(cpk_color("N", false), "#1D4ED8");
+    assert_eq!(cpk_color("S", false), "#9A6700");
+    assert_eq!(cpk_color("cl", true), "#4ADE80");
+    assert_eq!(cpk_color("CL", false), "#15803D");
+    assert_eq!(cpk_color("Pt", true), "#B4B4BC");
+    assert_eq!(cpk_color("Pt", false), "#52525B");
+    assert!(should_use_cpk(["C", "H", "O"]));
+    assert!(!should_use_cpk(["C", "H"]));
+
+    // Every element color must meet WCAG AA (>= 4.5:1) across Light, Dark, Mocha, and Nord canvases.
+    let parse_hex = |hex: &str| -> f64 {
+        let h = hex.trim_start_matches('#');
+        let chan = |i: usize| -> f64 {
+            let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
+    };
+    let contrast = |fg: &str, bg: &str| -> f64 {
+        let l1 = parse_hex(fg);
+        let l2 = parse_hex(bg);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    };
+    for el in els {
+        let light_hex = cpk_color(el.symbol, false);
+        let dark_hex = cpk_color(el.symbol, true);
+        let lr = contrast(light_hex, "#FFFFFF");
+        assert!(
+            lr >= 4.5,
+            "Light CPK for {} ({light_hex}) failed WCAG AA vs #FFFFFF: {lr:.2}:1",
+            el.symbol
+        );
+        for (name, bg) in [
+            ("Dark", "#292929"),
+            ("Mocha", "#1e1e2e"),
+            ("Nord", "#3b4252"),
+        ] {
+            let dr = contrast(dark_hex, bg);
+            assert!(
+                dr >= 4.5,
+                "Dark CPK for {} ({dark_hex}) failed WCAG AA vs {name} ({bg}): {dr:.2}:1",
+                el.symbol
+            );
+        }
+    }
+
+    // Tetrahedral 4-coordinate sulfonate ([O-]S(=O)(=O)c1ccccc1) must use clean 90-degree cross angles.
+    let parsed = parse_smiles("[O-]S(=O)(=O)c1ccccc1").unwrap();
+    let s_atom = parsed.atoms.iter().find(|a| a.element == "S").unwrap();
+    let mut angles: Vec<f64> = parsed
+        .bonds
+        .iter()
+        .filter_map(|b| {
+            let other_id = if b.a == s_atom.id {
+                b.b
+            } else if b.b == s_atom.id {
+                b.a
+            } else {
+                return None;
+            };
+            let other = parsed.atoms.iter().find(|a| a.id == other_id)?;
+            Some((other.y - s_atom.y).atan2(other.x - s_atom.x))
+        })
+        .collect();
+    angles.sort_by(f64::total_cmp);
+    assert_eq!(angles.len(), 4);
+    for i in 0..4 {
+        let mut diff = angles[(i + 1) % 4] - angles[i];
+        if diff < 0.0 {
+            diff += std::f64::consts::TAU;
+        }
+        assert!(
+            (diff - std::f64::consts::FRAC_PI_2).abs() < 0.05,
+            "Expected orthogonal 90-deg sulfonate angles around S, got gap {diff:.3} rad ({angles:?})"
+        );
+    }
+}
+
+#[test]
+fn abbreviations_suggestions_and_element_derivation() {
+    assert_eq!(all_abbreviations().len(), 81);
+    assert_eq!(abbreviation_by_symbol("Ph").unwrap().smiles, "c1ccccc1");
+    assert_eq!(
+        abbreviation_by_symbol("Fmoc").unwrap().attachment_element,
+        "C"
+    );
+    assert_eq!(
+        abbreviation_by_symbol("TMS").unwrap().attachment_element,
+        "Si"
+    );
+    assert_eq!(
+        abbreviation_by_symbol("N3").unwrap().attachment_element,
+        "N"
+    );
+
+    let suggestions = get_all_label_suggestions();
+    assert_eq!(suggestions.len(), 103 + 81 + 37);
+    assert_eq!(suggestions[0].label, "C");
+    assert_eq!(suggestions[0].kind, SuggestionKind::Element);
+    assert_eq!(suggestions.last().unwrap().label, "SAc");
+    assert_eq!(suggestions.last().unwrap().kind, SuggestionKind::Composite);
+
+    let o_matches = filter_label_suggestions("O", 8);
+    assert_eq!(o_matches[0].label, "O");
+    assert!(o_matches.iter().any(|s| s.label == "OMe"));
+
+    assert_eq!(derive_element_from_label("OMe"), "O");
+    assert_eq!(derive_element_from_label("NHBoc"), "N");
+    assert_eq!(derive_element_from_label("SH"), "S");
+    assert_eq!(derive_element_from_label("Ph"), "C");
+    assert_eq!(derive_element_from_label("Boc"), "C");
+    assert_eq!(derive_element_from_label("TMS"), "Si");
+    assert_eq!(derive_element_from_label("Ts"), "S");
+    assert_eq!(derive_element_from_label("ClCH2"), "Cl");
+    assert_eq!(derive_element_from_label("Custom?"), "C");
+
+    // Verify all 81 abbreviations expand cleanly when singly attached
+    for abbr in all_abbreviations() {
+        let exp = expand_label_composition(abbr.symbol, 1, 0)
+            .unwrap_or_else(|| panic!("Failed to expand abbreviation {}", abbr.symbol));
+        assert!(!exp.element_counts.is_empty());
+    }
+    let fmoc = expand_label_composition("Fmoc", 1, 0).unwrap();
+    assert_eq!(fmoc.element_counts.get("C"), Some(&15));
+    assert_eq!(fmoc.element_counts.get("H"), Some(&11));
+    assert_eq!(fmoc.element_counts.get("O"), Some(&2));
+
+    let n3 = expand_label_composition("N3", 1, 0).unwrap();
+    assert_eq!(n3.element_counts.get("N"), Some(&3));
+    assert_eq!(n3.element_counts.get("H"), None);
+
+    let nhboc = expand_label_composition("NHBoc", 1, 0).unwrap();
+    assert_eq!(nhboc.element_counts.get("N"), Some(&1));
+    assert_eq!(nhboc.element_counts.get("C"), Some(&5));
+    assert_eq!(nhboc.element_counts.get("O"), Some(&2));
+    assert_eq!(nhboc.element_counts.get("H"), Some(&10));
+}
+
+#[test]
+fn v3_json_round_trip_and_validation() {
+    let mut scene = SceneSnapshot::empty();
+    let mol_a = MoleculeId::new("mol-1");
+    let a1 = AtomNode {
+        id: AtomId(4_294_967_359),
+        x: 100.5,
+        y: 200.25,
+        element: "O".to_owned(),
+        label: Some("OMe".to_owned()),
+        charge: 0,
+        isotope: None,
+        molecule_id: mol_a.clone(),
+    };
+    let a2 = AtomNode {
+        id: AtomId(4_294_967_360),
+        x: 127.5,
+        y: 200.25,
+        element: "N".to_owned(),
+        label: None,
+        charge: 1,
+        isotope: Some(15),
+        molecule_id: mol_a,
+    };
+    let a3 = AtomNode {
+        id: AtomId(4_294_967_361),
+        x: 141.0,
+        y: 223.63,
+        element: "C".to_owned(),
+        label: Some("R*".to_owned()),
+        charge: -1,
+        isotope: None,
+        molecule_id: MoleculeId::new("mol-1"),
+    };
+    scene.atoms = vec![a1, a2, a3];
+    scene.bonds = vec![
+        BondEdge::new(
+            BondId(10),
+            AtomId(4_294_967_359),
+            AtomId(4_294_967_360),
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Left),
+        ),
+        BondEdge::new(
+            BondId(11),
+            AtomId(4_294_967_360),
+            AtomId(4_294_967_361),
+            BondOrder::Single,
+            BondStereo::Wedge,
+            None,
+        ),
+    ];
+    scene
+        .arrows
+        .push(ArrowNode::reaction("arrow-1", 10.0, 20.0, 120.0, 20.0));
+    scene.texts.push(TextNode {
+        id: "text-1".to_owned(),
+        x: 50.0,
+        y: 40.0,
+        content: "rt, 12 h".to_owned(),
+        font_size: Some(16.0),
+        font_family: Some("Georgia".to_owned()),
+        fill: Some("#111827".to_owned()),
+    });
+
+    let v3 = scene_to_v3_json(&scene).unwrap();
+    assert!(v3.contains("\"3.0.0\""));
+    let parsed = v3_json_to_scene(&v3).unwrap();
+    assert_eq!(parsed.atoms, scene.atoms);
+    assert_eq!(parsed.bonds, scene.bonds);
+    assert_eq!(parsed.arrows, scene.arrows);
+    assert_eq!(parsed.texts, scene.texts);
+
+    // Reject wrong version & malformed inputs
+    assert!(matches!(
+        v3_json_to_scene(r#"{"version":"2.0.0","molecules":[],"arrows":[],"texts":[]}"#),
+        Err(CoreError::UnsupportedVersion(_))
+    ));
+    assert!(v3_json_to_scene("").is_err());
+
+    // Legacy doubleOrient alias & null molecule skip & missing ID assignment
+    let legacy = r#"{
+      "version": "3.0.0",
+      "molecules": [null, {
+        "id": "legacy",
+        "role": "none",
+        "vertices": [{"x": 0.0, "y": 0.0, "label": "C"}, {"id": 50, "x": 27.0, "y": 0.0, "label": "O"}],
+        "edges": [{"vertices": [0, 1], "shape": 1, "doubleOrient": 2}]
+      }],
+      "arrows": [],
+      "texts": []
+    }"#;
+    let dec = v3_json_to_scene(legacy).unwrap();
+    assert_eq!(dec.atoms.len(), 2);
+    assert_eq!(dec.atoms[0].id, AtomId(51));
+    assert_eq!(dec.atoms[1].id, AtomId(50));
+    assert_eq!(dec.bonds[0].double_orient, Some(DoubleOrient::Center));
+}
+
+#[test]
+fn hover_spiro_vs_fused_rings_drag_grow_and_transforms() {
+    let mut history = UndoHistory::new(SceneSnapshot::empty());
+
+    // Blank single bond -> ethane
+    let plan1 = plan_hover(
+        history.current(),
+        &DrawingTool::SingleBond,
+        100.0,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(plan1.mode, HoverMode::Blank);
+    assert_eq!(plan1.new_atoms.len(), 2);
+    history.apply(|s| apply_hover_plan(s, &plan1, &DrawingTool::SingleBond).unwrap());
+    assert_eq!(history.current().atoms.len(), 2);
+    assert_eq!(history.current().bonds.len(), 1);
+
+    // Spiro ring-6 on atom 0 -> shares 1 vertex (+5 atoms, +6 bonds)
+    let target = history.current().atoms[0].pos();
+    let ring6 = DrawingTool::Ring {
+        sides: 6,
+        aromatic: false,
+    };
+    let spiro_plan = plan_hover(
+        history.current(),
+        &ring6,
+        target.x,
+        target.y,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(spiro_plan.mode, HoverMode::Spiro);
+    assert_eq!(spiro_plan.segments.len(), 6);
+    assert_eq!(spiro_plan.new_atoms.len(), 5);
+    history.apply(|s| apply_hover_plan(s, &spiro_plan, &ring6).unwrap());
+    assert_eq!(history.current().atoms.len(), 7);
+    assert_eq!(history.current().bonds.len(), 7);
+
+    // Fused ring-6 on last bond center -> shares 2 vertices (+4 atoms, +5 bonds)
+    let last_bond = history.current().bonds.last().unwrap().clone();
+    let a1 = history
+        .current()
+        .atoms
+        .iter()
+        .find(|a| a.id == last_bond.a)
+        .unwrap()
+        .pos();
+    let a2 = history
+        .current()
+        .atoms
+        .iter()
+        .find(|a| a.id == last_bond.b)
+        .unwrap()
+        .pos();
+    let mx = (a1.x + a2.x) / 2.0;
+    let my = (a1.y + a2.y) / 2.0;
+    let fused_plan = plan_hover(history.current(), &ring6, mx, my, DEFAULT_BOND_LENGTH);
+    assert_eq!(fused_plan.mode, HoverMode::Fused);
+    assert_eq!(fused_plan.segments.len(), 5);
+    assert_eq!(fused_plan.new_atoms.len(), 4);
+    history.apply(|s| apply_hover_plan(s, &fused_plan, &ring6).unwrap());
+    assert_eq!(history.current().atoms.len(), 11);
+    assert_eq!(history.current().bonds.len(), 12);
+
+    // 1-step Undo removes the entire fused ring; 1 more removes the entire spiro ring
+    history.undo();
+    assert_eq!(history.current().atoms.len(), 7);
+    history.undo();
+    assert_eq!(history.current().atoms.len(), 2);
+    history.redo();
+    assert_eq!(history.current().atoms.len(), 7);
+
+    // Aromatic phenyl blank + fused naphthalene never creates pentavalent carbons
+    let mut arom = SceneSnapshot::empty();
+    let blank_ph = place_ring_blank(&mut arom, 200.0, 200.0, 6, true, DEFAULT_BOND_LENGTH).unwrap();
+    assert_eq!(blank_ph.len(), 6);
+    let shared_bond_id = arom.bonds[0].id;
+    place_ring_fused(
+        &mut arom,
+        shared_bond_id,
+        6,
+        true,
+        240.0,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+    )
+    .unwrap();
+    for atom in &arom.atoms {
+        let bond_sum: i32 = arom
+            .bonds
+            .iter()
+            .filter(|b| b.a == atom.id || b.b == atom.id)
+            .map(|b| b.order.as_i32())
+            .sum();
+        assert!(
+            bond_sum <= 4,
+            "Atom {} exceeded valence 4: {}",
+            atom.id,
+            bond_sum
+        );
+    }
+
+    // Drag-grow zig-zag chain + selection + rotate/flip/nudge/duplicate
+    let drag_plan = plan_drag_grow_bond(
+        &arom,
+        &DrawingTool::SingleBond,
+        10.0,
+        10.0,
+        None,
+        10.0 + 3.0 * DEFAULT_BOND_LENGTH * (std::f64::consts::PI / 6.0).cos(),
+        10.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(drag_plan.segments.len(), 3);
+    assert_eq!(drag_plan.new_atoms.len(), 4);
+
+    let all_ids: Vec<AtomId> = arom.atoms.iter().map(|a| a.id).collect();
+    let boxed = box_select(&arom, -500.0, -500.0, 500.0, 500.0);
+    assert_eq!(boxed.len(), arom.atoms.len());
+    let poly = vec![
+        Point::new(-500.0, -500.0),
+        Point::new(500.0, -500.0),
+        Point::new(500.0, 500.0),
+        Point::new(-500.0, 500.0),
+    ];
+    assert_eq!(lasso_select(&arom, &poly).len(), arom.atoms.len());
+
+    let before_x = arom.atoms[0].x;
+    assert!(nudge_atoms(&mut arom, &all_ids, 10.0, 0.0));
+    assert!((arom.atoms[0].x - (before_x + 10.0)).abs() < 1e-9);
+    assert!(rotate_atoms(&mut arom, &all_ids, 15.0, None));
+    assert!(flip_atoms(&mut arom, &all_ids, FlipAxis::Horizontal, None));
+    let dup = duplicate_atoms(&mut arom, &all_ids, 40.0, 40.0);
+    assert_eq!(dup.len(), all_ids.len());
+    assert_eq!(connected_components(&arom).len(), 2);
+}
+
+#[test]
+fn ethane_to_propane_120mg_keeps_coeff_mass_and_row_identity() {
+    let mut history = UndoHistory::new(SceneSnapshot::empty());
+    let mut exp = ExperimentState::new();
+    let p1 = "page-1";
+
+    let ethane_plan = plan_hover(
+        history.current(),
+        &DrawingTool::SingleBond,
+        100.0,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    history.apply(|s| apply_hover_plan(s, &ethane_plan, &DrawingTool::SingleBond).unwrap());
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    let ethane_id = exp.rows(p1).unwrap()[0].id.clone();
+    exp.set_role(p1, &ethane_id, ExperimentRole::Starting)
+        .unwrap();
+    exp.set_weighed_mass_str(p1, &ethane_id, "120").unwrap();
+    exp.set_coeff_str(p1, &ethane_id, "2").unwrap();
+
+    let r1 = &exp.rows(p1).unwrap()[0];
+    assert_eq!(r1.formatted_coeff.as_deref(), Some("2"));
+    assert_eq!(r1.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(r1.formatted_mmol.as_deref(), Some("3.991"));
+    assert_eq!(r1.formatted_equiv.as_deref(), Some("1.00"));
+
+    let atom2 = history.current().atoms[1].pos();
+    let prop_plan = plan_hover(
+        history.current(),
+        &DrawingTool::SingleBond,
+        atom2.x,
+        atom2.y,
+        DEFAULT_BOND_LENGTH,
+    );
+    history.apply(|s| apply_hover_plan(s, &prop_plan, &DrawingTool::SingleBond).unwrap());
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    let r2 = &exp.rows(p1).unwrap()[0];
+    assert_eq!(r2.id, ethane_id);
+    assert_eq!(r2.formula, "C3H8");
+    assert_eq!(r2.role, ExperimentRole::Starting);
+    assert_eq!(r2.formatted_coeff.as_deref(), Some("2"));
+    assert_eq!(r2.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(r2.formatted_mmol.as_deref(), Some("2.721"));
+
+    history.undo();
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mmol.as_deref(),
+        Some("3.991")
+    );
+    history.redo();
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mmol.as_deref(),
+        Some("2.721")
+    );
+
+    let reopened: ExperimentState =
+        serde_json::from_str(&serde_json::to_string(&exp).unwrap()).unwrap();
+    let r3 = &reopened.rows(p1).unwrap()[0];
+    assert_eq!(r3.id, ethane_id);
+    assert_eq!(r3.formatted_coeff.as_deref(), Some("2"));
+    assert_eq!(r3.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(r3.formatted_mmol.as_deref(), Some("2.721"));
+
+    exp.set_coeff_str(p1, &ethane_id, "").unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_coeff.as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
+fn ethane_to_propane_120mg_stock_liquid_equiv_and_split_ties() {
+    let mut history = UndoHistory::new(SceneSnapshot::empty());
+    let mut exp = ExperimentState::new();
+    let p1 = "page-1";
+    let p2 = "page-2";
+
+    // Draw ethane
+    let ethane_plan = plan_hover(
+        history.current(),
+        &DrawingTool::SingleBond,
+        100.0,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    history.apply(|s| apply_hover_plan(s, &ethane_plan, &DrawingTool::SingleBond).unwrap());
+    exp.sync_from_scene(p1, history.current()).unwrap();
+
+    let rows = exp.rows(p1).unwrap();
+    assert_eq!(rows.len(), 1);
+    let ethane_id = rows[0].id.clone();
+    assert_eq!(rows[0].formula, "C2H6");
+
+    // Set Starting material + 120 mg -> 3.991 mmol
+    exp.set_role(p1, &ethane_id, ExperimentRole::Starting)
+        .unwrap();
+    exp.set_weighed_mass_str(p1, &ethane_id, "120").unwrap();
+    let r1 = &exp.rows(p1).unwrap()[0];
+    assert_eq!(r1.role, ExperimentRole::Starting);
+    assert_eq!(r1.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(r1.formatted_mmol.as_deref(), Some("3.991"));
+    assert_eq!(r1.formatted_equiv.as_deref(), Some("1.00"));
+
+    // Extend ethane -> propane: same row ID, role, 120 mg, mmol drops to 2.721
+    let atom2 = history.current().atoms[1].pos();
+    let prop_plan = plan_hover(
+        history.current(),
+        &DrawingTool::SingleBond,
+        atom2.x,
+        atom2.y,
+        DEFAULT_BOND_LENGTH,
+    );
+    history.apply(|s| apply_hover_plan(s, &prop_plan, &DrawingTool::SingleBond).unwrap());
+    exp.sync_from_scene(p1, history.current()).unwrap();
+
+    let r2 = &exp.rows(p1).unwrap()[0];
+    assert_eq!(r2.id, ethane_id);
+    assert_eq!(r2.formula, "C3H8");
+    assert_eq!(r2.role, ExperimentRole::Starting);
+    assert_eq!(r2.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(r2.formatted_mmol.as_deref(), Some("2.721"));
+
+    // Undo -> ethane 3.991 mmol; Redo -> propane 2.721 mmol
+    history.undo();
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mmol.as_deref(),
+        Some("3.991")
+    );
+
+    history.redo();
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mmol.as_deref(),
+        Some("2.721")
+    );
+
+    // Decimal precision & explicit zero
+    exp.set_weighed_mass_str(p1, &ethane_id, "0.120").unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mass_mg.as_deref(),
+        Some("0.120")
+    );
+    exp.set_weighed_mass_str(p1, &ethane_id, "0").unwrap();
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mmol.as_deref(),
+        Some("0.000")
+    );
+    exp.set_weighed_mass_str(p1, &ethane_id, "120").unwrap();
+
+    // Page 2 isolation: stock solution 1.5 mL of 2.00 M = 3.000 mmol + 0.50 equiv + neat liquid + product yield
+    let sm_id = MoleculeId::new("p2-sm");
+    let reg_id = MoleculeId::new("p2-reg");
+    let liq_id = MoleculeId::new("p2-liq");
+    let pdt_id = MoleculeId::new("p2-pdt");
+    exp.sync_page(
+        p2,
+        &[
+            ExperimentMoleculeSync {
+                id: sm_id.clone(),
+                name: "SM".to_owned(),
+                formula: "C6H6".to_owned(),
+                molecular_weight: Some(GramsPerMol::new(78.1136).unwrap()),
+                exact_mass: Some(78.04695),
+            },
+            ExperimentMoleculeSync {
+                id: reg_id.clone(),
+                name: "Reagent".to_owned(),
+                formula: "C2H4O2".to_owned(),
+                molecular_weight: Some(GramsPerMol::new(60.052).unwrap()),
+                exact_mass: Some(60.02113),
+            },
+            ExperimentMoleculeSync {
+                id: liq_id.clone(),
+                name: "Neat".to_owned(),
+                formula: "C4H8O".to_owned(),
+                molecular_weight: Some(GramsPerMol::new(72.107).unwrap()),
+                exact_mass: Some(72.05752),
+            },
+            ExperimentMoleculeSync {
+                id: pdt_id.clone(),
+                name: "Product".to_owned(),
+                formula: "C8H10O".to_owned(),
+                molecular_weight: Some(GramsPerMol::new(122.167).unwrap()),
+                exact_mass: Some(122.07316),
+            },
+        ],
+    )
+    .unwrap();
+
+    // Stock solution: 1.5 mL of 2.00 M = 3.000 mmol
+    exp.set_role(p2, &sm_id, ExperimentRole::Starting).unwrap();
+    exp.set_basis(p2, &sm_id, QuantityBasis::StockSolution)
+        .unwrap();
+    exp.set_stock_volume_str(p2, &sm_id, "1.5").unwrap();
+    exp.set_concentration_str(p2, &sm_id, "2.00").unwrap();
+
+    // 0.50 equiv planning -> 1.500 mmol, mass = 1.5 * 60.052 = 90.078 mg
+    exp.set_role(p2, &reg_id, ExperimentRole::Reagent).unwrap();
+    exp.set_basis(p2, &reg_id, QuantityBasis::TargetEquiv)
+        .unwrap();
+    exp.set_target_equiv_str(p2, &reg_id, "0.50").unwrap();
+
+    // Neat liquid: 0.270 mL * 0.80 g/mL = 216.0 mg -> 216 / 72.107 = 2.996 mmol
+    exp.set_role(p2, &liq_id, ExperimentRole::Reagent).unwrap();
+    exp.set_basis(p2, &liq_id, QuantityBasis::NeatLiquid)
+        .unwrap();
+    exp.set_liquid_volume_str(p2, &liq_id, "0.270").unwrap();
+    exp.set_density_str(p2, &liq_id, "0.80").unwrap();
+
+    // Product: 2.400 mmol (293.2008 mg) -> 80.0% yield
+    exp.set_role(p2, &pdt_id, ExperimentRole::Product).unwrap();
+    exp.set_weighed_mass(p2, &pdt_id, Some(Milligrams::new(2.4 * 122.167).unwrap()))
+        .unwrap();
+
+    let p2_rows = exp.rows(p2).unwrap();
+    assert_eq!(p2_rows[0].formatted_mmol.as_deref(), Some("3.000"));
+    assert_eq!(p2_rows[1].formatted_mmol.as_deref(), Some("1.500"));
+    assert_eq!(p2_rows[1].formatted_equiv.as_deref(), Some("0.50"));
+    assert!((p2_rows[1].mass_mg.unwrap().get() - 90.078).abs() < 1e-6);
+    assert!((p2_rows[2].mass_mg.unwrap().get() - 216.0).abs() < 1e-6);
+    assert_eq!(p2_rows[3].formatted_yield.as_deref(), Some("80.0"));
+
+    // Page 1 remains unaffected by Page 2 edits
+    assert_eq!(
+        exp.rows(p1).unwrap()[0].formatted_mmol.as_deref(),
+        Some("2.721")
+    );
+
+    // Clearing Starting role removes stale yield immediately
+    exp.set_role(p2, &sm_id, ExperimentRole::Reagent).unwrap();
+    assert_eq!(exp.rows(p2).unwrap()[3].percent_yield, None);
+
+    // ProtocolDocument persistence & isolation
+    let proto = ProtocolDocument {
+        title: "Suzuki Coupling".to_owned(),
+        procedure: "Stir at 80 C for 12 h.".to_owned(),
+        conditions: ReactionConditions {
+            solvent: "THF".to_owned(),
+            concentration: "0.25".to_owned(),
+            volume: String::new(),
+            time: "12 h".to_owned(),
+            temperature: "80 °C".to_owned(),
+            atmosphere: "N2".to_owned(),
+        },
+        observations: "Clean conversion.".to_owned(),
+        ..ProtocolDocument::default()
+    };
+    assert_eq!(
+        proto
+            .calculate_solvent_volume(Some(Millimoles::new(3.0).unwrap()))
+            .as_deref(),
+        Some("12.0")
+    );
+    exp.set_protocol(p2, proto.clone()).unwrap();
+    assert_eq!(exp.protocol(p2), Some(&proto));
+    assert_eq!(exp.protocol(p1).unwrap().title, "");
+
+    // 3:1 split ownership: add one more C to propane -> 4 carbons, cut between atom 1 & 2 -> 3:1?
+    // Or attach a 4-carbon fragment and cut bond 0 so side B has 3 atoms and side A has 1 atom.
+    let atom3 = history.current().atoms[2].pos();
+    let but_plan = plan_hover(
+        history.current(),
+        &DrawingTool::SingleBond,
+        atom3.x,
+        atom3.y,
+        DEFAULT_BOND_LENGTH,
+    );
+    history.apply(|s| apply_hover_plan(s, &but_plan, &DrawingTool::SingleBond).unwrap());
+    // Now atoms[0]-atoms[1]-atoms[2]-atoms[3] (4 carbons). Delete bond 0 (atoms[0]-atoms[1]) -> 1 vs 3 split!
+    let cut_bond_id = history.current().bonds[0].id;
+    history.apply(|s| {
+        assert!(delete_bond(s, cut_bond_id));
+    });
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    let split_rows = exp.rows(p1).unwrap();
+    assert_eq!(split_rows.len(), 2);
+    let survivor = split_rows.iter().find(|r| r.id == ethane_id).unwrap();
+    let fresh = split_rows.iter().find(|r| r.id != ethane_id).unwrap();
+    assert_eq!(survivor.formula, "C3H8");
+    assert_eq!(survivor.role, ExperimentRole::Starting);
+    assert_eq!(survivor.formatted_mass_mg.as_deref(), Some("120"));
+    assert_eq!(fresh.formula, "CH4");
+    assert_eq!(fresh.role, ExperimentRole::Unassigned);
+    assert_eq!(fresh.mass_mg, None);
+
+    // Undo split restores single row with original 120 mg
+    history.undo();
+    exp.sync_from_scene(p1, history.current()).unwrap();
+    let restored_rows = exp.rows(p1).unwrap();
+    assert_eq!(restored_rows.len(), 1);
+    assert_eq!(restored_rows[0].id, ethane_id);
+    assert_eq!(restored_rows[0].formatted_mass_mg.as_deref(), Some("120"));
+
+    // Exact-tie lowest-ID tiebreaker on equal-size split (2 carbons vs 2 carbons)
+    let mut tie_scene = SceneSnapshot::empty();
+    let shared_mol = MoleculeId::new("tie-mol");
+    tie_scene.atoms = vec![
+        AtomNode::carbon(AtomId(10), 0.0, 0.0, shared_mol.clone()),
+        AtomNode::carbon(AtomId(20), 27.0, 0.0, shared_mol.clone()),
+        AtomNode::carbon(AtomId(3), 54.0, 0.0, shared_mol.clone()),
+        AtomNode::carbon(AtomId(30), 81.0, 0.0, shared_mol.clone()),
+    ];
+    tie_scene.bonds = vec![
+        BondEdge::single(BondId(1), AtomId(10), AtomId(20)),
+        BondEdge::single(BondId(2), AtomId(20), AtomId(3)),
+        BondEdge::single(BondId(3), AtomId(3), AtomId(30)),
+    ];
+    assert!(delete_bond(&mut tie_scene, BondId(2)));
+    // Component {3, 30} has lowest stable AtomId(3) < AtomId(10) -> retains "tie-mol"
+    let owner_10 = &tie_scene.atoms[0].molecule_id;
+    let owner_3 = &tie_scene.atoms[2].molecule_id;
+    assert_eq!(owner_3, &shared_mol);
+    assert_ne!(owner_10, &shared_mol);
+    let unique_mols: HashSet<&MoleculeId> =
+        tie_scene.atoms.iter().map(|a| &a.molecule_id).collect();
+    assert_eq!(unique_mols.len(), 2);
+}
+
+#[test]
+fn registries_themes_panels_overlays_keymaps_and_agent_dtos() {
+    // ThemeRegistry: all 4 themes, exact hexes, auto resolution, cycling
+    let mut themes = ThemeRegistry::new_default();
+    assert_eq!(themes.list().len(), 4);
+    assert_eq!(themes.active().id, "light");
+    assert_eq!(themes.active().canvas.bg, "#ffffff");
+    assert_eq!(themes.set_active("dark").unwrap().canvas.bg, "#292929");
+    assert_eq!(
+        themes.set_active("mocha").unwrap().root_class.as_deref(),
+        Some("mocha")
+    );
+    assert_eq!(
+        themes.set_active("nord").unwrap().canvas.bond_selected,
+        "#88c0d0"
+    );
+    assert_eq!(themes.set_active("auto").unwrap().id, "light");
+    themes.set_system_prefers_dark(true);
+    assert_eq!(themes.active().id, "dark");
+    themes.set_active("light").unwrap();
+    assert_eq!(themes.cycle(false).id, "dark");
+    assert_eq!(themes.cycle(false).id, "light");
+    assert_eq!(themes.cycle(true).id, "dark");
+    assert_eq!(themes.cycle(true).id, "mocha");
+    assert_eq!(themes.cycle(true).id, "nord");
+    assert!(themes.set_active("nonexistent").is_err());
+
+    // PanelRegistry
+    let mut standalone_panels = PanelRegistry::create_default(AppMode::Standalone, None);
+    assert!(!standalone_panels.is_enabled("page-nav"));
+    assert!(standalone_panels.is_enabled("project-list"));
+    assert!(!standalone_panels.set_open("page-nav", true));
+    assert!(!standalone_panels.toggle("project-list"));
+
+    let notebook_panels = PanelRegistry::create_default(AppMode::Notebook, None);
+    assert!(notebook_panels.is_open("page-nav"));
+    assert!(notebook_panels.is_open("reagent-table"));
+
+    // OverlayRegistry
+    let mut overlays = OverlayRegistry::create_default(None);
+    assert_eq!(overlays.list().len(), 5);
+    assert!(overlays.set_open(OverlayId::ElementPicker, true));
+    assert!(overlays.is_open(OverlayId::ElementPicker));
+    overlays.set_enabled(OverlayId::ElementPicker, false);
+    assert!(!overlays.is_open(OverlayId::ElementPicker));
+    assert!(!overlays.set_open(OverlayId::ElementPicker, true));
+
+    // KeymapRegistry & chord normalization
+    let keymap = KeymapRegistry::create_default();
+    let undo_ev = KeyEventInput {
+        key: "Z".to_owned(),
+        meta_key: false,
+        ctrl_key: true,
+        alt_key: false,
+        shift_key: false,
+    };
+    assert_eq!(normalize_key_chord(&undo_ev), "Mod+z");
+    assert_eq!(keymap.resolve(&undo_ev).unwrap().command_id, "history.undo");
+
+    let redo_ev = KeyEventInput {
+        key: "Z".to_owned(),
+        meta_key: true,
+        ctrl_key: false,
+        alt_key: false,
+        shift_key: true,
+    };
+    assert_eq!(normalize_key_chord(&redo_ev), "Mod+Shift+z");
+    assert_eq!(keymap.resolve(&redo_ev).unwrap().command_id, "history.redo");
+
+    // AgentManifest & AgentSnapshot serde round-trip
+    let manifest = AgentManifest {
+        api_version: "1.0".to_owned(),
+        app: "snapchem-rust".to_owned(),
+        commands: vec![CommandDescriptor {
+            id: "history.undo".to_owned(),
+            title: "Undo".to_owned(),
+            description: "Undo last edit".to_owned(),
+            category: CommandCategory::History,
+            shortcut: Some("Mod+z".to_owned()),
+            params: Some(BTreeMap::new()),
+            enabled: true,
+        }],
+        keybindings: keymap.list().to_vec(),
+        themes: themes
+            .list()
+            .iter()
+            .map(|t| AgentThemeSummary {
+                id: t.id.clone(),
+                label: t.label.clone(),
+                is_dark: t.is_dark,
+            })
+            .collect(),
+        panels: notebook_panels.list().to_vec(),
+        overlays: overlays.list().to_vec(),
+        templates: vec![AgentTemplateSummary {
+            name: "Adamantane".to_owned(),
+            category: "Cages".to_owned(),
+        }],
+    };
+    let json = serde_json::to_string(&manifest).unwrap();
+    let roundtrip: AgentManifest = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, manifest);
+
+    let snapshot = AgentSnapshot {
+        version: "3.0.0".to_owned(),
+        mode: AppMode::Notebook,
+        theme: AgentThemeInfo {
+            id: themes.active().id.clone(),
+            mode: themes.mode().to_owned(),
+            is_dark: themes.active().is_dark,
+            registered: themes.list().iter().map(|t| t.id.clone()).collect(),
+        },
+        active_tool: "single".to_owned(),
+        viewport: AgentViewportInfo {
+            scale: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            width: 1200.0,
+            height: 800.0,
+        },
+        pages: vec![AgentPageInfo {
+            id: "page-1".to_owned(),
+            title: "Page 1".to_owned(),
+        }],
+        active_page_id: "page-1".to_owned(),
+        selected_atom_ids: vec![1, 2],
+        molecules: vec![AgentMoleculeInfo {
+            id: "mol-1".to_owned(),
+            name: "Ethane".to_owned(),
+            formula: "C2H6".to_owned(),
+            molecular_weight: 30.0696,
+            smiles: "CC".to_owned(),
+            atom_ids: vec![1, 2],
+            bond_ids: vec![1],
+            bounds: AgentBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 27.0,
+                height: 0.0,
+            },
+            ghs_labels: vec!["GHS02".to_owned(), "GHS04".to_owned()],
+            h_codes: vec!["H220".to_owned(), "H280".to_owned()],
+            ghs_signal_word: Some("Danger".to_owned()),
+        }],
+        atoms: vec![AgentAtomInfo {
+            id: 1,
+            element: "C".to_owned(),
+            label: None,
+            charge: 0,
+            molecule_id: "mol-1".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            screen_x: 100.0,
+            screen_y: 100.0,
+        }],
+        bonds: vec![AgentBondInfo {
+            id: 1,
+            a: 1,
+            b: 2,
+            order: 1,
+            stereo: 0,
+            double_orient: None,
+        }],
+        texts: vec![AgentTextInfo {
+            id: "text-1".to_owned(),
+            x: 20.0,
+            y: 30.0,
+            screen_x: 120.0,
+            screen_y: 130.0,
+            content: "rt, 12 h".to_owned(),
+            font_size: Some(16.0),
+            font_family: None,
+            fill: None,
+        }],
+        reagent_rows: Vec::new(),
+        panels: notebook_panels.list().to_vec(),
+        overlays: overlays.list().to_vec(),
+    };
+    let snap_json = serde_json::to_string(&snapshot).unwrap();
+    let snap_rt: AgentSnapshot = serde_json::from_str(&snap_json).unwrap();
+    assert_eq!(snap_rt, snapshot);
+}
+
+#[test]
+fn formula_exact_mass_hit_testing_merge_ownership_and_validation() {
+    // Ethanol (C2H6O) + Chlorobenzene (C6H5Cl) + Anisole (OMe) + [NH4+]
+    let mut scene = SceneSnapshot::empty();
+    let eth_mol = MoleculeId::new("eth");
+    scene.atoms = vec![
+        AtomNode::carbon(AtomId(1), 0.0, 0.0, eth_mol.clone()),
+        AtomNode::carbon(AtomId(2), 27.0, 0.0, eth_mol.clone()),
+        AtomNode {
+            id: AtomId(3),
+            x: 54.0,
+            y: 0.0,
+            element: "O".to_owned(),
+            label: None,
+            charge: 0,
+            isotope: None,
+            molecule_id: eth_mol.clone(),
+        },
+    ];
+    scene.bonds = vec![
+        BondEdge::single(BondId(1), AtomId(1), AtomId(2)),
+        BondEdge::single(BondId(2), AtomId(2), AtomId(3)),
+    ];
+    let eth_props = compute_molecule_properties(&scene, &eth_mol).unwrap();
+    assert_eq!(eth_props.formula, "C2H6O");
+    assert!((eth_props.molecular_weight - 46.069).abs() < 0.001);
+    assert!((eth_props.exact_mass - 46.041865).abs() < 1e-5);
+
+    // Chlorobenzene uses Cl-35 monoisotopic mass 34.96885268
+    let mut cl_scene = SceneSnapshot::empty();
+    let ph_ids =
+        place_ring_blank(&mut cl_scene, 100.0, 100.0, 6, true, DEFAULT_BOND_LENGTH).unwrap();
+    let cl_mol = cl_scene.atoms[0].molecule_id.clone();
+    cl_scene.atoms.push(AtomNode {
+        id: AtomId(99),
+        x: 150.0,
+        y: 100.0,
+        element: "Cl".to_owned(),
+        label: None,
+        charge: 0,
+        isotope: None,
+        molecule_id: cl_mol.clone(),
+    });
+    cl_scene
+        .bonds
+        .push(BondEdge::single(BondId(99), ph_ids[0], AtomId(99)));
+    let cl_props = compute_molecule_properties(&cl_scene, &cl_mol).unwrap();
+    assert_eq!(cl_props.formula, "C6H5Cl");
+    assert!((cl_props.exact_mass - (72.0 + 5.0 * 1.007825035 + 34.96885268)).abs() < 1e-5);
+    assert!(shortest_cycle_centroid(&cl_scene, ph_ids[0], ph_ids[1]).is_some());
+
+    // Hit testing & bond cycling & eraser
+    assert_eq!(hit_atom(&cl_scene, 150.0, 100.0).unwrap().id, AtomId(99));
+    let bond_hit = hit_bond(&scene, 13.5, 0.0).unwrap().id;
+    assert_eq!(bond_hit, BondId(1));
+    let cycle_plan = plan_hover(
+        &scene,
+        &DrawingTool::SingleBond,
+        13.5,
+        0.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(cycle_plan.mode, HoverMode::Cycle);
+    apply_hover_plan(&mut scene, &cycle_plan, &DrawingTool::SingleBond).unwrap();
+    assert_eq!(scene.bonds[0].order, BondOrder::Double);
+
+    // Ammonium [NH4+] ionic exact mass subtracts electron mass
+    let nh4 = AtomNode {
+        id: AtomId(500),
+        x: 0.0,
+        y: 0.0,
+        element: "N".to_owned(),
+        label: None,
+        charge: 1,
+        isotope: None,
+        molecule_id: MoleculeId::new("nh4"),
+    };
+    let nh4_props = compute_molecular_properties(&[&nh4], &[]);
+    assert_eq!(nh4_props.formula, "H4N");
+    let expected_nh4_exact = 14.003074002 + 4.0 * 1.007825035 - ELECTRON_MASS;
+    assert!((nh4_props.exact_mass - expected_nh4_exact).abs() < 1e-5);
+
+    // Merge ownership: 3-atom mol ("big") + 1-atom mol ("small") -> merged keeps "big"
+    let mut merge_scene = SceneSnapshot::empty();
+    let big = MoleculeId::new("big");
+    let small = MoleculeId::new("small");
+    merge_scene.atoms = vec![
+        AtomNode::carbon(AtomId(50), 0.0, 0.0, big.clone()),
+        AtomNode::carbon(AtomId(51), 27.0, 0.0, big.clone()),
+        AtomNode::carbon(AtomId(52), 54.0, 0.0, big.clone()),
+        AtomNode::carbon(AtomId(1), 81.0, 0.0, small),
+    ];
+    merge_scene.bonds = vec![
+        BondEdge::single(BondId(1), AtomId(50), AtomId(51)),
+        BondEdge::single(BondId(2), AtomId(51), AtomId(52)),
+        BondEdge::single(BondId(3), AtomId(52), AtomId(1)),
+    ];
+    reconcile_fragment_ownership(&mut merge_scene);
+    assert!(merge_scene.atoms.iter().all(|a| a.molecule_id == big));
+
+    // Heavy atoms outrank explicit hydrogens on equal total atom count
+    let h_side = [
+        AtomNode::carbon(AtomId(1), 0.0, 0.0, MoleculeId::new("a")),
+        AtomNode {
+            id: AtomId(2),
+            x: 10.0,
+            y: 0.0,
+            element: "H".to_owned(),
+            label: None,
+            charge: 0,
+            isotope: None,
+            molecule_id: MoleculeId::new("a"),
+        },
+        AtomNode {
+            id: AtomId(3),
+            x: 20.0,
+            y: 0.0,
+            element: "H".to_owned(),
+            label: None,
+            charge: 0,
+            isotope: None,
+            molecule_id: MoleculeId::new("a"),
+        },
+    ];
+    let c_side = [
+        AtomNode::carbon(AtomId(10), 30.0, 0.0, MoleculeId::new("b")),
+        AtomNode::carbon(AtomId(11), 40.0, 0.0, MoleculeId::new("b")),
+        AtomNode {
+            id: AtomId(12),
+            x: 50.0,
+            y: 0.0,
+            element: "H".to_owned(),
+            label: None,
+            charge: 0,
+            isotope: None,
+            molecule_id: MoleculeId::new("b"),
+        },
+    ];
+    let h_refs: Vec<&AtomNode> = h_side.iter().collect();
+    let c_refs: Vec<&AtomNode> = c_side.iter().collect();
+    assert_eq!(pick_surviving_fragment(&[&h_refs, &c_refs]), Some(1));
+
+    // Experiment invalid inputs reject without mutating state
+    assert!(Milligrams::new(-1.0).is_err());
+    assert!(Molar::new(0.0).is_err());
+    assert!(GramsPerMl::new(0.0).is_err());
+    assert!(GramsPerMol::new(-5.0).is_err());
+    let mut exp = ExperimentState::new();
+    assert!(exp.sync_page(" ", &[]).is_err());
+}
+
+#[test]
+fn ghs_derivation_tooltips_and_v3_stoichiometry_roundtrip() {
+    // Combined & multi-range H-codes
+    let picts = derive_ghs_pictograms(&[
+        "H225".to_owned(),
+        "H302+H312".to_owned(),
+        "H314".to_owned(),
+        "H410".to_owned(),
+    ]);
+    assert_eq!(picts, vec!["GHS02", "GHS05", "GHS07", "GHS09"]);
+    assert_eq!(ghs_label("GHS02"), "Flammable");
+    assert_eq!(ghs_label("GHS05"), "Corrosive");
+    assert_eq!(
+        ghs_tooltip("GHS02", &["H225".to_owned(), "H314".to_owned()]),
+        "Highly flammable liquid and vapor"
+    );
+    assert_eq!(
+        ghs_tooltip("GHS07", &["H302+H312".to_owned()]),
+        "Harmful if swallowed; Harmful in contact with skin"
+    );
+    assert_eq!(ghs_tooltip("GHS06", &["H225".to_owned()]), "Toxic");
+
+    // Common chemical metadata derivation (benzene, indole)
+    let benz = derive_ghs_from_metadata(Some("c1ccccc1"), Some("C6H6"), Some("benzene"), &[]);
+    assert_eq!(benz.ghs_labels, vec!["GHS02", "GHS07", "GHS08"]);
+    assert_eq!(benz.signal_word.as_deref(), Some("Danger"));
+
+    let ind = derive_ghs_from_metadata(None, None, Some("Indole"), &[]);
+    assert_eq!(ind.ghs_labels, vec!["GHS05", "GHS06", "GHS07", "GHS09"]);
+
+    // v3 stoichiometry GHS round-trip + pruning on clear/delete
+    let mut scene = SceneSnapshot::empty();
+    let mol_id = MoleculeId::new("mol-1");
+    scene.atoms = vec![AtomNode::carbon(AtomId(1), 0.0, 0.0, mol_id.clone())];
+    scene.molecule_safety.insert(
+        "mol-1".to_owned(),
+        GhsSafetyData {
+            ghs_labels: vec!["GHS02".to_owned(), "GHS07".to_owned()],
+            h_codes: vec!["H225".to_owned(), "H319".to_owned()],
+            signal_word: Some("Danger".to_owned()),
+        },
+    );
+    let v3 = scene_to_v3_json(&scene).unwrap();
+    assert!(v3.contains("\"ghsLabels\""));
+    assert!(v3.contains("\"H225\""));
+    let parsed = v3_json_to_scene(&v3).unwrap();
+    assert_eq!(parsed.molecule_safety, scene.molecule_safety);
+
+    // Derive ghsLabels automatically when v3 has only hCodes
+    let v3_h_only = r#"{
+      "version": "3.0.0",
+      "molecules": [{
+        "id": "mol-h",
+        "role": "reagent",
+        "vertices": [{"id": 1, "x": 0.0, "y": 0.0, "label": "C"}],
+        "edges": [],
+        "stoichiometry": { "hCodes": ["H301", "H400"] }
+      }],
+      "arrows": [],
+      "texts": []
+    }"#;
+    let dec_h = v3_json_to_scene(v3_h_only).unwrap();
+    let safety = dec_h.molecule_safety.get("mol-h").unwrap();
+    assert_eq!(safety.ghs_labels, vec!["GHS06", "GHS09"]);
+    assert_eq!(safety.signal_word.as_deref(), Some("Danger"));
+
+    // ExperimentState row hazard storage + sync_from_scene propagation
+    let mut exp = ExperimentState::new();
+    exp.sync_from_scene("page-1", &dec_h).unwrap();
+    let rows = exp.rows("page-1").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ghs_labels, vec!["GHS06", "GHS09"]);
+    assert_eq!(rows[0].h_codes, vec!["H301", "H400"]);
+    assert_eq!(rows[0].ghs_signal_word.as_deref(), Some("Danger"));
+
+    exp.set_row_hazards(
+        "page-1",
+        &MoleculeId::new("mol-h"),
+        Vec::new(),
+        vec!["H225".to_owned(), "H314".to_owned()],
+        None,
+    )
+    .unwrap();
+    let rows_updated = exp.rows("page-1").unwrap();
+    assert_eq!(rows_updated[0].ghs_labels, vec!["GHS02", "GHS05"]);
+    assert_eq!(rows_updated[0].ghs_signal_word.as_deref(), Some("Danger"));
+}
+
+#[test]
+fn codec_registry_roundtrip_detection_and_plugin_extensibility() {
+    struct TestSmilesCodec;
+    impl snapdraw_core::ChemicalCodec for TestSmilesCodec {
+        fn descriptor(&self) -> snapdraw_core::CodecDescriptor {
+            snapdraw_core::CodecDescriptor {
+                format: snapdraw_core::ChemicalFormat::Smiles,
+                label: "Test SMILES".to_owned(),
+                extension: "smi".to_owned(),
+                mime_type: "chemical/x-daylight-smiles".to_owned(),
+                capabilities: snapdraw_core::CodecCapabilities {
+                    can_decode: true,
+                    can_encode: false,
+                },
+            }
+        }
+
+        fn decode(&self, input: &str) -> Result<SceneSnapshot, CoreError> {
+            if input.trim() == "CC" {
+                let mut s = SceneSnapshot::empty();
+                let mol = MoleculeId::new("mol-1");
+                s.atoms = vec![
+                    AtomNode::carbon(AtomId(1), 0.0, 0.0, mol.clone()),
+                    AtomNode::carbon(AtomId(2), 27.0, 0.0, mol),
+                ];
+                s.bonds = vec![BondEdge::single(BondId(1), AtomId(1), AtomId(2))];
+                Ok(s)
+            } else {
+                Err(CoreError::InvalidInput("Bad SMILES".to_owned()))
+            }
+        }
+    }
+
+    let mut reg = snapdraw_core::CodecRegistry::new_default();
+    assert_eq!(reg.descriptors().len(), 1);
+    assert_eq!(
+        reg.descriptors()[0].format,
+        snapdraw_core::ChemicalFormat::SnapDrawV3
+    );
+
+    let mut scene = SceneSnapshot::empty();
+    let mol = MoleculeId::new("mol-1");
+    scene.atoms = vec![AtomNode::carbon(AtomId(1), 10.0, 20.0, mol)];
+    let encoded = reg
+        .encode(
+            snapdraw_core::ChemicalFormat::SnapDrawV3,
+            &scene,
+            &snapdraw_core::EncodeOptions::default(),
+        )
+        .unwrap();
+    let decoded = reg
+        .decode(snapdraw_core::ChemicalFormat::SnapDrawV3, &encoded)
+        .unwrap();
+    assert_eq!(decoded.atoms.len(), 1);
+
+    assert_eq!(
+        snapdraw_core::CodecRegistry::detect_format(Some("demo.cdxml"), ""),
+        Some(snapdraw_core::ChemicalFormat::Cdxml)
+    );
+    assert_eq!(
+        snapdraw_core::CodecRegistry::detect_format(None, &encoded),
+        Some(snapdraw_core::ChemicalFormat::SnapDrawV3)
+    );
+    assert_eq!(
+        snapdraw_core::CodecRegistry::detect_format(None, "foo\nM  END\n$$$$\n"),
+        Some(snapdraw_core::ChemicalFormat::Sdf)
+    );
+    assert_eq!(
+        snapdraw_core::CodecRegistry::detect_format(None, "foo\nM  END\n"),
+        Some(snapdraw_core::ChemicalFormat::MolV2000)
+    );
+    assert!(reg
+        .encode(
+            snapdraw_core::ChemicalFormat::MolV2000,
+            &scene,
+            &snapdraw_core::EncodeOptions::default(),
+        )
+        .is_err());
+
+    reg.register(std::sync::Arc::new(TestSmilesCodec));
+    assert_eq!(reg.descriptors().len(), 2);
+    let smi_scene = reg
+        .decode(snapdraw_core::ChemicalFormat::Smiles, "CC")
+        .unwrap();
+    assert_eq!(smi_scene.atoms.len(), 2);
+    assert!(reg
+        .encode(
+            snapdraw_core::ChemicalFormat::Smiles,
+            &smi_scene,
+            &snapdraw_core::EncodeOptions::default(),
+        )
+        .is_err());
+}
+
+#[test]
+fn mol_v2000_v3000_sdf_cdxml_and_formula_mw_decoders() {
+    // V2000 with M  CHG, M  ISO, A  idx alias, and wedge bond
+    let mol_v2000 = "\
+DemoChiral
+  SnapChem
+
+  4  3  0  0  0  0            999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    1.5000    0.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+    1.2990   -0.7500    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+   -1.2990   -0.7500    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  1  3  1  1  0  0  0
+  1  4  1  0  0  0  0
+M  CHG  1   2   1
+M  ISO  1   4  13
+A    4
+OMe
+M  END
+";
+    let scene_v2 = parse_mol(mol_v2000).unwrap();
+    assert_eq!(scene_v2.atoms.len(), 4);
+    assert_eq!(scene_v2.bonds.len(), 3);
+    assert_eq!(scene_v2.atoms[1].element, "N");
+    assert_eq!(scene_v2.atoms[1].charge, 1);
+    assert_eq!(scene_v2.atoms[3].isotope, Some(13));
+    assert_eq!(scene_v2.atoms[3].label.as_deref(), Some("OMe"));
+    assert_eq!(scene_v2.bonds[1].stereo, BondStereo::Wedge);
+
+    // V3000 with continuation lines (`-`), CHG=, MASS=
+    let mol_v3000 = "\
+V3000Test\n\
+  SnapChem\n\
+\n\
+  0  0  0     0  0            999 V3000\n\
+M  V30 BEGIN CTAB\n\
+M  V30 COUNTS 3 2 0 0 0\n\
+M  V30 BEGIN ATOM\n\
+M  V30 1 C 0.0 0.0 0.0 0 -\n\
+M  V30 MASS=13\n\
+M  V30 2 C 1.5 0.0 0.0 0\n\
+M  V30 3 O 2.25 1.3 0.0 0 CHG=-1\n\
+M  V30 END ATOM\n\
+M  V30 BEGIN BOND\n\
+M  V30 1 1 1 2\n\
+M  V30 2 1 2 3 CFG=3\n\
+M  V30 END BOND\n\
+M  V30 END CTAB\n\
+M  END\n";
+    let scene_v3 = parse_mol(mol_v3000).unwrap();
+    assert_eq!(scene_v3.atoms.len(), 3);
+    assert_eq!(scene_v3.bonds.len(), 2);
+    assert_eq!(scene_v3.atoms[0].isotope, Some(13));
+    assert_eq!(scene_v3.atoms[2].charge, -1);
+    assert_eq!(scene_v3.bonds[1].stereo, BondStereo::Dash);
+
+    // Multi-record SDF lays out separate fragments cleanly side by side
+    let sdf = format!("{mol_v2000}$$$$\n{mol_v3000}$$$$\n");
+    let sdf_scene = parse_sdf(&sdf).unwrap();
+    assert_eq!(sdf_scene.atoms.len(), 7);
+    let mol_ids: HashSet<&str> = sdf_scene
+        .atoms
+        .iter()
+        .map(|a| a.molecule_id.as_str())
+        .collect();
+    assert_eq!(mol_ids.len(), 2);
+    let max_x_1 = sdf_scene
+        .atoms
+        .iter()
+        .filter(|a| a.molecule_id.as_str() == "mol-1")
+        .map(|a| a.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_x_2 = sdf_scene
+        .atoms
+        .iter()
+        .filter(|a| a.molecule_id.as_str() == "mol-2")
+        .map(|a| a.x)
+        .fold(f64::INFINITY, f64::min);
+    assert!(min_x_2 > max_x_1);
+
+    // CDXML round-trip fragment + label + WedgeBegin + arrow graphic
+    let cdxml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<CDXML BondLength="27.00">
+<page>
+<fragment id="1">
+<n id="2" p="100 100"/>
+<n id="3" p="127 100" Element="8"><t><s>O</s></t></n>
+<b id="4" B="2" E="3" Order="1" Display="WedgeBegin"/>
+</fragment>
+<graphic id="5" GraphicType="Line" ArrowType="FullHead" BoundingBox="220 100 160 100"/>
+</page>
+</CDXML>"#;
+    let cdxml_scene = parse_cdxml(cdxml).unwrap();
+    assert_eq!(cdxml_scene.atoms.len(), 2);
+    assert_eq!(cdxml_scene.atoms[1].element, "O");
+    assert_eq!(cdxml_scene.bonds.len(), 1);
+    assert_eq!(cdxml_scene.bonds[0].stereo, BondStereo::Wedge);
+    assert_eq!(cdxml_scene.arrows.len(), 1);
+
+    // Stoichiometric inorganic & salt formula MW parser
+    assert!((parse_formula_mw("K2CO3").unwrap() - 138.205).abs() < 0.02);
+    assert!((parse_formula_mw("NaBH4").unwrap() - 37.832).abs() < 0.02);
+    assert!((parse_formula_mw("CuSO4·5H2O").unwrap() - 249.685).abs() < 0.05);
+    assert!((parse_formula_mw("CuSO4.5H2O").unwrap() - 249.685).abs() < 0.05);
+    assert!((parse_formula_mw("Ca(OH)2").unwrap() - 74.093).abs() < 0.02);
+    assert!(parse_formula_mw("not_a_formula").is_none());
+}
+
+#[test]
+fn smiles_kekulization_layout_clean_and_stereo_perception() {
+    // Benzene Kekulization: 6 C atoms, 3 double + 3 single
+    let bz = parse_smiles("c1ccccc1").unwrap();
+    assert_eq!(bz.atoms.len(), 6);
+    assert_eq!(bz.bonds.len(), 6);
+    assert_eq!(
+        bz.bonds
+            .iter()
+            .filter(|b| b.order == BondOrder::Double)
+            .count(),
+        3
+    );
+
+    // Indole: preserves [nH]
+    let indole = parse_smiles("c1ccc2[nH]ccc2c1").unwrap();
+    assert_eq!(indole.atoms.len(), 9);
+    assert!(indole.atoms.iter().any(|a| a.element == "N"));
+    let ind_props = compute_molecule_properties(&indole, &indole.atoms[0].molecule_id).unwrap();
+    assert_eq!(ind_props.formula, "C8H7N");
+
+    // Caffeine
+    let caf = parse_smiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C").unwrap();
+    assert_eq!(caf.atoms.len(), 14);
+    let caf_props = compute_molecule_properties(&caf, &caf.atoms[0].molecule_id).unwrap();
+    assert_eq!(caf_props.formula, "C8H10N4O2");
+
+    // Ibuprofen
+    let ibu = parse_smiles("CC(C)Cc1ccc(cc1)C(C)C(=O)O").unwrap();
+    let ibu_props = compute_molecule_properties(&ibu, &ibu.atoms[0].molecule_id).unwrap();
+    assert_eq!(ibu_props.formula, "C13H18O2");
+
+    // Salts & CXSMILES custom coordinates
+    let nh4 = parse_smiles("[NH4+]").unwrap();
+    assert_eq!(nh4.atoms.len(), 1);
+    assert_eq!(nh4.atoms[0].charge, 1);
+
+    let na_oac = parse_smiles("CC(=O)O.[Na+]").unwrap();
+    let na_mols: HashSet<&str> = na_oac
+        .atoms
+        .iter()
+        .map(|a| a.molecule_id.as_str())
+        .collect();
+    assert_eq!(na_mols.len(), 2);
+
+    let cx = parse_smiles("CC |(0,0,0;0,10,0)|").unwrap();
+    assert_eq!(cx.atoms.len(), 2);
+    assert!((cx.atoms[0].x - cx.atoms[1].x).abs() < 1e-3);
+    assert!((cx.atoms[0].y - cx.atoms[1].y).abs() > 20.0);
+
+    // SMILES chiral @ / @@ wedge assignment & cis/trans / \ geometry
+    let smi_at = parse_smiles("C[C@H](O)Cl").unwrap();
+    let smi_atat = parse_smiles("C[C@@H](O)Cl").unwrap();
+    assert!(smi_at.bonds.iter().any(|b| b.stereo == BondStereo::Dash));
+    assert!(smi_atat.bonds.iter().any(|b| b.stereo == BondStereo::Wedge));
+
+    let e_but = parse_smiles("C/C=C/C").unwrap();
+    let z_but = parse_smiles(r"C/C=C\C").unwrap();
+    assert_eq!(
+        perceive_stereochemistry(&e_but)
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(E)"]
+    );
+    assert_eq!(
+        perceive_stereochemistry(&z_but)
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Z)"]
+    );
+
+    // Clean 2D normalizes distorted bond lengths to CANONICAL_BOND_LENGTH while keeping bbox center
+    let mut distorted = parse_smiles("c1ccccc1").unwrap();
+    for (idx, atom) in distorted.atoms.iter_mut().enumerate() {
+        atom.x = atom.x * 2.2 + (idx as f64) * 3.0;
+        atom.y *= 0.4;
+    }
+    let before_cx = 0.5
+        * (distorted
+            .atoms
+            .iter()
+            .map(|a| a.x)
+            .fold(f64::INFINITY, f64::min)
+            + distorted
+                .atoms
+                .iter()
+                .map(|a| a.x)
+                .fold(f64::NEG_INFINITY, f64::max));
+    let before_cy = 0.5
+        * (distorted
+            .atoms
+            .iter()
+            .map(|a| a.y)
+            .fold(f64::INFINITY, f64::min)
+            + distorted
+                .atoms
+                .iter()
+                .map(|a| a.y)
+                .fold(f64::NEG_INFINITY, f64::max));
+    distorted = clean_scene_2d(&distorted, None);
+    let after_cx = 0.5
+        * (distorted
+            .atoms
+            .iter()
+            .map(|a| a.x)
+            .fold(f64::INFINITY, f64::min)
+            + distorted
+                .atoms
+                .iter()
+                .map(|a| a.x)
+                .fold(f64::NEG_INFINITY, f64::max));
+    let after_cy = 0.5
+        * (distorted
+            .atoms
+            .iter()
+            .map(|a| a.y)
+            .fold(f64::INFINITY, f64::min)
+            + distorted
+                .atoms
+                .iter()
+                .map(|a| a.y)
+                .fold(f64::NEG_INFINITY, f64::max));
+    assert!((before_cx - after_cx).abs() < 1.0);
+    assert!((before_cy - after_cy).abs() < 1.0);
+    for b in &distorted.bonds {
+        let a1 = distorted.atoms.iter().find(|a| a.id == b.a).unwrap();
+        let a2 = distorted.atoms.iter().find(|a| a.id == b.b).unwrap();
+        let len = (a1.x - a2.x).hypot(a1.y - a2.y);
+        assert!((len - CANONICAL_BOND_LENGTH).abs() < 1.5, "got len {len}");
+    }
+    let sel_subset: HashSet<AtomId> = distorted.atoms.iter().map(|a| a.id).collect();
+    distorted.atoms[0].x += 18.0;
+    let cleaned_subset = clean_scene_2d(&distorted, Some(&sel_subset));
+    assert_eq!(cleaned_subset.atoms.len(), 6);
+
+    // CIP tetrahedral (R)/(S) with implicit H and mirror Wedge<->Dash flip
+    let mol = MoleculeId::new("mol-1");
+    let make_chiral = |stereo: BondStereo| SceneSnapshot {
+        atoms: vec![
+            AtomNode::carbon(AtomId(1), 100.0, 100.0, mol.clone()),
+            AtomNode {
+                id: AtomId(2),
+                x: 100.0,
+                y: 73.0, // up (-y) => right-handed (0, +1)
+                element: "Br".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+            AtomNode {
+                id: AtomId(3),
+                x: 123.38,
+                y: 113.5, // bottom-right
+                element: "Cl".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+            AtomNode {
+                id: AtomId(4),
+                x: 76.62,
+                y: 113.5, // bottom-left
+                element: "F".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+        ],
+        bonds: vec![
+            BondEdge {
+                id: BondId(1),
+                a: AtomId(1),
+                b: AtomId(2),
+                order: BondOrder::Single,
+                stereo: BondStereo::None,
+                double_orient: None,
+            },
+            BondEdge {
+                id: BondId(2),
+                a: AtomId(1),
+                b: AtomId(3),
+                order: BondOrder::Single,
+                stereo: BondStereo::None,
+                double_orient: None,
+            },
+            BondEdge {
+                id: BondId(3),
+                a: AtomId(1),
+                b: AtomId(4),
+                order: BondOrder::Single,
+                stereo,
+                double_orient: None,
+            },
+        ],
+        ..SceneSnapshot::empty()
+    };
+    let r_anns = perceive_stereochemistry(&make_chiral(BondStereo::Wedge));
+    assert_eq!(r_anns.len(), 1);
+    assert_eq!(r_anns[0].atom_id, Some(AtomId(1)));
+    assert_eq!(r_anns[0].label, "(R)");
+
+    let s_anns = perceive_stereochemistry(&make_chiral(BondStereo::Dash));
+    assert_eq!(s_anns.len(), 1);
+    assert_eq!(s_anns[0].label, "(S)");
+
+    // Racemic clears annotation
+    assert!(perceive_stereochemistry(&make_chiral(BondStereo::Racemic)).is_empty());
+
+    // 4 explicit ligands (I > Br > Cl > F): mirror flip swaps (R) <-> (S)
+    let mut four_explicit = SceneSnapshot {
+        atoms: vec![
+            AtomNode::carbon(AtomId(1), 100.0, 100.0, mol.clone()),
+            AtomNode {
+                id: AtomId(2),
+                x: 100.0,
+                y: 73.0,
+                element: "I".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+            AtomNode {
+                id: AtomId(3),
+                x: 127.0,
+                y: 100.0,
+                element: "Br".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+            AtomNode {
+                id: AtomId(4),
+                x: 73.0,
+                y: 100.0,
+                element: "Cl".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+            AtomNode {
+                id: AtomId(5),
+                x: 100.0,
+                y: 127.0,
+                element: "F".to_owned(),
+                label: None,
+                charge: 0,
+                isotope: None,
+                molecule_id: mol.clone(),
+            },
+        ],
+        bonds: vec![
+            BondEdge::single(BondId(1), AtomId(1), AtomId(2)),
+            BondEdge::single(BondId(2), AtomId(1), AtomId(3)),
+            BondEdge::new(
+                BondId(3),
+                AtomId(1),
+                AtomId(4),
+                BondOrder::Single,
+                BondStereo::Wedge,
+                None,
+            ),
+            BondEdge::new(
+                BondId(4),
+                AtomId(1),
+                AtomId(5),
+                BondOrder::Single,
+                BondStereo::Dash,
+                None,
+            ),
+        ],
+        ..SceneSnapshot::empty()
+    };
+    assert_eq!(perceive_stereochemistry(&four_explicit)[0].label, "(R)");
+    four_explicit.bonds[2].stereo = BondStereo::Dash;
+    four_explicit.bonds[3].stereo = BondStereo::Wedge;
+    assert_eq!(perceive_stereochemistry(&four_explicit)[0].label, "(S)");
+
+    // Umbrella 3-explicit + 1 implicit H (all 3 explicit bonds in upper half-plane)
+    let mut umbrella = make_chiral(BondStereo::None);
+    umbrella.atoms[2].y = 86.5; // Cl upper-right (2 o'clock)
+    umbrella.atoms[3].y = 86.5; // F upper-left (10 o'clock)
+    umbrella.bonds[0].stereo = BondStereo::Wedge; // Br at 12 o'clock
+    let umb_1 = perceive_stereochemistry(&umbrella);
+    assert_eq!(umb_1.len(), 1);
+    umbrella.bonds[0].stereo = BondStereo::Dash;
+    let umb_2 = perceive_stereochemistry(&umbrella);
+    assert_eq!(umb_2.len(), 1);
+    assert_ne!(umb_1[0].label, umb_2[0].label);
+
+    // Alkene (E) vs (Z) + DoubleEither suppression + cyclohexene ring < 8 suppression
+    let make_butene = |cis: bool, stereo: BondStereo| SceneSnapshot {
+        atoms: vec![
+            AtomNode::carbon(AtomId(1), 100.0, 100.0, mol.clone()),
+            AtomNode::carbon(AtomId(2), 127.0, 100.0, mol.clone()),
+            AtomNode::carbon(AtomId(3), 86.5, 76.6, mol.clone()),
+            AtomNode::carbon(
+                AtomId(4),
+                140.5,
+                if cis { 76.6 } else { 123.4 },
+                mol.clone(),
+            ),
+        ],
+        bonds: vec![
+            BondEdge {
+                id: BondId(1),
+                a: AtomId(1),
+                b: AtomId(2),
+                order: BondOrder::Double,
+                stereo,
+                double_orient: None,
+            },
+            BondEdge::single(BondId(2), AtomId(1), AtomId(3)),
+            BondEdge::single(BondId(3), AtomId(2), AtomId(4)),
+        ],
+        ..SceneSnapshot::empty()
+    };
+    assert_eq!(
+        perceive_stereochemistry(&make_butene(true, BondStereo::None))
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Z)"]
+    );
+    assert_eq!(
+        perceive_stereochemistry(&make_butene(false, BondStereo::None))
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(E)"]
+    );
+    assert!(perceive_stereochemistry(&make_butene(false, BondStereo::DoubleEither)).is_empty());
+    let cyclohexene = parse_smiles("C1=CCCCC1").unwrap();
+    assert!(perceive_stereochemistry(&cyclohexene).is_empty());
+
+    // CodecRegistry::detect_format_from_content & decode_auto
+    assert_eq!(
+        CodecRegistry::detect_format_from_content("Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+        Some(ChemicalFormat::Smiles)
+    );
+    let default_reg = CodecRegistry::new_default();
+    assert!(matches!(
+        default_reg.decode_auto("CC", None),
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn experiment_manual_reagent_lifecycle_and_sync_preservation() {
+    let mut exp = ExperimentState::new();
+    let canvas_mol = MoleculeId::new("mol-1");
+    exp.sync_page(
+        "page-1",
+        &[ExperimentMoleculeSync {
+            id: canvas_mol.clone(),
+            name: "Bromobenzene".to_owned(),
+            formula: "C6H5Br".to_owned(),
+            molecular_weight: Some(GramsPerMol::new(157.01).unwrap()),
+            exact_mass: Some(155.957),
+        }],
+    )
+    .unwrap();
+    exp.set_role("page-1", &canvas_mol, ExperimentRole::Starting)
+        .unwrap();
+    exp.set_weighed_mass_str("page-1", &canvas_mol, "157.01")
+        .unwrap();
+
+    // Add manual inorganic base K2CO3
+    let manual_id = MoleculeId::new("manual-k2co3");
+    let mw = parse_formula_mw("K2CO3").unwrap();
+    exp.add_manual_reagent(
+        "page-1",
+        manual_id.clone(),
+        "Potassium carbonate",
+        "K2CO3",
+        Some(GramsPerMol::new(mw).unwrap()),
+        ExperimentRole::Reagent,
+        Some("584-08-7".to_owned()),
+        Some("Sigma-Aldrich".to_owned()),
+    )
+    .unwrap();
+    exp.set_weighed_mass_str("page-1", &manual_id, &format!("{mw:.3}"))
+        .unwrap();
+
+    // Canvas re-sync keeps active manual reagent intact with role, mass, CAS, and vendor
+    exp.sync_page(
+        "page-1",
+        &[ExperimentMoleculeSync {
+            id: canvas_mol.clone(),
+            name: "Bromobenzene".to_owned(),
+            formula: "C6H5Br".to_owned(),
+            molecular_weight: Some(GramsPerMol::new(157.01).unwrap()),
+            exact_mass: Some(155.957),
+        }],
+    )
+    .unwrap();
+
+    let rows = exp.rows("page-1").unwrap();
+    assert_eq!(rows.len(), 2);
+    let mrow = rows.iter().find(|r| r.id == manual_id).unwrap();
+    assert!(mrow.manual);
+    assert_eq!(mrow.cas_number.as_deref(), Some("584-08-7"));
+    assert_eq!(mrow.vendor.as_deref(), Some("Sigma-Aldrich"));
+    assert!((mrow.mmol.unwrap().get() - 1.0).abs() < 1e-3);
+
+    // Update manual reagent metadata & confirm non-manual row is rejected
+    exp.update_manual_reagent(
+        "page-1",
+        &manual_id,
+        "K2CO3 anhydrous",
+        "K2CO3",
+        Some(GramsPerMol::new(mw).unwrap()),
+        Some("584-08-7".to_owned()),
+        Some("Oakwood".to_owned()),
+    )
+    .unwrap();
+    assert!(exp.remove_manual_reagent("page-1", &canvas_mol).is_err());
+    exp.remove_manual_reagent("page-1", &manual_id).unwrap();
+    assert_eq!(exp.rows("page-1").unwrap().len(), 1);
+}
+
+#[test]
+fn theme_registry_pins_exact_ts_semantic_tokens() {
+    let themes = ThemeRegistry::new_default();
+    let expected: [(&str, [(&str, &str); 7]); 4] = [
+        (
+            "light",
+            [
+                ("--frame-border", "#7a8a86"),
+                ("--accent-primary", "#059669"),
+                ("--accent-primary-text", "#ffffff"),
+                ("--accent-on-soft", "#065f46"),
+                ("--background", "#e8f0ed"),
+                ("--surface", "#ffffff"),
+                ("--elevated", "#f4f9f7"),
+            ],
+        ),
+        (
+            "dark",
+            [
+                ("--frame-border", "#b8b8c0"),
+                ("--accent-primary", "#10b981"),
+                ("--accent-primary-text", "#18181b"),
+                ("--accent-on-soft", "#6ee7b7"),
+                ("--background", "#161616"),
+                ("--surface", "#292929"),
+                ("--elevated", "#1e1e1e"),
+            ],
+        ),
+        (
+            "mocha",
+            [
+                ("--frame-border", "#b5b5bd"),
+                ("--accent-primary", "#b4befe"),
+                ("--accent-primary-text", "#1e1e2e"),
+                ("--accent-on-soft", "#cdd6f4"),
+                ("--background", "#11111b"),
+                ("--surface", "#1e1e2e"),
+                ("--elevated", "#181825"),
+            ],
+        ),
+        (
+            "nord",
+            [
+                ("--frame-border", "#b5c2d2"),
+                ("--accent-primary", "#88c0d0"),
+                ("--accent-primary-text", "#2e3440"),
+                ("--accent-on-soft", "#a3d5e3"),
+                ("--background", "#2e3440"),
+                ("--surface", "#3b4252"),
+                ("--elevated", "#3b4252"),
+            ],
+        ),
+    ];
+
+    for (theme_id, pairs) in expected {
+        let def = themes
+            .get(theme_id)
+            .unwrap_or_else(|| panic!("Missing default theme {theme_id}"));
+        for (var_name, expected_hex) in pairs {
+            let actual = def.css_vars.get(var_name).map(String::as_str);
+            assert_eq!(
+                actual,
+                Some(expected_hex),
+                "Theme {theme_id} token {var_name} drifted"
+            );
+        }
+    }
+}
+
+#[test]
+fn protocol_section_insertion_reagent_chip_and_line_diff() {
+    let s1 = insert_into_protocol_section("", "Workup", "Quench with NH4Cl");
+    assert_eq!(s1, "**Workup**\n1. Quench with NH4Cl\n");
+
+    let s2 = insert_into_protocol_section(&s1, "setup", "Charge flask under N2");
+    assert_eq!(
+        s2,
+        "**Setup**\n1. Charge flask under N2\n\n**Workup**\n1. Quench with NH4Cl\n"
+    );
+
+    let s3 = insert_into_protocol_section(&s2, "Setup", "Add dry THF (10 mL)");
+    assert!(s3.contains("**Setup**\n1. Charge flask under N2\n2. Add dry THF (10 mL)\n\n**Workup**\n1. Quench with NH4Cl"));
+
+    let chip = format_reagent_chip_text("Ethane", Some("1.00"), Some("120 mg"), Some("3.991"));
+    assert_eq!(chip, "Ethane (120 mg, 3.991 mmol, 1.00 equiv)");
+
+    let diff = compute_line_diff(
+        "line A\nline B\nline C",
+        "line A\nline B modified\nline C\nline D",
+    );
+    assert_eq!(diff.removed, 1);
+    assert_eq!(diff.added, 2);
+    assert_eq!(
+        diff.lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Unchanged)
+            .count(),
+        2
+    );
+
+    // Backward-compatible deserialization without new `date`/`reagentRefs` fields
+    let legacy_json = r#"{"title":"Old","procedure":"Stir","conditions":{"solvent":"DCM","concentration":"0.1","volume":"5","time":"1h","temperature":"25","atmosphere":"N2"},"observations":""}"#;
+    let decoded: ProtocolDocument = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.title, "Old");
+    assert!(decoded.date.is_empty());
+    assert!(decoded.reagent_refs.is_empty());
+}
+
+#[test]
+fn visual_rect_v3_roundtrip_protocol_completions_and_inorganic_formula_detection() {
+    // 1. VisualRectNode v3 round-trip & backward compatibility when "rects" is omitted
+    let mut scene = SceneSnapshot::empty();
+    let empty_v3 = scene_to_v3_json(&scene).unwrap();
+    assert!(!empty_v3.contains("\"rects\""));
+
+    scene.rects = vec![
+        VisualRectNode {
+            id: "rect-1".to_owned(),
+            x: 120.5,
+            y: 80.25,
+            width: 240.0,
+            height: 110.0,
+            stroke: Some("#059669".to_owned()),
+            fill: Some("#ecfdf5".to_owned()),
+            stroke_width: Some(2.5),
+            dashed: true,
+            label: Some("Conditions".to_owned()),
+        },
+        VisualRectNode {
+            id: "rect-2".to_owned(),
+            x: 400.0,
+            y: 90.0,
+            width: 150.0,
+            height: 75.0,
+            stroke: None,
+            fill: None,
+            stroke_width: None,
+            dashed: false,
+            label: None,
+        },
+    ];
+    let rect_v3 = scene_to_v3_json(&scene).unwrap();
+    assert!(rect_v3.contains("\"rects\""));
+    assert!(rect_v3.contains("\"strokeWidth\""));
+    let parsed_rects = v3_json_to_scene(&rect_v3).unwrap();
+    assert_eq!(parsed_rects.rects, scene.rects);
+
+    let legacy_without_rects = r#"{
+      "version": "3.0.0",
+      "molecules": [],
+      "arrows": [],
+      "texts": []
+    }"#;
+    let decoded_legacy = v3_json_to_scene(legacy_without_rects).unwrap();
+    assert!(decoded_legacy.rects.is_empty());
+
+    // 2. Protocol completions (`/`, `@`, plain >= 2 chars, dedup, cap <= 12, empty/1-char)
+    let reagents = vec![
+        "Bromobenzene".to_owned(),
+        "DMAP".to_owned(),
+        "EtOAc".to_owned(),
+    ];
+    let solvents = ["DMA", "DMF", "EtOAc", "THF"];
+
+    let stir_matches = suggest_protocol_completions("/stir", &reagents, &solvents);
+    assert!(stir_matches
+        .iter()
+        .any(|c| c.label == "stirred at rt under N2"
+            && c.insert_text == "stirred at rt under N2"
+            && c.category == "phrase"));
+
+    let dma_matches = suggest_protocol_completions("Add @DMA", &reagents, &solvents);
+    assert!(dma_matches
+        .iter()
+        .any(|c| c.label == "DMAP" && c.category == "reagent"));
+    assert!(dma_matches
+        .iter()
+        .any(|c| c.label == "DMA" && c.category == "solvent"));
+
+    let eto_matches = suggest_protocol_completions("Workup: EtO", &reagents, &solvents);
+    let etoac_count = eto_matches.iter().filter(|c| c.label == "EtOAc").count();
+    assert_eq!(etoac_count, 1);
+    assert_eq!(
+        eto_matches
+            .iter()
+            .find(|c| c.label == "EtOAc")
+            .unwrap()
+            .category,
+        "reagent"
+    );
+    assert!(eto_matches
+        .iter()
+        .any(|c| c.label == "extracted with EtOAc" && c.category == "phrase"));
+
+    let mm_matches = suggest_protocol_completions("Add 10 mm", &reagents, &solvents);
+    assert!(mm_matches
+        .iter()
+        .any(|c| c.label == "mmol" && c.category == "unit"));
+
+    let trigger_empty = suggest_protocol_completions("/", &reagents, &solvents);
+    assert!(!trigger_empty.is_empty());
+    assert!(trigger_empty.len() <= 12);
+    let at_empty = suggest_protocol_completions("Use @", &reagents, &solvents);
+    assert!(!at_empty.is_empty());
+    assert!(at_empty.len() <= 12);
+
+    assert!(suggest_protocol_completions("", &reagents, &solvents).is_empty());
+    assert!(suggest_protocol_completions("m", &reagents, &solvents).is_empty());
+    assert!(suggest_protocol_completions("°", &reagents, &solvents).is_empty());
+    assert!(suggest_protocol_completions("stir ", &reagents, &solvents).is_empty());
+
+    // 3. Inorganic formula detection
+    for formula in [
+        "K2CO3",
+        "Na2SO4",
+        "NH4Cl",
+        "NaHCO3",
+        "CO2",
+        "H2O",
+        "NaCl",
+        "PdCl2",
+        "CuSO4·5H2O",
+        "Ca(OH)2",
+    ] {
+        assert!(
+            is_inorganic_formula(formula),
+            "Expected {formula} to be detected as inorganic"
+        );
+    }
+
+    for formula in [
+        "C2H6",
+        "C6H6",
+        "C7H8O",
+        "CHCl3",
+        "CH2Cl2",
+        "C4H8O",
+        "Pd(PPh3)4",
+        "",
+        "   ",
+        "???",
+        "invalid!",
+    ] {
+        assert!(
+            !is_inorganic_formula(formula),
+            "Expected {formula} NOT to be detected as inorganic"
+        );
+    }
+}
