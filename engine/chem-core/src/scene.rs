@@ -852,25 +852,45 @@ pub fn plan_hover_with_cycle_state(
             set_element: None,
             cycle_preview: None,
         },
-        DrawingTool::Element(el) => HoverPlan {
-            kind: if atom.is_some() {
-                HoverKind::Atom
+        DrawingTool::Element(el) => {
+            if let Some(a) = atom {
+                HoverPlan {
+                    kind: HoverKind::Atom,
+                    mode: HoverMode::SetElement,
+                    target_atom_id: Some(a.id),
+                    target_bond_id: None,
+                    segments: Vec::new(),
+                    new_atoms: Vec::new(),
+                    new_bonds: Vec::new(),
+                    set_element: Some(el.clone()),
+                    cycle_preview: None,
+                }
+            } else if bond.is_none() && el != "C" {
+                HoverPlan {
+                    kind: HoverKind::Atom,
+                    mode: HoverMode::Blank,
+                    target_atom_id: None,
+                    target_bond_id: None,
+                    segments: Vec::new(),
+                    new_atoms: vec![Point::new(wx, wy)],
+                    new_bonds: Vec::new(),
+                    set_element: Some(el.clone()),
+                    cycle_preview: None,
+                }
             } else {
-                HoverKind::None
-            },
-            mode: if atom.is_some() {
-                HoverMode::SetElement
-            } else {
-                HoverMode::None
-            },
-            target_atom_id: atom.map(|a| a.id),
-            target_bond_id: None,
-            segments: Vec::new(),
-            new_atoms: Vec::new(),
-            new_bonds: Vec::new(),
-            set_element: Some(el.clone()),
-            cycle_preview: None,
-        },
+                HoverPlan {
+                    kind: HoverKind::None,
+                    mode: HoverMode::None,
+                    target_atom_id: None,
+                    target_bond_id: None,
+                    segments: Vec::new(),
+                    new_atoms: Vec::new(),
+                    new_bonds: Vec::new(),
+                    set_element: Some(el.clone()),
+                    cycle_preview: None,
+                }
+            }
+        }
         _ => HoverPlan {
             kind: HoverKind::None,
             mode: HoverMode::None,
@@ -1134,6 +1154,11 @@ pub fn apply_hover_plan_with_cycle(
                 .map(|a| a.molecule_id.clone());
 
             let mol_id = anchor_mol.unwrap_or_else(|| scene.allocate_molecule_id());
+            let placed_element = if plan.mode == HoverMode::Blank && plan.kind == HoverKind::Atom {
+                plan.set_element.as_deref()
+            } else {
+                None
+            };
             let mut new_ids = Vec::with_capacity(plan.new_atoms.len());
             for pt in &plan.new_atoms {
                 if !pt.is_finite() {
@@ -1142,9 +1167,11 @@ pub fn apply_hover_plan_with_cycle(
                     ));
                 }
                 let id = scene.allocate_atom_id();
-                scene
-                    .atoms
-                    .push(AtomNode::carbon(id, pt.x, pt.y, mol_id.clone()));
+                let mut atom = AtomNode::carbon(id, pt.x, pt.y, mol_id.clone());
+                if let Some(el) = placed_element {
+                    atom.element = el.to_owned();
+                }
+                scene.atoms.push(atom);
                 new_ids.push(id);
             }
 

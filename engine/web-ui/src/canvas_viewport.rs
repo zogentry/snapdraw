@@ -6,8 +6,9 @@
 
 use crate::atom_label::{
     compute_anchored_layout_with, compute_styled_bond_strokes, compute_wedge_or_hash_endpoints,
-    rect_ray_clearance as shared_rect_ray_clearance, AnchoredLabelMetrics, BondGeometrySpec,
-    LabelRunKind, LABEL_PAD_X, LABEL_PAD_Y, SUBSCRIPT_FONT_RATIO, SUPERSCRIPT_FONT_RATIO,
+    partition_bond_cycle_strokes, rect_ray_clearance as shared_rect_ray_clearance,
+    AnchoredLabelMetrics, BondGeometrySpec, LabelRunKind, LABEL_PAD_X, LABEL_PAD_Y,
+    SUBSCRIPT_FONT_RATIO, SUPERSCRIPT_FONT_RATIO,
 };
 use crate::dom_listener::Listener;
 use js_sys::{Array, Function};
@@ -644,6 +645,100 @@ impl CanvasViewport {
         }
         ctx.restore();
         Ok(())
+    }
+
+    /// Paint an existing bond undergoing a bond-cycle hover preview: strokes that persist
+    /// into `(next_shape, next_orient)` render at full `alpha`, while strokes that will
+    /// disappear or move render muted at `muted_alpha`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_bond_cycle_existing(
+        &self,
+        coords: &[f64],
+        cur_shape: u32,
+        cur_orient: u32,
+        next_shape: u32,
+        next_orient: u32,
+        labels: u32,
+        ends: u32,
+        clip_boxes: &[f64],
+        color: &str,
+        width: f64,
+        spacing: f64,
+        shortening: f64,
+        wedge: f64,
+        period: f64,
+        alpha: f64,
+        muted_alpha: f64,
+    ) -> Result<(), JsValue> {
+        if coords.len() < 4 {
+            return Ok(());
+        }
+        let kind = BondKind::from(cur_shape);
+        if matches!(
+            kind,
+            BondKind::Single | BondKind::Double | BondKind::Triple | BondKind::Crossed
+        ) {
+            let (r1, r2) = if clip_boxes.len() >= 8 {
+                (
+                    [clip_boxes[0], clip_boxes[1], clip_boxes[2], clip_boxes[3]],
+                    [clip_boxes[4], clip_boxes[5], clip_boxes[6], clip_boxes[7]],
+                )
+            } else {
+                ([0.0; 4], [0.0; 4])
+            };
+            let spec = BondGeometrySpec {
+                x1: coords[0],
+                y1: coords[1],
+                x2: coords[2],
+                y2: coords[3],
+                shape: cur_shape,
+                orient: cur_orient,
+                ends,
+                spacing,
+                shortening,
+                r1,
+                r2,
+            };
+            let part = partition_bond_cycle_strokes(&spec, next_shape, next_orient);
+            let ctx = &self.ctx;
+            if !part.disappearing.is_empty() {
+                ctx.save();
+                ctx.set_global_alpha(muted_alpha.clamp(0.0, 1.0));
+                ctx.set_line_width(width);
+                ctx.set_stroke_style_str(color);
+                paint_world_strokes(ctx, &part.disappearing, width);
+                ctx.restore();
+            }
+            if !part.surviving.is_empty() {
+                ctx.save();
+                ctx.set_global_alpha(alpha.clamp(0.0, 1.0));
+                ctx.set_line_width(width);
+                ctx.set_stroke_style_str(color);
+                paint_world_strokes(ctx, &part.surviving, width);
+                ctx.restore();
+            }
+            return Ok(());
+        }
+        let eff_alpha = if cur_shape != next_shape || cur_orient != next_orient {
+            muted_alpha
+        } else {
+            alpha
+        };
+        self.paint_bonds_styled_batch(
+            &coords[..4],
+            &[cur_shape],
+            &[cur_orient],
+            &[labels],
+            &[ends],
+            clip_boxes,
+            color,
+            width,
+            spacing,
+            shortening,
+            wedge,
+            period,
+            eff_alpha,
+        )
     }
 
     /// Paint SnapChem opaque underglow for a batch of bond segments (`strokeWidth = 10`, round cap, `opacity = 1.0`).

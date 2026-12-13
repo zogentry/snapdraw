@@ -1,7 +1,8 @@
 use super::helpers::css_var;
 use super::DomShell;
 use crate::render_cache::{
-    bond_parts_to_v3_shape, estimate_text_box_size, RenderCache, ATOM_FONT_FAMILY, BOND_PERIOD,
+    bond_parts_to_v3_shape, estimate_text_box_size, standalone_element_preview, RenderCache,
+    ATOM_FONT_FAMILY, BOND_PERIOD,
 };
 use crate::session::DrawerSession;
 use snapdraw_core::elements::cpk_color;
@@ -100,7 +101,7 @@ impl DomShell {
         self.render_atom_labels_and_charges(session, &cache, palette, is_dark)?;
         self.render_arrows_and_texts(session, palette, &error_color)?;
         self.render_pivot_indicator(session, &palette.bond_selected)?;
-        self.render_hover_ghost(session, &cache, &by_id, palette)?;
+        self.render_hover_ghost(session, &cache, &by_id, palette, is_dark)?;
         self.render_drag_selection_overlay(session, palette)?;
         self.render_stereo_annotations(session, is_dark)?;
 
@@ -317,7 +318,18 @@ impl DomShell {
         by_id: &HashMap<AtomId, &AtomNode>,
         bond_color: &str,
     ) -> Result<(), JsValue> {
-        if session.hidden_molecules.is_empty() {
+        const MUTED_CYCLE_STROKE_ALPHA: f64 = 0.22;
+
+        let cycle_target = if session.hover.mode == HoverMode::Cycle {
+            session
+                .hover
+                .target_bond_id
+                .zip(session.hover.cycle_preview)
+        } else {
+            None
+        };
+
+        if session.hidden_molecules.is_empty() && cycle_target.is_none() {
             if !cache.bond_shapes.is_empty() {
                 self.viewport.paint_bonds_styled_batch(
                     &cache.bond_coords,
@@ -337,19 +349,32 @@ impl DomShell {
             }
             return Ok(());
         }
+
         let mut coords = Vec::new();
         let mut shapes = Vec::new();
         let mut orients = Vec::new();
         let mut labels = Vec::new();
         let mut ends = Vec::new();
         let mut clips = Vec::new();
-        for (idx, bond) in session.scene.bonds.iter().enumerate() {
+        let mut deferred_cycle_idx: Option<usize> = None;
+
+        for (idx, bond) in session
+            .scene
+            .bonds
+            .iter()
+            .filter(|b| by_id.contains_key(&b.a) && by_id.contains_key(&b.b))
+            .enumerate()
+        {
             let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
                 continue;
             };
             if session.hidden_molecules.contains(a1.molecule_id.as_str())
                 || session.hidden_molecules.contains(a2.molecule_id.as_str())
             {
+                continue;
+            }
+            if cycle_target.is_some_and(|(bid, _)| bid == bond.id) {
+                deferred_cycle_idx = Some(idx);
                 continue;
             }
             coords.extend_from_slice(&cache.bond_coords[idx * 4..(idx + 1) * 4]);
@@ -359,6 +384,7 @@ impl DomShell {
             ends.push(cache.bond_ends[idx]);
             clips.extend_from_slice(&cache.bond_clips[idx * 8..(idx + 1) * 8]);
         }
+
         if !shapes.is_empty() {
             self.viewport.paint_bonds_styled_batch(
                 &coords,
@@ -374,6 +400,35 @@ impl DomShell {
                 session.style.bond_wedge_px,
                 BOND_PERIOD,
                 1.0,
+            )?;
+        }
+
+        if let (Some(idx), Some((_, (next_order, next_stereo, next_double_orient)))) =
+            (deferred_cycle_idx, cycle_target)
+        {
+            let next_shape = bond_parts_to_v3_shape(next_order, next_stereo);
+            let next_orient = if next_shape == 1 {
+                next_double_orient.map_or(2, |o| u32::from(o.as_u8()))
+            } else {
+                2
+            };
+            self.viewport.paint_bond_cycle_existing(
+                &cache.bond_coords[idx * 4..(idx + 1) * 4],
+                cache.bond_shapes[idx],
+                cache.bond_orients[idx],
+                next_shape,
+                next_orient,
+                cache.bond_labels[idx],
+                cache.bond_ends[idx],
+                &cache.bond_clips[idx * 8..(idx + 1) * 8],
+                bond_color,
+                session.style.bond_thickness_px,
+                session.style.bond_spacing_px,
+                session.style.double_bond_shortening,
+                session.style.bond_wedge_px,
+                BOND_PERIOD,
+                1.0,
+                MUTED_CYCLE_STROKE_ALPHA,
             )?;
         }
         Ok(())
@@ -507,9 +562,13 @@ impl DomShell {
         cache: &RenderCache,
         by_id: &HashMap<AtomId, &AtomNode>,
         palette: &CanvasPalette,
+        is_dark: bool,
     ) -> Result<(), JsValue> {
         if session.hover.mode == HoverMode::Cycle {
             return self.render_cycle_hover_ghost(session, cache, by_id, palette);
+        }
+        if session.hover.mode == HoverMode::Blank && session.hover.kind == HoverKind::Atom {
+            return self.render_element_place_hover_ghost(session, palette, is_dark);
         }
 
         let segs = &session.hover.segments;
@@ -567,6 +626,39 @@ impl DomShell {
             BOND_PERIOD,
             0.5,
         )
+    }
+
+    fn render_element_place_hover_ghost(
+        &self,
+        session: &DrawerSession,
+        palette: &CanvasPalette,
+        is_dark: bool,
+    ) -> Result<(), JsValue> {
+        let (Some(pt), Some(el)) = (
+            session.hover.new_atoms.first(),
+            session.hover.set_element.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let (label, anchor_right) = standalone_element_preview(el);
+        let atom_color = if session.style.use_cpk_colors {
+            cpk_color(el, is_dark)
+        } else {
+            palette.atom_default.as_str()
+        };
+        self.viewport.paint_atom_label_anchored(
+            pt.x,
+            pt.y,
+            el,
+            &label,
+            0,
+            anchor_right,
+            atom_color,
+            session.style.atom_font_size_px,
+            ATOM_FONT_FAMILY,
+            0.55,
+        )?;
+        Ok(())
     }
 
     fn render_cycle_hover_ghost(

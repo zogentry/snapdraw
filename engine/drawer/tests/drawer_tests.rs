@@ -2507,17 +2507,26 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     sess.handle_pointer(PointerKind::Up, p0.x, p0.y, p0.x, p0.y, 0, false, false);
     assert_eq!(sess.scene.atoms[0].element, "N");
 
-    // Empty-canvas click with element tool also clears selection.
+    // Empty-canvas click with non-carbon element tool clears selection and places standalone N (NH3).
     sess.select_all();
     sess.handle_pointer(PointerKind::Down, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     sess.handle_pointer(PointerKind::Up, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     assert!(sess.selected_atom_ids.is_empty());
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.scene.atoms[3].element, "N");
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 3);
 
     // 2. Element hotkey on hovered atom clears selection; off-atom hotkey only switches tool & keeps selection.
     sess.select_all();
     sess.handle_pointer(PointerKind::Move, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     sess.handle_key_down("o", false, false, false);
     assert_eq!(sess.active_tool, "atom-O");
+    assert_eq!(
+        sess.hover_summary().preview_label.as_deref(),
+        Some("H2O"),
+        "switching to atom-O via hotkey while hovering empty canvas must immediately preview H2O"
+    );
     assert_eq!(
         sess.selected_atom_ids.len(),
         3,
@@ -3263,4 +3272,169 @@ fn bond_cycle_tracks_all_orientations_hover_preview_wedge_reset_and_undo() {
     assert_ne!(seen_orients[0], seen_orients[1]);
     assert_ne!(seen_orients[1], seen_orients[2]);
     assert_ne!(seen_orients[0], seen_orients[2]);
+}
+
+#[test]
+fn non_carbon_element_places_h_capped_atom_with_preview_and_undo_while_carbon_stays_noop() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+
+    // 1. Non-carbon element tools preview exact valence H-capped label and place on blank click.
+    let cases = [
+        ("atom-O", "O", "H2O", true, 120.0, 120.0),
+        ("atom-N", "N", "NH3", false, 200.0, 120.0),
+        ("atom-Cl", "Cl", "HCl", true, 280.0, 120.0),
+        ("atom-S", "S", "H2S", true, 360.0, 120.0),
+        ("atom-H", "H", "H2", false, 440.0, 120.0),
+    ];
+
+    for (idx, (tool, el, expected_label, expected_anchor_right, wx, wy)) in
+        cases.into_iter().enumerate()
+    {
+        sess.set_tool(tool).unwrap();
+        sess.handle_pointer(PointerKind::Move, wx, wy, wx, wy, 0, false, false);
+        let hs = sess.hover_summary();
+        assert_eq!(hs.kind, "atom", "{tool} blank hover kind");
+        assert_eq!(hs.mode, "blank", "{tool} blank hover mode");
+        assert_eq!(
+            hs.preview_label.as_deref(),
+            Some(expected_label),
+            "{tool} blank hover preview_label"
+        );
+
+        sess.handle_pointer(PointerKind::Down, wx, wy, wx, wy, 0, false, false);
+        sess.handle_pointer(PointerKind::Up, wx, wy, wx, wy, 0, false, false);
+        assert_eq!(sess.scene.atoms.len(), idx + 1);
+        let placed = &sess.scene.atoms[idx];
+        assert_eq!(placed.element, el);
+        assert_eq!(placed.charge, 0);
+        assert!((placed.x - wx).abs() < 1e-6 && (placed.y - wy).abs() < 1e-6);
+
+        let placed_id = placed.id;
+        let cache = sess.ensure_render_cache_headless();
+        let lbl = cache
+            .formatted_labels
+            .get(&placed_id)
+            .expect("placed standalone heteroatom must have formatted label");
+        assert_eq!(lbl.display_text, expected_label);
+        assert_eq!(lbl.anchor_right, expected_anchor_right);
+        assert_eq!((lbl.dx, lbl.dy), (0.0, 0.0));
+
+        // Staying on top of the newly placed atom switches hover to setElement (no duplicate stack).
+        let after_hs = sess.hover_summary();
+        assert_eq!(after_hs.mode, "setElement");
+        assert_eq!(after_hs.target_atom_id, Some(placed_id.0));
+        assert_eq!(after_hs.preview_label, None);
+    }
+
+    // 2. Single Undo removes last placed atom; Redo restores it identically.
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert!(sess.redo());
+    assert_eq!(sess.scene.atoms.len(), 5);
+    assert_eq!(sess.scene.atoms[4].element, "H");
+
+    // 3. Carbon tool on empty canvas shows no preview and places nothing.
+    sess.set_tool("atom-C").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        120.0,
+        240.0,
+        120.0,
+        240.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+    assert_eq!(sess.hover_summary().preview_label, None);
+    sess.handle_pointer(
+        PointerKind::Down,
+        120.0,
+        240.0,
+        120.0,
+        240.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 120.0, 240.0, 120.0, 240.0, 0, false, false);
+    assert_eq!(
+        sess.scene.atoms.len(),
+        5,
+        "atom-C must not place on empty canvas"
+    );
+
+    // 4. Empty-canvas drag (>= 6px) with atom-O still runs box selection without placing an atom.
+    sess.set_tool("atom-O").unwrap();
+    sess.handle_pointer(PointerKind::Down, 90.0, 90.0, 90.0, 90.0, 0, false, false);
+    sess.handle_pointer(
+        PointerKind::Move,
+        230.0,
+        150.0,
+        230.0,
+        150.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(
+        sess.hover_summary().mode,
+        "none",
+        "empty-canvas drag must clear element preview"
+    );
+    sess.handle_pointer(PointerKind::Up, 230.0, 150.0, 230.0, 150.0, 0, false, false);
+    assert_eq!(
+        sess.scene.atoms.len(),
+        5,
+        "empty-canvas drag must not place an atom"
+    );
+    assert_eq!(
+        sess.selected_atom_ids.len(),
+        2,
+        "box drag in atom-O mode must select enclosed O and N atoms"
+    );
+
+    // 5. Hovering a bond midpoint with atom-O must not preview floating H2O on top of the bond.
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        120.0,
+        320.0,
+        120.0,
+        320.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 120.0, 320.0, 120.0, 320.0, 0, false, false);
+    let bond = sess.scene.bonds[0].clone();
+    let a1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == bond.a)
+        .unwrap()
+        .pos();
+    let a2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == bond.b)
+        .unwrap()
+        .pos();
+    let mid_x = 0.5 * (a1.x + a2.x);
+    let mid_y = 0.5 * (a1.y + a2.y);
+    sess.set_tool("atom-O").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid_x,
+        mid_y,
+        mid_x,
+        mid_y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+    assert_eq!(sess.hover_summary().preview_label, None);
 }
