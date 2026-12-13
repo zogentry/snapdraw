@@ -1,6 +1,26 @@
 use snapdraw_core::*;
 use std::collections::{BTreeMap, HashSet};
 
+fn wcag_relative_luminance(hex: &str) -> f64 {
+    let h = hex.trim().trim_start_matches('#');
+    assert_eq!(h.len(), 6, "expected 6-digit hex color, got {hex:?}");
+    let chan = |i: usize| -> f64 {
+        let v = f64::from(u8::from_str_radix(&h[i..i + 2], 16).unwrap()) / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
+}
+
+fn wcag_contrast_ratio(fg_hex: &str, bg_hex: &str) -> f64 {
+    let l1 = wcag_relative_luminance(fg_hex);
+    let l2 = wcag_relative_luminance(bg_hex);
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
 #[test]
 fn all_103_elements_and_cpk_colors_match_catalog() {
     let els = all_elements();
@@ -43,23 +63,7 @@ fn all_103_elements_and_cpk_colors_match_catalog() {
     assert!(!should_use_cpk(["C", "H"]));
 
     // Every element color must meet WCAG AA (>= 4.5:1) across Light, Dark, Mocha, and Nord canvases.
-    let parse_hex = |hex: &str| -> f64 {
-        let h = hex.trim_start_matches('#');
-        let chan = |i: usize| -> f64 {
-            let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0;
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
-    };
-    let contrast = |fg: &str, bg: &str| -> f64 {
-        let l1 = parse_hex(fg);
-        let l2 = parse_hex(bg);
-        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
-    };
+    let contrast = wcag_contrast_ratio;
     for el in els {
         let light_hex = cpk_color(el.symbol, false);
         let dark_hex = cpk_color(el.symbol, true);
@@ -2035,4 +2039,70 @@ fn visual_rect_v3_roundtrip_protocol_completions_and_inorganic_formula_detection
             "Expected {formula} NOT to be detected as inorganic"
         );
     }
+}
+
+#[test]
+fn mocha_selection_underglow_meets_wcag_contrast_against_bond_and_bg() {
+    let mocha = mocha_theme();
+    assert_eq!(mocha.canvas.bg, "#1e1e2e");
+    assert_eq!(mocha.canvas.bond, "#cdd6f4");
+
+    let css_underglow = mocha
+        .css_vars
+        .get("--accent-underglow")
+        .expect("mocha_theme must define --accent-underglow");
+    assert!(
+        mocha
+            .canvas
+            .bond_selected
+            .eq_ignore_ascii_case(css_underglow),
+        "mocha canvas.bond_selected ({}) must match --accent-underglow ({css_underglow})",
+        mocha.canvas.bond_selected
+    );
+
+    let bond_contrast = wcag_contrast_ratio(css_underglow, &mocha.canvas.bond);
+    let bg_contrast = wcag_contrast_ratio(css_underglow, &mocha.canvas.bg);
+    assert!(
+        bond_contrast >= 4.5,
+        "Mocha selection underglow ({css_underglow}) must achieve >= 4.5:1 vs bond ({}) — got {bond_contrast:.2}:1",
+        mocha.canvas.bond
+    );
+    assert!(
+        bg_contrast >= 2.0,
+        "Mocha selection underglow ({css_underglow}) must achieve >= 2.0:1 vs canvas bg ({}) — got {bg_contrast:.2}:1",
+        mocha.canvas.bg
+    );
+
+    // Ensure CPK heteroatom labels remain clearly legible over the Mocha selection halo.
+    for sym in ["H", "C", "N", "O", "S", "P", "F", "Cl", "Br", "I"] {
+        let label_hex = cpk_color(sym, true);
+        let cpk_contrast = wcag_contrast_ratio(label_hex, css_underglow);
+        assert!(
+            cpk_contrast >= 3.0,
+            "Mocha dark CPK {sym} ({label_hex}) must achieve >= 3.0:1 over underglow ({css_underglow}), got {cpk_contrast:.2}:1"
+        );
+    }
+
+    // Light theme also satisfies >= 4.5:1 vs bond and >= 2.0:1 vs bg while preserving emerald identity.
+    let light = light_theme();
+    let light_underglow = light.css_vars.get("--accent-underglow").unwrap();
+    assert!(light
+        .canvas
+        .bond_selected
+        .eq_ignore_ascii_case(light_underglow));
+    assert!(wcag_contrast_ratio(light_underglow, &light.canvas.bond) >= 4.5);
+    assert!(wcag_contrast_ratio(light_underglow, &light.canvas.bg) >= 2.0);
+
+    // Keep styles/snapdraw.css `.mocha` defaults in sync with mocha_theme().
+    let css = include_str!("../../../styles/snapdraw.css");
+    let mocha_start = css
+        .find(".mocha{")
+        .expect(".mocha rule missing in snapdraw.css");
+    let mocha_end = mocha_start + css[mocha_start..].find('}').unwrap();
+    let mocha_block = &css[mocha_start..=mocha_end];
+    let expected_decl = format!("--accent-underglow:{css_underglow}");
+    assert!(
+        mocha_block.contains(&expected_decl),
+        "styles/snapdraw.css .mocha block must contain {expected_decl}"
+    );
 }
