@@ -4,6 +4,33 @@
 pub mod examples;
 pub mod theme;
 
+pub const DEFAULT_SAVE_FILENAME: &str = "snapdraw-scene.snapdraw";
+
+/// Normalize a user-provided `.snapdraw` filename:
+/// trim whitespace, strip `/` and `\` path separators, fall back to
+/// `"snapdraw-scene"` if empty, and append `.snapdraw` unless it already
+/// ends with `.snapdraw` or `.json` (case-insensitive).
+#[must_use]
+pub fn normalize_save_filename(raw: &str) -> String {
+    let stripped: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '/' && c != '\\')
+        .collect();
+    let trimmed = stripped.trim();
+    let base = if trimmed.is_empty() {
+        "snapdraw-scene"
+    } else {
+        trimmed
+    };
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with(".snapdraw") || lower.ends_with(".json") {
+        base.to_owned()
+    } else {
+        format!("{base}.snapdraw")
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web_app {
     use crate::examples::{build_example_scene, EXAMPLES};
@@ -17,7 +44,7 @@ mod web_app {
     use snapdraw_ui_primitives::ui::icons::{
         render_svg_class, ICON_EXPORT, ICON_FOLDER_OPEN, ICON_SNAPCHEM_TREE,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use wasm_bindgen::{prelude::*, JsCast};
     use web_sys::{
@@ -383,6 +410,191 @@ mod web_app {
         Ok(())
     }
 
+    struct SaveDialogDom {
+        backdrop: HtmlElement,
+        form: Element,
+        input: HtmlInputElement,
+        cancel_btn: HtmlButtonElement,
+    }
+
+    fn build_save_dialog(doc: &Document, shell: &Element) -> Result<SaveDialogDom, JsValue> {
+        let backdrop: HtmlElement = doc.create_element("div")?.dyn_into()?;
+        backdrop.set_class_name("sd-save-backdrop");
+        backdrop.set_attribute("data-testid", "snapdraw-save-dialog")?;
+        backdrop.set_attribute("role", "dialog")?;
+        backdrop.set_attribute("aria-modal", "true")?;
+        backdrop.set_attribute("aria-labelledby", "snapdraw-save-title")?;
+        backdrop.set_attribute("tabindex", "-1")?;
+        backdrop.set_attribute("style", "display:none;")?;
+
+        let card = doc.create_element("div")?;
+        card.set_class_name("sd-save-dialog");
+        backdrop.append_child(&card)?;
+
+        let title = doc.create_element("h2")?;
+        title.set_id("snapdraw-save-title");
+        title.set_class_name("sd-save-title");
+        title.set_text_content(Some("Save .snapdraw File"));
+        card.append_child(&title)?;
+
+        let form = doc.create_element("form")?;
+        card.append_child(&form)?;
+
+        let label = doc.create_element("label")?;
+        label.set_class_name("sd-save-label");
+        label.set_attribute("for", "snapdraw-save-filename")?;
+        label.set_text_content(Some("Filename"));
+        form.append_child(&label)?;
+
+        let input: HtmlInputElement = doc.create_element("input")?.dyn_into()?;
+        input.set_id("snapdraw-save-filename");
+        input.set_type("text");
+        input.set_class_name("sd-save-input");
+        input.set_attribute("data-testid", "snapdraw-save-filename-input")?;
+        input.set_attribute("aria-label", "Filename")?;
+        input.set_attribute("autocomplete", "off")?;
+        input.set_attribute("spellcheck", "false")?;
+        form.append_child(&input)?;
+
+        let hint = doc.create_element("p")?;
+        hint.set_class_name("sd-save-hint");
+        hint.set_text_content(Some(
+            "Appends .snapdraw automatically unless .json is specified.",
+        ));
+        form.append_child(&hint)?;
+
+        let actions = doc.create_element("div")?;
+        actions.set_class_name("sd-save-actions");
+        form.append_child(&actions)?;
+
+        let cancel_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        cancel_btn.set_type("button");
+        cancel_btn.set_class_name("sd-save-btn");
+        cancel_btn.set_attribute("data-testid", "snapdraw-save-cancel-btn")?;
+        cancel_btn.set_text_content(Some("Cancel"));
+        actions.append_child(&cancel_btn)?;
+
+        let confirm_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        confirm_btn.set_type("submit");
+        confirm_btn.set_class_name("sd-save-btn sd-save-btn-primary");
+        confirm_btn.set_attribute("data-testid", "snapdraw-save-confirm-btn")?;
+        confirm_btn.set_text_content(Some("Save"));
+        actions.append_child(&confirm_btn)?;
+
+        shell.append_child(&backdrop)?;
+        Ok(SaveDialogDom {
+            backdrop,
+            form,
+            input,
+            cancel_btn,
+        })
+    }
+
+    fn wire_save_dialog(
+        win: &Window,
+        doc: &Document,
+        save_btn: &HtmlButtonElement,
+        save_dom: &SaveDialogDom,
+        drawer: &SnapChemDrawer,
+        last_save_filename: &Rc<RefCell<String>>,
+    ) -> Result<(), JsValue> {
+        {
+            let backdrop = save_dom.backdrop.clone();
+            let input = save_dom.input.clone();
+            let last_save = Rc::clone(last_save_filename);
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                input.set_value(&last_save.borrow());
+                let _ = backdrop.style().set_property("display", "flex");
+                let _ = input.focus();
+                input.select();
+            }) as Box<dyn FnMut(Event)>);
+            save_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        {
+            let d = drawer.clone();
+            let doc_c = doc.clone();
+            let backdrop = save_dom.backdrop.clone();
+            let input = save_dom.input.clone();
+            let last_save = Rc::clone(last_save_filename);
+            let btn = save_btn.clone();
+            let cb = Closure::wrap(Box::new(move |e: Event| {
+                e.prevent_default();
+                let filename = crate::normalize_save_filename(&input.value());
+                if let Ok(v3) = d.export_v3() {
+                    download_text_file(&doc_c, &filename, "application/json", &v3);
+                    *last_save.borrow_mut() = filename.clone();
+                    let _ = backdrop.style().set_property("display", "none");
+                    let _ = btn.focus();
+                    d.show_toast(&format!("Saved {filename}"));
+                }
+            }) as Box<dyn FnMut(Event)>);
+            save_dom
+                .form
+                .add_event_listener_with_callback("submit", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        {
+            let backdrop = save_dom.backdrop.clone();
+            let btn = save_btn.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                let _ = backdrop.style().set_property("display", "none");
+                let _ = btn.focus();
+            }) as Box<dyn FnMut(Event)>);
+            save_dom
+                .cancel_btn
+                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        {
+            let backdrop = save_dom.backdrop.clone();
+            let btn = save_btn.clone();
+            let cb = Closure::wrap(Box::new(move |e: Event| {
+                if e.target().as_ref() == Some(backdrop.as_ref()) {
+                    let _ = backdrop.style().set_property("display", "none");
+                    let _ = btn.focus();
+                }
+            }) as Box<dyn FnMut(Event)>);
+            save_dom
+                .backdrop
+                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+
+        {
+            let backdrop = save_dom.backdrop.clone();
+            let btn = save_btn.clone();
+            let cb = Closure::wrap(Box::new(move |e: Event| {
+                let open = backdrop
+                    .style()
+                    .get_property_value("display")
+                    .ok()
+                    .is_some_and(|v| v != "none" && !v.is_empty());
+                if open {
+                    if let Some(ke) = e.dyn_ref::<KeyboardEvent>() {
+                        if ke.key() == "Escape" {
+                            ke.prevent_default();
+                            ke.stop_propagation();
+                            ke.stop_immediate_propagation();
+                            let _ = backdrop.style().set_property("display", "none");
+                            let _ = btn.focus();
+                        }
+                    }
+                }
+            }) as Box<dyn FnMut(Event)>);
+            win.add_event_listener_with_callback_and_bool(
+                "keydown",
+                cb.as_ref().unchecked_ref(),
+                true,
+            )?;
+            cb.forget();
+        }
+        Ok(())
+    }
+
     #[wasm_bindgen]
     pub fn boot_snapdraw() -> Result<(), JsValue> {
         let win = web_sys::window().ok_or_else(|| JsValue::from_str("No window"))?;
@@ -446,6 +658,7 @@ mod web_app {
         save_btn.set_type("button");
         save_btn.set_class_name("sd-control-btn");
         save_btn.set_attribute("data-testid", "snapdraw-save-btn")?;
+        save_btn.set_attribute("aria-haspopup", "dialog")?;
         save_btn.set_inner_html(&format!(
             "{}<span>Save .snapdraw</span>",
             render_svg_class(ICON_EXPORT, "w-3.5 h-3.5")
@@ -474,6 +687,9 @@ mod web_app {
         let drawer_host = doc.create_element("div")?;
         drawer_host.set_class_name("sd-drawer-host");
         stage.append_child(&drawer_host)?;
+
+        let save_dom = build_save_dialog(&doc, &shell)?;
+        let last_save_filename = Rc::new(RefCell::new(crate::DEFAULT_SAVE_FILENAME.to_owned()));
 
         let drawer = SnapChemDrawer::new(DrawerOptions {
             initial_theme_id: saved_theme.clone(),
@@ -574,6 +790,10 @@ mod web_app {
         {
             let d = drawer.clone();
             let fi = file_input.clone();
+            let w = win.clone();
+            let ex_sel = examples_select.clone();
+            let last_save_c = Rc::clone(&last_save_filename);
+            let sup = Rc::clone(&suppress_save);
             let cb = Closure::wrap(Box::new(move |_: Event| {
                 let Some(files) = fi.files() else { return };
                 let Some(file) = files.item(0) else { return };
@@ -583,15 +803,34 @@ mod web_app {
                 };
                 let reader_c = reader.clone();
                 let d_c = d.clone();
+                let w_c = w.clone();
+                let ex_c = ex_sel.clone();
+                let last_c = Rc::clone(&last_save_c);
+                let sup_c = Rc::clone(&sup);
                 let onload = Closure::wrap(Box::new(move |_: Event| {
-                    if let Ok(res) = reader_c.result() {
-                        if let Some(text) = res.as_string() {
-                            if d_c.import_text_auto(&text, Some(&file_name), true).is_err() {
-                                let _ = d_c.import_v3(&text);
-                            }
-                            d_c.render_now();
+                    let Some(text) = reader_c.result().ok().and_then(|res| res.as_string()) else {
+                        return;
+                    };
+                    sup_c.set(true);
+                    let imported = d_c.import_text_auto(&text, Some(&file_name), true).is_ok()
+                        || d_c.import_v3(&text).is_ok();
+                    if imported {
+                        d_c.select_atoms(&[]);
+                        d_c.zoom_to_fit_max(1.0);
+                        d_c.render_now();
+                        ex_c.set_selected_index(-1);
+                        if let (Some(ls), Ok(v3)) = (local_storage(&w_c), d_c.export_v3()) {
+                            let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
                         }
+                        let lower = file_name.to_ascii_lowercase();
+                        if lower.ends_with(".snapdraw") || lower.ends_with(".json") {
+                            *last_c.borrow_mut() = crate::normalize_save_filename(&file_name);
+                        }
+                        d_c.show_toast(&format!("Opened {file_name}"));
+                    } else {
+                        d_c.show_toast(&format!("Could not open {file_name}"));
                     }
+                    sup_c.set(false);
                 }) as Box<dyn FnMut(Event)>);
                 reader.set_onload(Some(onload.as_ref().unchecked_ref()));
                 onload.forget();
@@ -602,18 +841,15 @@ mod web_app {
             cb.forget();
         }
 
-        // Save .snapdraw handler
-        {
-            let d = drawer.clone();
-            let doc_c = doc.clone();
-            let cb = Closure::wrap(Box::new(move |_: Event| {
-                if let Ok(v3) = d.export_v3() {
-                    download_text_file(&doc_c, "snapdraw-scene.snapdraw", "application/json", &v3);
-                }
-            }) as Box<dyn FnMut(Event)>);
-            save_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
+        // Named Save .snapdraw dialog handler
+        wire_save_dialog(
+            &win,
+            &doc,
+            &save_btn,
+            &save_dom,
+            &drawer,
+            &last_save_filename,
+        )?;
 
         wire_theme_switcher(&win, &doc, &header, &drawer, &theme_ui)?;
 
@@ -634,3 +870,43 @@ mod web_app {
 
 #[cfg(target_arch = "wasm32")]
 pub use web_app::boot_snapdraw;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_save_filename_handles_whitespace_separators_defaults_and_extensions() {
+        assert_eq!(normalize_save_filename(""), "snapdraw-scene.snapdraw");
+        assert_eq!(
+            normalize_save_filename("   \t  "),
+            "snapdraw-scene.snapdraw"
+        );
+        assert_eq!(
+            normalize_save_filename("///\\\\\\"),
+            "snapdraw-scene.snapdraw"
+        );
+        assert_eq!(
+            normalize_save_filename("  my-reaction  "),
+            "my-reaction.snapdraw"
+        );
+        assert_eq!(
+            normalize_save_filename("dir/sub\\my-reaction"),
+            "dirsubmy-reaction.snapdraw"
+        );
+        assert_eq!(
+            normalize_save_filename("aspirin.snapdraw"),
+            "aspirin.snapdraw"
+        );
+        assert_eq!(
+            normalize_save_filename("aspirin.SNAPDRAW"),
+            "aspirin.SNAPDRAW"
+        );
+        assert_eq!(normalize_save_filename("aspirin.json"), "aspirin.json");
+        assert_eq!(normalize_save_filename("aspirin.JSON"), "aspirin.JSON");
+        assert_eq!(
+            normalize_save_filename("step.1.product"),
+            "step.1.product.snapdraw"
+        );
+    }
+}
