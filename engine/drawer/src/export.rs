@@ -622,6 +622,53 @@ fn write_svg_texts(
     }
 }
 
+#[must_use]
+fn scope_includes_stereo(
+    scope: ExportScope<'_>,
+    st: &crate::render_cache::PlacedStereoLabel,
+    atom_ids: &HashSet<AtomId>,
+    scene: &SceneSnapshot,
+) -> bool {
+    if matches!(scope, ExportScope::All) {
+        return true;
+    }
+    if let Some(aid) = st.atom_id {
+        return atom_ids.contains(&aid);
+    }
+    if let Some(bid) = st.bond_id {
+        return scene
+            .bonds
+            .iter()
+            .find(|b| b.id == bid)
+            .is_some_and(|b| atom_ids.contains(&b.a) && atom_ids.contains(&b.b));
+    }
+    false
+}
+
+fn write_svg_stereo_labels(
+    svg: &mut String,
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    atom_ids: &HashSet<AtomId>,
+    scope: ExportScope<'_>,
+    is_dark: bool,
+) {
+    let color = if is_dark { "#93c5fd" } else { "#1d4ed8" };
+    for st in &cache.placed_stereo_labels {
+        if !scope_includes_stereo(scope, st, atom_ids, scene) {
+            continue;
+        }
+        let _ = write!(
+            svg,
+            r#"<text x="{:.2}" y="{:.2}" fill="{color}" stroke="{color}" stroke-width="0.45" stroke-linejoin="round" paint-order="stroke fill" font-family="{}" font-style="italic" font-weight="700" font-size="11.5" text-anchor="middle" dominant-baseline="central">{}</text>"#,
+            st.x,
+            st.y,
+            xml_escape(ATOM_FONT_FAMILY),
+            xml_escape(&st.label),
+        );
+    }
+}
+
 /// Export the scene restricted to `scope` as a crisp, self-contained vector SVG string.
 /// Omits the background `<rect>` when `bg_color` is empty or `"transparent"`.
 #[must_use]
@@ -633,7 +680,32 @@ pub fn export_scene_svg_scoped(
     bg_color: &str,
     scope: ExportScope<'_>,
 ) -> String {
-    let ([min_x, min_y, max_x, max_y], atom_ids) = compute_svg_bounds(scene, cache, scope);
+    export_scene_svg_with_stereo(scene, cache, is_dark, bond_color, bg_color, scope, false)
+}
+
+/// Export the scene restricted to `scope` as a vector SVG, optionally embedding bold `(R)`/`(S)`/`(E)`/`(Z)` stereo labels.
+#[must_use]
+pub fn export_scene_svg_with_stereo(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    scope: ExportScope<'_>,
+    show_stereo_labels: bool,
+) -> String {
+    let ([mut min_x, mut min_y, mut max_x, mut max_y], atom_ids) =
+        compute_svg_bounds(scene, cache, scope);
+    if show_stereo_labels {
+        for st in &cache.placed_stereo_labels {
+            if scope_includes_stereo(scope, st, &atom_ids, scene) {
+                min_x = min_x.min(st.x - st.width * 0.5 - 2.0);
+                min_y = min_y.min(st.y - st.height * 0.5 - 2.0);
+                max_x = max_x.max(st.x + st.width * 0.5 + 2.0);
+                max_y = max_y.max(st.y + st.height * 0.5 + 2.0);
+            }
+        }
+    }
     let pad = 20.0;
     let vx = min_x - pad;
     let vy = min_y - pad;
@@ -678,6 +750,9 @@ pub fn export_scene_svg_scoped(
                 write_svg_placed_charge(&mut svg, a, chg, is_dark);
             }
         }
+    }
+    if show_stereo_labels {
+        write_svg_stereo_labels(&mut svg, scene, cache, &atom_ids, scope, is_dark);
     }
     write_svg_texts(&mut svg, scene, bond_color, scope);
     svg.push_str("</svg>");

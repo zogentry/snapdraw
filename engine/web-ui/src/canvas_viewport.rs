@@ -1339,6 +1339,37 @@ impl CanvasViewport {
         Ok(())
     }
 
+    /// Paint a bold, thicker-stroke stereochemistry descriptor (`(R)`, `(S)`, `(E)`, `(Z)`)
+    /// centered at `(x, y)` with a subtle background halo for crisp contrast over nearby ink.
+    pub fn paint_stereo_label(
+        &self,
+        x: f64,
+        y: f64,
+        text: &str,
+        font_family: &str,
+        color: &str,
+        halo_color: &str,
+    ) -> Result<(), JsValue> {
+        let ctx = &self.ctx;
+        ctx.save();
+        ctx.set_font(&format!("italic 700 11.5px {font_family}"));
+        ctx.set_text_baseline("middle");
+        ctx.set_text_align("center");
+        ctx.set_line_join("round");
+        if !halo_color.is_empty() {
+            ctx.set_stroke_style_str(halo_color);
+            ctx.set_line_width(3.2);
+            ctx.stroke_text(text, x, y)?;
+        }
+        ctx.set_fill_style_str(color);
+        ctx.fill_text(text, x, y)?;
+        ctx.set_stroke_style_str(color);
+        ctx.set_line_width(0.55);
+        ctx.stroke_text(text, x, y)?;
+        ctx.restore();
+        Ok(())
+    }
+
     /// Paint a decorative visual rectangle (`VisualRectNode`) directly in world space.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_visual_rect(

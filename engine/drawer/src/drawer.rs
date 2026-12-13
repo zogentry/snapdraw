@@ -5,7 +5,7 @@
 use crate::dom_shell::{DomActions, DomShell};
 use crate::export::{
     export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf, export_scene_smiles,
-    export_scene_svg,
+    export_scene_svg_with_stereo,
 };
 use crate::render_cache::PlacedAtomLabel;
 use crate::session::{
@@ -291,10 +291,19 @@ impl SnapChemDrawer {
     pub fn export_svg(&self) -> String {
         let mut sess = self.inner.session.borrow_mut();
         let is_dark = sess.theme_registry.active().is_dark;
+        let show_stereo = sess.show_stereo_labels;
         let bond = sess.theme_registry.active().canvas.bond.clone();
         let bg = sess.theme_registry.active().canvas.bg.clone();
         let cache = sess.ensure_render_cache_headless().clone();
-        export_scene_svg(&sess.scene, &cache, is_dark, &bond, &bg, None)
+        export_scene_svg_with_stereo(
+            &sess.scene,
+            &cache,
+            is_dark,
+            &bond,
+            &bg,
+            crate::export::ExportScope::All,
+            show_stereo,
+        )
     }
 
     #[must_use]

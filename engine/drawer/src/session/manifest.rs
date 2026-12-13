@@ -905,6 +905,14 @@ impl DrawerSession {
             obj.insert("textCount".to_owned(), json!(self.scene.texts.len()));
             obj.insert("rectCount".to_owned(), json!(self.scene.rects.len()));
             obj.insert("rects".to_owned(), json!(&self.scene.rects));
+            if self.show_stereo_labels {
+                if let Some(cache) = &self.render_cache {
+                    obj.insert(
+                        "stereoLabels".to_owned(),
+                        json!(&cache.placed_stereo_labels),
+                    );
+                }
+            }
         }
         root
     }

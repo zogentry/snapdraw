@@ -103,7 +103,7 @@ impl DomShell {
         self.render_pivot_indicator(session, &palette.bond_selected)?;
         self.render_hover_ghost(session, &cache, &by_id, palette, is_dark)?;
         self.render_drag_selection_overlay(session, palette)?;
-        self.render_stereo_annotations(session, is_dark)?;
+        self.render_stereo_annotations(session, &cache, is_dark, &palette.bg)?;
 
         self.viewport.end_frame();
         Ok(())
@@ -777,43 +777,23 @@ impl DomShell {
     fn render_stereo_annotations(
         &self,
         session: &DrawerSession,
+        cache: &RenderCache,
         is_dark: bool,
+        halo_color: &str,
     ) -> Result<(), JsValue> {
         if !session.show_stereo_labels {
             return Ok(());
         }
-        let stereo_color = if is_dark { "#60a5fa" } else { "#2563eb" };
-        for ann in session.stereo_annotations() {
-            if let Some(aid) = ann.atom_id {
-                if let Some(atom) = session.scene.atoms.iter().find(|a| a.id == aid) {
-                    self.viewport.paint_text(
-                        atom.x + 10.0,
-                        atom.y - 12.0,
-                        &ann.label,
-                        11.0,
-                        ATOM_FONT_FAMILY,
-                        stereo_color,
-                    )?;
-                }
-            } else if let Some(bid) = ann.bond_id {
-                if let Some(bond) = session.scene.bonds.iter().find(|b| b.id == bid) {
-                    if let (Some(a1), Some(a2)) = (
-                        session.scene.atoms.iter().find(|a| a.id == bond.a),
-                        session.scene.atoms.iter().find(|a| a.id == bond.b),
-                    ) {
-                        let mx = 0.5 * (a1.x + a2.x) + 8.0;
-                        let my = 0.5 * (a1.y + a2.y) - 10.0;
-                        self.viewport.paint_text(
-                            mx,
-                            my,
-                            &ann.label,
-                            11.0,
-                            ATOM_FONT_FAMILY,
-                            stereo_color,
-                        )?;
-                    }
-                }
-            }
+        let stereo_color = if is_dark { "#93c5fd" } else { "#1d4ed8" };
+        for st in &cache.placed_stereo_labels {
+            self.viewport.paint_stereo_label(
+                st.x,
+                st.y,
+                &st.label,
+                ATOM_FONT_FAMILY,
+                stereo_color,
+                halo_color,
+            )?;
         }
         Ok(())
     }

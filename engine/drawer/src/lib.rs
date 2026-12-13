@@ -20,8 +20,8 @@ pub use drawer::SnapChemDrawer;
 pub use export::{
     component_to_mol_block, export_scene_cdxml, export_scene_mol_v2000, export_scene_png_svg,
     export_scene_sdf, export_scene_smiles, export_scene_svg, export_scene_svg_scoped,
-    register_drawer_codecs, resolve_svg_export_scope, CdxmlCodec, ExportScope, MolV2000Codec,
-    SdfCodec, SmilesCodec, SvgCodec, PNG_EXPORT_STROKE_HEX,
+    export_scene_svg_with_stereo, register_drawer_codecs, resolve_svg_export_scope, CdxmlCodec,
+    ExportScope, MolV2000Codec, SdfCodec, SmilesCodec, SvgCodec, PNG_EXPORT_STROKE_HEX,
 };
 pub use help_tour::{
     all_help_categories, search_help_categories, tour_steps, HelpCategory, HelpItem, TourState,
@@ -31,7 +31,8 @@ pub use render_cache::{
     base_atom_label_text, bond_parts_to_v3_shape, bond_to_v3_shape, build_render_cache,
     build_render_cache_with_style, build_render_cache_with_text, estimate_anchored_label_box,
     estimate_text_box_size, standalone_element_preview, ArrowHeadSize, EditorStyleSettings,
-    PlacedAtomLabel, PlacedTextBox, RenderCache, ATOM_FONT_FAMILY, ATOM_FONT_SIZE, BOND_LENGTH,
+    PlacedAtomLabel, PlacedStereoLabel, PlacedTextBox, RenderCache, ATOM_FONT_FAMILY,
+    ATOM_FONT_SIZE, BOND_LENGTH,
 };
 pub use session::{
     BondStyleName, CameraState, CyclePreviewSummary, DrawerError, DrawerOptions, DrawerSession,
