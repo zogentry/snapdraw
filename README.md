@@ -1,8 +1,8 @@
 # SnapDraw
 
-> **Part of a larger chemistry ELN project:** `snapdraw` and its companion procedure compiler [`chem-protocol-dsl`](https://github.com/zogentry/chem-protocol-dsl) are two standalone open-source building blocks extracted from a larger chemistry ELN codebase. This `v1` release is intentionally scoped as a self-contained, hackable browser-first drawer you can run offline, embed, or build upon.
+> **Part of a larger chemistry ELN project:** `snapdraw` and its companion procedure compiler [`chem-protocol-dsl`](https://github.com/zogentry/chem-protocol-dsl) are two standalone open-source building blocks extracted from a larger chemistry ELN codebase. This `v1` release is focused on making chemical drawing feel intuitive with minimal UI clutter, while serving as the native embeddable editor for upcoming public electronic lab notebooks.
 
-An offline, browser-first chemical structure drawing editor compiled completely to **Rust + WebAssembly** (`~940 KB` self-contained single-file `dist/index.html`). Zero JavaScript chemistry canvas frameworks, zero TypeScript runtime dependencies, and zero backend/network calls—just Canvas2D vector rendering, SMARTS functional-group perception, automatic 2D coordinate cleanup, and publication-grade chemical file export.
+An offline, browser-first chemical structure drawing editor compiled completely to **Rust + WebAssembly** (`~977 KB` self-contained single-file `dist/index.html`). Zero JavaScript chemistry canvas frameworks, zero TypeScript runtime dependencies, and zero backend/network calls—just Canvas2D vector rendering, SMARTS functional-group perception, automatic 2D coordinate cleanup, and publication-grade chemical file export.
 
 **Live Demo:** [https://zogentry.github.io/snapdraw/](https://zogentry.github.io/snapdraw/)
 
@@ -70,6 +70,10 @@ npm run test:e2e
 # Or run the full verification suite (lint + Rust tests + build + E2E)
 npm test
 ```
+
+## Contributing
+
+Read [AGENTS.md](AGENTS.md) and [DESIGN.md](DESIGN.md) for architecture rules, PR conventions ([`.agents/skills/`](.agents/skills)), and local verification steps. You can also opt into the local pre-commit check with `git config core.hooksPath .githooks`.
 
 ## License
 

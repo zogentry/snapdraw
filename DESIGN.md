@@ -2,7 +2,7 @@
 
 SnapDraw is a browser-first, offline chemical structure editor compiled from **pure Rust to WebAssembly** (`< 1 MB` self-contained `dist/index.html`) with **zero JavaScript canvas libraries, zero virtual DOM frameworks, and zero external runtime dependencies**.
 
-This document explains *why* SnapDraw is structured as a unidirectional Rust state machine paired with an immediate-mode Canvas2D renderer—and how that architecture avoids the synchronization bugs common in traditional browser editors.
+Built to make chemical drawing feel intuitive without UI clutter—and to embed natively via [`SnapChemDrawer`](engine/drawer/src/drawer.rs) into upcoming open-source electronic lab notebooks (ELNs)—this document explains *why* SnapDraw is structured as a unidirectional Rust state machine paired with an immediate-mode Canvas2D renderer.
 
 ---
 
