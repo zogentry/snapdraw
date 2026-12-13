@@ -276,9 +276,13 @@ impl SnapChemDrawer {
     /// Import SnapDraw v3 JSON onto the canvas as one atomic undoable step.
     pub fn import_v3(&self, v3_json: &str) -> Result<(), DrawerError> {
         let parsed = v3_json_to_scene(v3_json)?;
-        self.inner.session.borrow_mut().commit_mutation(|draft| {
-            *draft = parsed;
-        });
+        {
+            let mut sess = self.inner.session.borrow_mut();
+            sess.clear_selection();
+            sess.commit_mutation(|draft| {
+                *draft = parsed;
+            });
+        }
         self.flush_sync_and_notify(true);
         Ok(())
     }
@@ -861,6 +865,16 @@ impl SnapChemDrawer {
         }
         let mut sess = self.inner.session.borrow_mut();
         let _ = sess.ensure_render_cache_headless();
+    }
+
+    /// Show a transient bottom-center confirmation toast when mounted in a browser DOM.
+    pub fn show_toast(&self, message: &str) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(dom) = self.inner.dom.borrow().as_ref() {
+            dom.show_toast(message);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = message;
     }
 
     pub fn execute_drawer_command(&self, command_id: &str, args: Value) -> CommandExecutionResult {

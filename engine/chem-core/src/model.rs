@@ -482,8 +482,10 @@ struct V3Vertex {
     x: f64,
     y: f64,
     label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "labelType")]
     label_type: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    element: Option<String>,
     #[serde(default)]
     charge: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -743,7 +745,7 @@ pub fn scene_to_v3_json(scene: &SceneSnapshot) -> Result<String, CoreError> {
             .iter()
             .map(|&idx| {
                 let atom = &scene.atoms[idx];
-                let (label, label_type) = match &atom.label {
+                let (label, label_type, element) = match &atom.label {
                     Some(lbl) => {
                         let lt = if is_element_symbol(lbl) {
                             0
@@ -752,9 +754,11 @@ pub fn scene_to_v3_json(scene: &SceneSnapshot) -> Result<String, CoreError> {
                         } else {
                             2
                         };
-                        (lbl.clone(), Some(lt))
+                        let explicit_el = (derive_element_from_label(lbl) != atom.element)
+                            .then(|| atom.element.clone());
+                        (lbl.clone(), Some(lt), explicit_el)
                     }
-                    None => (atom.element.clone(), None),
+                    None => (atom.element.clone(), None, None),
                 };
                 V3Vertex {
                     id: Some(Value::from(atom.id.0)),
@@ -762,6 +766,7 @@ pub fn scene_to_v3_json(scene: &SceneSnapshot) -> Result<String, CoreError> {
                     y: atom.y,
                     label,
                     label_type,
+                    element,
                     charge: atom.charge,
                     isotope: atom.isotope,
                 }
@@ -781,17 +786,21 @@ pub fn scene_to_v3_json(scene: &SceneSnapshot) -> Result<String, CoreError> {
             }
         }
 
-        let stoichiometry = scene.molecule_safety.get(&mol_id).and_then(|s| {
-            if s.ghs_labels.is_empty() && s.h_codes.is_empty() && s.signal_word.is_none() {
-                None
-            } else {
-                Some(V3Stoichiometry {
-                    ghs_labels: s.ghs_labels.clone(),
-                    h_codes: s.h_codes.clone(),
-                    ghs_signal_word: s.signal_word.clone(),
-                })
-            }
-        });
+        let stoichiometry = scene
+            .molecule_safety
+            .get(&mol_id)
+            .or_else(|| scene.molecule_safety.get(base_mol_id))
+            .and_then(|s| {
+                if s.ghs_labels.is_empty() && s.h_codes.is_empty() && s.signal_word.is_none() {
+                    None
+                } else {
+                    Some(V3Stoichiometry {
+                        ghs_labels: s.ghs_labels.clone(),
+                        h_codes: s.h_codes.clone(),
+                        ghs_signal_word: s.signal_word.clone(),
+                    })
+                }
+            });
 
         molecules.push(Some(V3Molecule {
             id: mol_id,
@@ -928,7 +937,7 @@ fn assign_missing_ids(
 
 /// Deserialize and validate a SnapDraw v3 (`"3.0.0"`) JSON document into a [`SceneSnapshot`].
 pub fn v3_json_to_scene(raw: &str) -> Result<SceneSnapshot, CoreError> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidCanvasJson(
             "Empty canvas JSON.".to_owned(),
@@ -1047,10 +1056,14 @@ pub fn v3_json_to_scene(raw: &str) -> Result<SceneSnapshot, CoreError> {
             let (element, label) = if is_el {
                 (raw_label.to_owned(), None)
             } else {
-                (
-                    derive_element_from_label(raw_label).to_owned(),
-                    Some(raw_label.to_owned()),
-                )
+                let explicit_el = v
+                    .element
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| derive_element_from_label(raw_label).to_owned());
+                (explicit_el, Some(raw_label.to_owned()))
             };
 
             atoms.push(AtomNode {

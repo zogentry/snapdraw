@@ -466,6 +466,19 @@ impl DrawerSession {
         replace: bool,
     ) -> Result<(ChemicalFormat, Vec<AtomId>), DrawerError> {
         let (fmt, scene) = self.codec_registry.decode_auto(text, filename_hint)?;
+        if fmt == ChemicalFormat::SnapDrawV3
+            && replace
+            && scene.atoms.is_empty()
+            && scene.arrows.is_empty()
+            && scene.texts.is_empty()
+            && scene.rects.is_empty()
+        {
+            self.clear_selection();
+            self.commit_mutation(|draft| {
+                *draft = scene;
+            });
+            return Ok((fmt, Vec::new()));
+        }
         let ids = self.import_fragment(scene, replace)?;
         Ok((fmt, ids))
     }

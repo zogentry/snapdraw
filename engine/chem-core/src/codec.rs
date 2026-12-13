@@ -260,7 +260,7 @@ impl CodecRegistry {
                 return Some(fmt);
             }
         }
-        let trimmed = content.trim();
+        let trimmed = content.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             return None;
         }

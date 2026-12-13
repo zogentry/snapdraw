@@ -2,8 +2,13 @@
 #![forbid(unsafe_code)]
 
 use serde_json::json;
+use snapdraw_core::codec::ChemicalFormat;
 use snapdraw_core::experiment::{ExperimentRole, ExperimentState};
-use snapdraw_core::model::{AtomId, Point};
+use snapdraw_core::ghs::GhsSafetyData;
+use snapdraw_core::model::{
+    ArrowKind, ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient,
+    MoleculeId, Point, SceneSnapshot, TextNode, VisualRectNode,
+};
 use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::FlipAxis;
 use snapdraw_drawer::session::DrawerSession;
@@ -1870,4 +1875,265 @@ fn zoom_to_fit_max_caps_initial_zoom_at_100_percent() {
         100,
         "small molecule with zoom_to_fit_max(1.0) should start at 100% zoom, not 200%"
     );
+}
+
+#[test]
+fn v3_save_load_roundtrip_preserves_every_scene_field_and_snapshot() {
+    let mut scene = SceneSnapshot::empty();
+    let mol_a = MoleculeId::new("mol-2");
+    let mol_b = MoleculeId::new("mol-7");
+
+    // Molecule A: 10 atoms exercising coordinates, elements, labels (incl. element+label mismatch),
+    // formal charges, isotopes, and non-sequential IDs.
+    scene.atoms = vec![
+        AtomNode::carbon(AtomId(10), 100.25, 140.5, mol_a.clone()),
+        AtomNode {
+            id: AtomId(11),
+            x: 127.25,
+            y: 140.5,
+            element: "O".to_owned(),
+            label: Some("OMe".to_owned()),
+            charge: 0,
+            isotope: None,
+            molecule_id: mol_a.clone(),
+        },
+        AtomNode {
+            id: AtomId(12),
+            x: 100.25,
+            y: 167.5,
+            element: "N".to_owned(),
+            label: None,
+            charge: 1,
+            isotope: Some(15),
+            molecule_id: mol_a.clone(),
+        },
+        AtomNode {
+            id: AtomId(13),
+            x: 73.25,
+            y: 140.5,
+            element: "H".to_owned(),
+            label: Some("D".to_owned()),
+            charge: 0,
+            isotope: Some(2),
+            molecule_id: mol_a.clone(),
+        },
+        AtomNode {
+            id: AtomId(14),
+            x: 100.25,
+            y: 113.5,
+            element: "C".to_owned(),
+            label: Some("R*".to_owned()),
+            charge: -1,
+            isotope: Some(13),
+            molecule_id: mol_a.clone(),
+        },
+        AtomNode::carbon(AtomId(15), 150.0, 113.5, mol_a.clone()),
+        AtomNode::carbon(AtomId(16), 177.0, 113.5, mol_a.clone()),
+        AtomNode::carbon(AtomId(17), 177.0, 140.5, mol_a.clone()),
+        AtomNode::carbon(AtomId(18), 150.0, 167.5, mol_a.clone()),
+        AtomNode::carbon(AtomId(19), 177.0, 167.5, mol_a),
+        // Molecule B
+        AtomNode::carbon(AtomId(30), 320.0, 140.5, mol_b.clone()),
+        AtomNode::carbon(AtomId(31), 347.0, 140.5, mol_b),
+    ];
+
+    // Bonds exercising all orders, stereo modes, and DoubleOrient variants.
+    scene.bonds = vec![
+        BondEdge::single(BondId(1), AtomId(10), AtomId(11)),
+        BondEdge::new(
+            BondId(2),
+            AtomId(10),
+            AtomId(12),
+            BondOrder::Single,
+            BondStereo::Wedge,
+            None,
+        ),
+        BondEdge::new(
+            BondId(3),
+            AtomId(10),
+            AtomId(13),
+            BondOrder::Single,
+            BondStereo::Dash,
+            None,
+        ),
+        BondEdge::new(
+            BondId(4),
+            AtomId(10),
+            AtomId(14),
+            BondOrder::Single,
+            BondStereo::Racemic,
+            None,
+        ),
+        BondEdge::new(
+            BondId(5),
+            AtomId(14),
+            AtomId(15),
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Left),
+        ),
+        BondEdge::new(
+            BondId(6),
+            AtomId(15),
+            AtomId(16),
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Right),
+        ),
+        BondEdge::new(
+            BondId(7),
+            AtomId(16),
+            AtomId(17),
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Center),
+        ),
+        BondEdge::new(
+            BondId(8),
+            AtomId(17),
+            AtomId(18),
+            BondOrder::Triple,
+            BondStereo::None,
+            None,
+        ),
+        BondEdge::new(
+            BondId(9),
+            AtomId(18),
+            AtomId(19),
+            BondOrder::Double,
+            BondStereo::DoubleEither,
+            None,
+        ),
+        BondEdge::single(BondId(10), AtomId(30), AtomId(31)),
+    ];
+
+    scene.arrows = vec![
+        ArrowNode {
+            id: "arrow-1".to_owned(),
+            kind: ArrowKind::Reaction,
+            x1: 210.0,
+            y1: 140.0,
+            x2: 290.0,
+            y2: 140.0,
+            stroke: Some("#0f172a".to_owned()),
+            stroke_width: Some(2.0),
+            pointer_length: Some(8.0),
+            pointer_width: Some(6.0),
+            fill: Some("#0f172a".to_owned()),
+        },
+        ArrowNode {
+            id: "arrow-2".to_owned(),
+            kind: ArrowKind::Visual,
+            x1: 210.0,
+            y1: 185.0,
+            x2: 290.0,
+            y2: 205.0,
+            stroke: None,
+            stroke_width: None,
+            pointer_length: Some(10.0),
+            pointer_width: Some(8.0),
+            fill: None,
+        },
+    ];
+
+    scene.texts = vec![
+        TextNode {
+            id: "text-1".to_owned(),
+            x: 215.0,
+            y: 112.0,
+            content: "Pd(PPh3)4, 80 °C".to_owned(),
+            font_size: Some(18.0),
+            font_family: Some("Georgia, serif".to_owned()),
+            fill: Some("#2563eb".to_owned()),
+        },
+        TextNode {
+            id: "text-2".to_owned(),
+            x: 225.0,
+            y: 155.0,
+            content: "THF, 12 h".to_owned(),
+            font_size: None,
+            font_family: None,
+            fill: None,
+        },
+    ];
+
+    scene.rects = vec![VisualRectNode {
+        id: "rect-1".to_owned(),
+        x: 60.0,
+        y: 95.0,
+        width: 140.0,
+        height: 92.0,
+        stroke: Some("#059669".to_owned()),
+        fill: Some("rgba(5, 150, 105, 0.08)".to_owned()),
+        stroke_width: Some(1.5),
+        dashed: true,
+        label: Some("Reactant".to_owned()),
+    }];
+
+    scene.molecule_safety.insert(
+        "mol-7".to_owned(),
+        GhsSafetyData {
+            ghs_labels: vec!["GHS02".to_owned(), "GHS07".to_owned()],
+            h_codes: vec!["H225".to_owned(), "H319".to_owned()],
+            signal_word: Some("Danger".to_owned()),
+        },
+    );
+    scene.next_atom_id = 32;
+    scene.next_bond_id = 11;
+    scene.next_molecule_seq = 8;
+
+    let src = SnapChemDrawer::new(DrawerOptions::default());
+    src.load_scene(scene.clone(), true, false);
+    let v3_json = src.export_v3().expect("export_v3");
+
+    // 1. Roundtrip via import_text_auto with .snapdraw filename hint (Open path)
+    let loaded_auto = SnapChemDrawer::new(DrawerOptions::default());
+    let (fmt, imported_ids) = loaded_auto
+        .import_text_auto(&v3_json, Some("my-reaction.snapdraw"), true)
+        .expect("import_text_auto .snapdraw");
+    assert_eq!(fmt, ChemicalFormat::SnapDrawV3);
+    assert_eq!(imported_ids.len(), scene.atoms.len());
+
+    let got = loaded_auto.scene();
+    assert_eq!(got.atoms, scene.atoms);
+    assert_eq!(got.bonds, scene.bonds);
+    assert_eq!(got.arrows, scene.arrows);
+    assert_eq!(got.texts, scene.texts);
+    assert_eq!(got.rects, scene.rects);
+    assert_eq!(got.molecule_safety, scene.molecule_safety);
+    assert_eq!(got.next_atom_id, scene.next_atom_id);
+    assert_eq!(got.next_bond_id, scene.next_bond_id);
+    assert_eq!(got.next_molecule_seq, scene.next_molecule_seq);
+
+    // 2. snapshot_json exposes all roundtripped fields including isotope, doubleOrient, arrows, texts, rects
+    let snap = loaded_auto.snapshot_json();
+    assert_eq!(snap["atoms"].as_array().unwrap().len(), 12);
+    assert_eq!(snap["atoms"][2]["isotope"].as_u64(), Some(15));
+    assert_eq!(snap["atoms"][3]["isotope"].as_u64(), Some(2));
+    assert_eq!(snap["bonds"][4]["doubleOrient"].as_u64(), Some(0));
+    assert_eq!(snap["bonds"][5]["doubleOrient"].as_u64(), Some(1));
+    assert_eq!(snap["bonds"][6]["doubleOrient"].as_u64(), Some(2));
+    assert_eq!(snap["bonds"][8]["order"].as_u64(), Some(2));
+    assert_eq!(snap["bonds"][8]["stereo"].as_u64(), Some(3));
+    assert_eq!(snap["arrows"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["texts"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["texts"][0]["fill"].as_str(), Some("#2563eb"));
+    assert_eq!(snap["texts"][0]["fontSize"].as_f64(), Some(18.0));
+    assert_eq!(snap["rects"].as_array().unwrap().len(), 1);
+
+    // 3. Roundtrip via import_v3
+    let loaded_v3 = SnapChemDrawer::new(DrawerOptions::default());
+    loaded_v3.import_v3(&v3_json).expect("import_v3");
+    assert_eq!(loaded_v3.scene(), scene);
+
+    // 4. Empty .snapdraw file also opens cleanly via import_text_auto(..., replace=true)
+    let empty_v3 = SnapChemDrawer::new(DrawerOptions::default())
+        .export_v3()
+        .expect("empty export_v3");
+    let (empty_fmt, empty_ids) = loaded_auto
+        .import_text_auto(&empty_v3, Some("blank-page.snapdraw"), true)
+        .expect("import empty .snapdraw");
+    assert_eq!(empty_fmt, ChemicalFormat::SnapDrawV3);
+    assert!(empty_ids.is_empty());
+    assert!(loaded_auto.scene().atoms.is_empty());
 }

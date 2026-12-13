@@ -248,6 +248,101 @@ html, body {
   display: flex;
   flex-direction: column;
 }
+.sd-save-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: var(--overlay-backdrop);
+  box-sizing: border-box;
+}
+.sd-save-dialog {
+  width: 100%;
+  max-width: 380px;
+  background-color: var(--elevated, var(--surface));
+  color: var(--text-primary, var(--foreground));
+  border: 1px solid var(--frame-border, var(--border-default));
+  border-radius: 8px;
+  padding: 16px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+}
+.sd-save-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary, var(--foreground));
+}
+.sd-save-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--foreground-muted, var(--text-secondary));
+  margin-bottom: 4px;
+}
+.sd-save-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-primary, var(--foreground));
+  background-color: var(--input-bg, var(--surface));
+  border: 1px solid var(--input-border, var(--frame-border));
+  border-radius: 4px;
+  box-sizing: border-box;
+}
+.sd-save-input:focus {
+  outline: 2px solid var(--border-focus, var(--accent-primary));
+  outline-offset: 1px;
+}
+.sd-save-hint {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--foreground-muted, var(--text-muted));
+}
+.sd-save-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+.sd-save-btn {
+  height: 30px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary, var(--foreground));
+  background-color: var(--surface, var(--elevated));
+  border: 1px solid var(--frame-border, var(--border-default));
+  border-radius: 4px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.sd-save-btn:hover {
+  background-color: var(--hover);
+}
+.sd-save-btn-primary {
+  color: var(--accent-primary-text);
+  background-color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  font-weight: 600;
+}
+.sd-save-btn-primary:hover {
+  background-color: var(--accent-primary-hover);
+  border-color: var(--accent-primary-hover);
+}
 "#;
 
 #[cfg(target_arch = "wasm32")]

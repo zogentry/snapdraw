@@ -892,7 +892,15 @@ impl DrawerSession {
         let mut root =
             serde_json::to_value(self.drawer_snapshot(stage_offset)).unwrap_or_else(|_| json!({}));
         if let Some(obj) = root.as_object_mut() {
+            if let Some(arr) = obj.get_mut("atoms").and_then(Value::as_array_mut) {
+                for (item, atom) in arr.iter_mut().zip(&self.scene.atoms) {
+                    if let (Some(map), Some(iso)) = (item.as_object_mut(), atom.isotope) {
+                        map.insert("isotope".to_owned(), json!(iso));
+                    }
+                }
+            }
             obj.insert("arrowCount".to_owned(), json!(self.scene.arrows.len()));
+            obj.insert("arrows".to_owned(), json!(&self.scene.arrows));
             obj.insert("textCount".to_owned(), json!(self.scene.texts.len()));
             obj.insert("rectCount".to_owned(), json!(self.scene.rects.len()));
             obj.insert("rects".to_owned(), json!(&self.scene.rects));

@@ -411,7 +411,7 @@ try {
   await page.keyboard.press('Escape');
 
 
-  // 7. Export API & Save `.snapdraw` download
+  // 7. Export API, Named Save `.snapdraw` dialog, and full file roundtrip (Save -> Blank -> Open)
   const [svg, mol, v3] = await page.evaluate(() => [
     window.snapdraw.exportSvg(),
     window.snapdraw.exportMol(),
@@ -421,16 +421,116 @@ try {
   assert.ok(mol.includes('M  END'), 'valid MOL block expected');
   assert.ok(JSON.parse(v3).molecules.length >= 1, 'valid V3 JSON expected');
 
-  const downloadPromise = page.waitForEvent('download');
-  await page.getByTestId('snapdraw-save-btn').click();
-  const download = await downloadPromise;
-  assert.equal(download.suggestedFilename(), 'snapdraw-scene.snapdraw');
+  // Enrich Aspirin with stereo bond, double-left bond, reaction arrow, styled text, and visual rect
+  const beforeSave = await page.evaluate(() => {
+    const s0 = window.snapdraw.snapshot();
+    window.snapdraw.execute('bond.setStyle', { bondId: s0.bonds[0].id, style: 'wedge' });
+    window.snapdraw.execute('bond.setStyle', { bondId: s0.bonds[1].id, style: 'double-left' });
+    window.snapdraw.execute('arrow.insertDefault', { x: 560, y: 250 });
+    window.snapdraw.execute('draw.text', {
+      content: 'Pd(OAc)2, 80 °C',
+      x: 565,
+      y: 220,
+      fontSize: 18,
+      fill: '#2563eb',
+    });
+    window.snapdraw.execute('draw.addRect', { label: 'Step 1' });
+    window.snapdraw.execute('selection.set', { clear: true });
+    return {
+      snap: window.snapdraw.snapshot(),
+      v3: JSON.parse(window.snapdraw.exportV3()),
+    };
+  });
 
-  // 8. localStorage persistence across reload (without ?blank=1) for scene AND mocha theme
+  // Verify Save dialog opens with default filename focused, and cancels on Escape, Cancel button, and backdrop
+  const saveDialog = page.getByTestId('snapdraw-save-dialog');
+  const saveInput = page.getByTestId('snapdraw-save-filename-input');
+  await page.getByTestId('snapdraw-save-btn').click();
+  await saveDialog.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await saveInput.inputValue(), 'snapdraw-scene.snapdraw');
+  assert.equal(await saveInput.evaluate(el => document.activeElement === el), true, 'save filename input must be auto-focused');
+  await page.keyboard.press('Escape');
+  await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await page.getByTestId('snapdraw-save-btn').click();
+  await saveDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('snapdraw-save-cancel-btn').click();
+  await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await page.getByTestId('snapdraw-save-btn').click();
+  await saveDialog.waitFor({ state: 'visible', timeout: 5000 });
+  const dlgBox = await saveDialog.boundingBox();
+  await page.mouse.click(dlgBox.x + 8, dlgBox.y + 8);
+  await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+  // Named Save via Enter key preserves explicit .json extension
+  await page.getByTestId('snapdraw-save-btn').click();
+  await saveDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await saveInput.fill('custom-enter.json');
+  const enterDownloadPromise = page.waitForEvent('download');
+  await page.keyboard.press('Enter');
+  const enterDownload = await enterDownloadPromise;
+  assert.equal(enterDownload.suggestedFilename(), 'custom-enter.json');
+  await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+  // Named Save: enter "my-reaction", submit with Save button, capture real Playwright download
+  await page.getByTestId('snapdraw-save-btn').click();
+  await saveDialog.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await saveInput.inputValue(), 'custom-enter.json');
+  await saveInput.fill('my-reaction');
+  const downloadPromise = page.waitForEvent('download');
+  await page.getByTestId('snapdraw-save-confirm-btn').click();
+  const download = await downloadPromise;
+  assert.equal(download.suggestedFilename(), 'my-reaction.snapdraw');
+  await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
+  const saveToast = await page.getByTestId('drawer-toast').innerText();
+  assert.ok(saveToast.includes('Saved my-reaction.snapdraw'), `expected save toast, got "${saveToast}"`);
+  const savedFilePath = await download.path();
+
+  // Reopening Save dialog remembers last_save_filename ("my-reaction.snapdraw")
+  await page.getByTestId('snapdraw-save-btn').click();
+  await saveDialog.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await saveInput.inputValue(), 'my-reaction.snapdraw');
+  await page.getByTestId('snapdraw-save-cancel-btn').click();
+  await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+  // Switch to Blank, then upload the saved `.snapdraw` file via snapdraw-file-input
+  await page.getByTestId('snapdraw-examples').selectOption('blank');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 0);
+
+  await page.getByTestId('snapdraw-file-input').setInputFiles(savedFilePath);
+  await page.waitForFunction(
+    expectedCount => window.snapdraw.snapshot().atoms.length === expectedCount,
+    beforeSave.snap.atoms.length,
+    { timeout: 5000 },
+  );
+  const afterOpen = await page.evaluate(() => ({
+    snap: window.snapdraw.snapshot(),
+    v3: JSON.parse(window.snapdraw.exportV3()),
+  }));
+
+  assert.equal(afterOpen.snap.selectedAtomIds.length, 0, 'opened file should start with clean selection');
+  assert.equal(afterOpen.v3.molecules.length, beforeSave.v3.molecules.length);
+  assert.deepEqual(afterOpen.v3.molecules, beforeSave.v3.molecules, 'all atoms & bonds must roundtrip identically');
+  assert.deepEqual(afterOpen.v3.arrows, beforeSave.v3.arrows, 'arrows must roundtrip identically');
+  assert.deepEqual(afterOpen.v3.texts, beforeSave.v3.texts, 'texts must roundtrip identically');
+  assert.deepEqual(afterOpen.v3.rects, beforeSave.v3.rects, 'rects must roundtrip identically');
+  assert.equal(afterOpen.snap.bonds[0].stereo, 1, 'wedge stereo preserved');
+  assert.equal(afterOpen.snap.bonds[1].doubleOrient, 0, 'double-left orientation preserved');
+  assert.equal(afterOpen.snap.texts[0].content, 'Pd(OAc)2, 80 °C');
+  assert.equal(afterOpen.snap.texts[0].fontSize, 18);
+  assert.equal(afterOpen.snap.texts[0].fill, '#2563eb');
+  assert.equal(afterOpen.snap.arrowCount, 1);
+  assert.equal(afterOpen.snap.rectCount, 1);
+
+  // 8. localStorage persistence across reload (without ?blank=1) keeps the opened `.snapdraw` scene AND mocha theme
   await page.goto(`${origin}/index.html`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
-  const reloadedSmiles = await page.evaluate(() => window.snapdraw.exportSmiles());
-  assert.equal(reloadedSmiles, aspirinSmiles, 'localStorage should persist last scene across reload');
+  const reloadedSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(reloadedSnap.atoms.length, beforeSave.snap.atoms.length, 'localStorage should persist opened file across reload');
+  assert.equal(reloadedSnap.texts.length, 1, 'localStorage should persist opened file annotations across reload');
+  assert.equal(reloadedSnap.texts[0].content, 'Pd(OAc)2, 80 °C');
+  assert.equal(reloadedSnap.rects.length, 1, 'localStorage should persist opened file rects across reload');
   const reloadedTheme = await page.evaluate(() => ({
     dataTheme: document.documentElement.getAttribute('data-theme'),
     triggerPath: document.querySelector('[data-testid="snapdraw-theme-btn"] svg path')?.getAttribute('d') || '',
