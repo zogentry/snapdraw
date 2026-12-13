@@ -877,6 +877,7 @@ impl DrawerSession {
             }],
             active_page_id: "page-1".to_owned(),
             selected_atom_ids: self.selected_atom_ids.iter().map(|id| id.0).collect(),
+            invalid_valence_atom_ids: self.invalid_valence_atom_ids(),
             molecules,
             atoms,
             bonds,

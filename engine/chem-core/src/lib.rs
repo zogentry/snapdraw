@@ -21,17 +21,19 @@ pub mod scene;
 pub mod stereo;
 
 pub use abbreviations::{
-    abbreviation_by_symbol, all_abbreviations, derive_element_from_label, expand_label_composition,
-    filter_label_suggestions, get_all_label_suggestions, Abbreviation, CondensedExpansion,
-    LabelSuggestion, SuggestionKind, ABBREVIATIONS,
+    abbreviation_by_symbol, all_abbreviations, condensed_attachment_max_valence,
+    derive_element_from_label, expand_label_composition, filter_label_suggestions,
+    get_all_label_suggestions, Abbreviation, CondensedExpansion, LabelSuggestion, SuggestionKind,
+    ABBREVIATIONS,
 };
 pub use codec::{
     ChemicalCodec, ChemicalFormat, CodecCapabilities, CodecDescriptor, CodecRegistry,
     EncodeOptions, SnapDrawV3Codec,
 };
 pub use elements::{
-    all_elements, cpk_color, element_by_atomic_number, element_by_symbol, implicit_hydrogens,
-    is_element_symbol, should_use_cpk, ChemicalElement, ELECTRON_MASS, ELEMENTS,
+    all_elements, cpk_color, effective_max_valence, element_by_atomic_number, element_by_symbol,
+    implicit_hydrogens, is_element_symbol, should_use_cpk, ChemicalElement, ELECTRON_MASS,
+    ELEMENTS,
 };
 pub use experiment::{
     compute_line_diff, format_reagent_chip_text, insert_into_protocol_section,
@@ -66,8 +68,8 @@ pub use scene::{
     nudge_atoms, optimal_extension_angle, pick_surviving_fragment, place_ring_blank,
     place_ring_fused, place_ring_spiro, plan_drag_grow_bond, plan_drag_grow_ring, plan_hover,
     reconcile_fragment_ownership, regular_polygon_blank, rotate_atoms, shortest_cycle_centroid,
-    spiro_polygon_points, DrawingTool, FlipAxis, HoverKind, HoverMode, HoverPlan,
-    MolecularProperties, PlannedBond, PlannedEndpoint, UndoHistory, DEFAULT_BOND_LENGTH,
+    spiro_polygon_points, validate_scene_valences, DrawingTool, FlipAxis, HoverKind, HoverMode,
+    HoverPlan, MolecularProperties, PlannedBond, PlannedEndpoint, UndoHistory, DEFAULT_BOND_LENGTH,
     HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
 };
 

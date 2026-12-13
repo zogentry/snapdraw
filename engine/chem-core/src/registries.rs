@@ -1146,6 +1146,8 @@ pub struct AgentSnapshot {
     pub pages: Vec<AgentPageInfo>,
     pub active_page_id: String,
     pub selected_atom_ids: Vec<u64>,
+    #[serde(default)]
+    pub invalid_valence_atom_ids: Vec<u64>,
     pub molecules: Vec<AgentMoleculeInfo>,
     pub atoms: Vec<AgentAtomInfo>,
     pub bonds: Vec<AgentBondInfo>,

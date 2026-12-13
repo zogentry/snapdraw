@@ -967,6 +967,11 @@ impl SnapChemDrawer {
     }
 
     #[must_use]
+    pub fn invalid_valence_atom_ids(&self) -> Vec<u64> {
+        self.inner.session.borrow().invalid_valence_atom_ids()
+    }
+
+    #[must_use]
     pub fn event_log(&self, limit: usize) -> Vec<AgentEvent> {
         self.inner.session.borrow().event_log(limit)
     }

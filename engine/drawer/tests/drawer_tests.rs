@@ -2880,3 +2880,126 @@ fn stale_hovered_mol_id_clears_on_pointer_clear_selection_prune_and_load_scene()
         "expected load_scene() to clear hovered_mol_id"
     );
 }
+
+#[test]
+fn valence_validation_live_cache_snapshot_charge_fix_and_undo_redo() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+
+    // Build a 4-bond carbon center via draw.chain
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 1, "x": 200.0, "y": 200.0 }))
+        .result
+        .unwrap();
+    let center = drawer.scene().atoms[0].id;
+    for angle in [90.0, 180.0, 270.0] {
+        drawer
+            .execute_drawer_command(
+                "draw.chain",
+                json!({ "fromAtomId": center.0, "length": 1, "angleDeg": angle }),
+            )
+            .result
+            .unwrap();
+    }
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    assert_eq!(drawer.snapshot_json()["invalidValenceAtomIds"], json!([]));
+
+    // 5th bond makes center carbon hypervalent
+    drawer
+        .execute_drawer_command(
+            "draw.chain",
+            json!({ "fromAtomId": center.0, "length": 1, "angleDeg": 45.0 }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![center.0]);
+    assert_eq!(
+        drawer.snapshot_json()["invalidValenceAtomIds"],
+        json!([center.0])
+    );
+
+    // Undo clears invalid atom and Redo restores it
+    assert!(drawer.undo());
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    assert_eq!(drawer.snapshot_json()["invalidValenceAtomIds"], json!([]));
+    assert!(drawer.redo());
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![center.0]);
+
+    // Custom label "R" skips validation even with 5 bonds
+    drawer.apply_atom_label(center, "R").unwrap();
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    assert!(drawer.undo());
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![center.0]);
+
+    // Undo back to 4 bonds, change to neutral N (invalid), then increment charge +1 -> N+ (ok)
+    assert!(drawer.undo());
+    drawer.apply_atom_label(center, "N").unwrap();
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![center.0]);
+    drawer.increment_atom_charge(center, 1).unwrap();
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    assert!(drawer.undo());
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![center.0]);
+
+    // Verify 3-bond C+ (ok) vs 4-bond C+ (invalid)
+    drawer.clear_canvas();
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 1, "x": 150.0, "y": 150.0 }))
+        .result
+        .unwrap();
+    let c_id = drawer.scene().atoms[0].id;
+    for angle in [120.0, 240.0] {
+        drawer
+            .execute_drawer_command(
+                "draw.chain",
+                json!({ "fromAtomId": c_id.0, "length": 1, "angleDeg": angle }),
+            )
+            .result
+            .unwrap();
+    }
+    drawer.increment_atom_charge(c_id, 1).unwrap();
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    drawer
+        .execute_drawer_command(
+            "draw.chain",
+            json!({ "fromAtomId": c_id.0, "length": 1, "angleDeg": 60.0 }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![c_id.0]);
+
+    // Verify B- 4-bond (ok) vs B 4-bond (invalid)
+    drawer.apply_atom_label(c_id, "B").unwrap();
+    drawer.increment_atom_charge(c_id, -2).unwrap(); // +1 -> -1
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    drawer.increment_atom_charge(c_id, 1).unwrap(); // -1 -> 0
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![c_id.0]);
+
+    // Verify O- 1-bond (ok) vs O- 2-bond (invalid) and -OMe single (ok) vs -OMe double (invalid)
+    drawer.clear_canvas();
+    drawer
+        .execute_drawer_command("draw.chain", json!({ "length": 1, "x": 150.0, "y": 150.0 }))
+        .result
+        .unwrap();
+    let o_id = drawer.scene().atoms[1].id;
+    let b_id = drawer.scene().bonds[0].id;
+    drawer.apply_atom_label(o_id, "O").unwrap();
+    drawer.increment_atom_charge(o_id, -1).unwrap();
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    drawer.set_bond_style(b_id, BondStyleName::Double).unwrap();
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![o_id.0]);
+    assert!(drawer.undo());
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+
+    // -OMe single (ok) vs -OMe double (invalid)
+    drawer.increment_atom_charge(o_id, 1).unwrap();
+    drawer.apply_atom_label(o_id, "OMe").unwrap();
+    assert!(drawer.invalid_valence_atom_ids().is_empty());
+    drawer.set_bond_style(b_id, BondStyleName::Double).unwrap();
+    assert_eq!(drawer.invalid_valence_atom_ids(), vec![o_id.0]);
+
+    // Verify RenderCache populates invalid_valence_atoms via DrawerSession
+    let mut sess = DrawerSession::default();
+    sess.load_scene(drawer.scene(), true, false);
+    let cache = sess.ensure_render_cache_headless();
+    assert!(cache.invalid_valence_atoms.contains(&o_id));
+    assert_eq!(sess.invalid_valence_atom_ids(), vec![o_id.0]);
+}

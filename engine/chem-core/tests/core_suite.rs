@@ -864,6 +864,7 @@ fn registries_themes_panels_overlays_keymaps_and_agent_dtos() {
         }],
         active_page_id: "page-1".to_owned(),
         selected_atom_ids: vec![1, 2],
+        invalid_valence_atom_ids: vec![],
         molecules: vec![AgentMoleculeInfo {
             id: "mol-1".to_owned(),
             name: "Ethane".to_owned(),
@@ -917,6 +918,7 @@ fn registries_themes_panels_overlays_keymaps_and_agent_dtos() {
         overlays: overlays.list().to_vec(),
     };
     let snap_json = serde_json::to_string(&snapshot).unwrap();
+    assert!(snap_json.contains("\"invalidValenceAtomIds\""));
     let snap_rt: AgentSnapshot = serde_json::from_str(&snap_json).unwrap();
     assert_eq!(snap_rt, snapshot);
 }
@@ -2104,5 +2106,311 @@ fn mocha_selection_underglow_meets_wcag_contrast_against_bond_and_bg() {
     assert!(
         mocha_block.contains(&expected_decl),
         "styles/snapdraw.css .mocha block must contain {expected_decl}"
+    );
+}
+
+#[test]
+fn valence_validation_effective_max_and_scene_boundaries() {
+    // 1. effective_max_valence across Z == 1, Group 13, Group 14, and remaining elements
+    assert_eq!(effective_max_valence("H", 0), Some(1));
+    assert_eq!(effective_max_valence("H", 1), Some(0));
+    assert_eq!(effective_max_valence("H", -1), Some(0));
+
+    for sym in ["B", "Al", "Ga", "In"] {
+        assert_eq!(effective_max_valence(sym, 0), Some(3), "{sym}");
+        assert_eq!(effective_max_valence(sym, -1), Some(4), "{sym}-");
+        assert_eq!(effective_max_valence(sym, 1), Some(2), "{sym}+");
+    }
+    for sym in ["C", "Si", "Ge"] {
+        assert_eq!(effective_max_valence(sym, 0), Some(4), "{sym}");
+        assert_eq!(effective_max_valence(sym, 1), Some(3), "{sym}+");
+        assert_eq!(effective_max_valence(sym, -1), Some(3), "{sym}-");
+    }
+    assert_eq!(effective_max_valence("N", 0), Some(3));
+    assert_eq!(effective_max_valence("N", 1), Some(4));
+    assert_eq!(effective_max_valence("N", -1), Some(2));
+    assert_eq!(effective_max_valence("O", 0), Some(2));
+    assert_eq!(effective_max_valence("O", 1), Some(3));
+    assert_eq!(effective_max_valence("O", -1), Some(1));
+    assert_eq!(effective_max_valence("F", 0), Some(1));
+    assert_eq!(effective_max_valence("F", -1), Some(0));
+    assert_eq!(effective_max_valence("He", 0), None);
+    assert_eq!(effective_max_valence("Ne", 0), None);
+    assert_eq!(effective_max_valence("R", 0), None);
+
+    let star =
+        |center_el: &str, center_label: Option<&str>, center_charge: i32, orders: &[BondOrder]| {
+            let mut scene = SceneSnapshot::empty();
+            let mol = MoleculeId::new("mol-1");
+            let cid = AtomId(10);
+            scene.atoms.push(AtomNode {
+                id: cid,
+                x: 100.0,
+                y: 100.0,
+                element: center_el.to_owned(),
+                label: center_label.map(str::to_owned),
+                charge: center_charge,
+                isotope: None,
+                molecule_id: mol.clone(),
+            });
+            for (idx, &ord) in orders.iter().enumerate() {
+                let nid = AtomId(20 + idx as u64);
+                scene.atoms.push(AtomNode::carbon(
+                    nid,
+                    130.0 + idx as f64 * 20.0,
+                    100.0,
+                    mol.clone(),
+                ));
+                scene.bonds.push(BondEdge::new(
+                    BondId(idx as u64 + 1),
+                    cid,
+                    nid,
+                    ord,
+                    BondStereo::None,
+                    None,
+                ));
+            }
+            scene
+        };
+
+    // 2. 4-bond C (ok) vs 5-bond C (invalid)
+    let c4 = star(
+        "C",
+        None,
+        0,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&c4), Vec::<AtomId>::new());
+    let c5 = star(
+        "C",
+        None,
+        0,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&c5), vec![AtomId(10)]);
+
+    // 3. 4-bond neutral N (invalid) vs 4-bond N+ (ok) vs 5-bond N+ (invalid)
+    let n4 = star(
+        "N",
+        None,
+        0,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&n4), vec![AtomId(10)]);
+    let n4_plus = star(
+        "N",
+        None,
+        1,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&n4_plus), Vec::<AtomId>::new());
+    let n5_plus = star(
+        "N",
+        None,
+        1,
+        &[
+            BondOrder::Double,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&n5_plus), vec![AtomId(10)]);
+
+    // 4. 3-bond C+ (ok) vs 4-bond C+ (invalid); 3-bond C- (ok) vs 4-bond C- (invalid)
+    let cp3 = star(
+        "C",
+        None,
+        1,
+        &[BondOrder::Single, BondOrder::Single, BondOrder::Single],
+    );
+    assert_eq!(validate_scene_valences(&cp3), Vec::<AtomId>::new());
+    let cp4 = star(
+        "C",
+        None,
+        1,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&cp4), vec![AtomId(10)]);
+    let cm3 = star(
+        "C",
+        None,
+        -1,
+        &[BondOrder::Single, BondOrder::Single, BondOrder::Single],
+    );
+    assert_eq!(validate_scene_valences(&cm3), Vec::<AtomId>::new());
+    let cm4 = star(
+        "C",
+        None,
+        -1,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&cm4), vec![AtomId(10)]);
+
+    // 5. B- 4-bond (ok) vs B 4-bond (invalid)
+    let b4_minus = star(
+        "B",
+        None,
+        -1,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&b4_minus), Vec::<AtomId>::new());
+    let b4_neutral = star(
+        "B",
+        None,
+        0,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&b4_neutral), vec![AtomId(10)]);
+
+    // 6. O- 1-bond (ok) vs O- 2-bond (invalid)
+    let om1 = star("O", None, -1, &[BondOrder::Single]);
+    assert_eq!(validate_scene_valences(&om1), Vec::<AtomId>::new());
+    let om2 = star("O", None, -1, &[BondOrder::Double]);
+    assert_eq!(validate_scene_valences(&om2), vec![AtomId(10)]);
+
+    // 7. -OMe single (ok) vs -OMe double (invalid), plus Ph/NH2/NBoc/custom R
+    let ome_single = star("O", Some("OMe"), 0, &[BondOrder::Single]);
+    assert_eq!(validate_scene_valences(&ome_single), Vec::<AtomId>::new());
+    let ome_double = star("O", Some("OMe"), 0, &[BondOrder::Double]);
+    assert_eq!(validate_scene_valences(&ome_double), vec![AtomId(10)]);
+
+    let ph_single = star("C", Some("Ph"), 0, &[BondOrder::Single]);
+    assert_eq!(validate_scene_valences(&ph_single), Vec::<AtomId>::new());
+    let ph_double = star("C", Some("Ph"), 0, &[BondOrder::Double]);
+    assert_eq!(validate_scene_valences(&ph_double), vec![AtomId(10)]);
+
+    let nh2_single = star("N", Some("NH2"), 0, &[BondOrder::Single]);
+    assert_eq!(validate_scene_valences(&nh2_single), Vec::<AtomId>::new());
+    let nh2_double = star("N", Some("NH2"), 0, &[BondOrder::Double]);
+    assert_eq!(validate_scene_valences(&nh2_double), vec![AtomId(10)]);
+
+    let nboc_2 = star(
+        "N",
+        Some("NBoc"),
+        0,
+        &[BondOrder::Single, BondOrder::Single],
+    );
+    assert_eq!(validate_scene_valences(&nboc_2), Vec::<AtomId>::new());
+    let nboc_3 = star(
+        "N",
+        Some("NBoc"),
+        0,
+        &[BondOrder::Single, BondOrder::Single, BondOrder::Single],
+    );
+    assert_eq!(validate_scene_valences(&nboc_3), vec![AtomId(10)]);
+
+    let custom_r = star(
+        "C",
+        Some("R"),
+        0,
+        &[
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+            BondOrder::Single,
+        ],
+    );
+    assert_eq!(validate_scene_valences(&custom_r), Vec::<AtomId>::new());
+
+    // 8. Label element override, whitespace label fallback, and ascending ID sort order
+    let mut multi = SceneSnapshot::empty();
+    let mol = MoleculeId::new("mol-1");
+    multi.atoms = vec![
+        AtomNode {
+            id: AtomId(50),
+            x: 0.0,
+            y: 0.0,
+            element: "C".to_owned(),
+            label: Some(" N ".to_owned()),
+            charge: 0,
+            isotope: None,
+            molecule_id: mol.clone(),
+        },
+        AtomNode {
+            id: AtomId(12),
+            x: 50.0,
+            y: 0.0,
+            element: "O".to_owned(),
+            label: Some("   ".to_owned()),
+            charge: 0,
+            isotope: None,
+            molecule_id: mol.clone(),
+        },
+        AtomNode::carbon(AtomId(1), 25.0, 0.0, mol.clone()),
+        AtomNode::carbon(AtomId(2), 25.0, 25.0, mol.clone()),
+        AtomNode::carbon(AtomId(3), 25.0, -25.0, mol),
+    ];
+    multi.bonds = vec![
+        BondEdge::new(
+            BondId(1),
+            AtomId(50),
+            AtomId(1),
+            BondOrder::Double,
+            BondStereo::None,
+            None,
+        ),
+        BondEdge::new(
+            BondId(2),
+            AtomId(50),
+            AtomId(2),
+            BondOrder::Double,
+            BondStereo::None,
+            None,
+        ),
+        BondEdge::new(
+            BondId(3),
+            AtomId(12),
+            AtomId(3),
+            BondOrder::Triple,
+            BondStereo::None,
+            None,
+        ),
+    ];
+    assert_eq!(
+        validate_scene_valences(&multi),
+        vec![AtomId(12), AtomId(50)]
     );
 }

@@ -33,8 +33,8 @@ use snapdraw_core::registries::{
     ThemeRegistry,
 };
 use snapdraw_core::scene::{
-    compute_component_properties, connected_components, reconcile_fragment_ownership, DrawingTool,
-    HoverKind, HoverMode, HoverPlan, UndoHistory,
+    compute_component_properties, connected_components, reconcile_fragment_ownership,
+    validate_scene_valences, DrawingTool, HoverKind, HoverMode, HoverPlan, UndoHistory,
 };
 use snapdraw_web_ui::chem_naming::{analyze_molecule, AtomInput, BondInput, MoleculeAnalysis};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -260,6 +260,20 @@ impl DrawerSession {
     pub fn label_telemetry(&mut self) -> Vec<PlacedAtomLabel> {
         let cache = self.ensure_render_cache_headless();
         cache.formatted_labels.values().cloned().collect()
+    }
+
+    /// Return sorted atom IDs (`u64`) whose covalent bond order exceeds their effective valence.
+    #[must_use]
+    pub fn invalid_valence_atom_ids(&self) -> Vec<u64> {
+        if let Some(cache) = &self.render_cache {
+            let mut ids: Vec<u64> = cache.invalid_valence_atoms.iter().map(|id| id.0).collect();
+            ids.sort_unstable();
+            return ids;
+        }
+        validate_scene_valences(&self.scene)
+            .into_iter()
+            .map(|id| id.0)
+            .collect()
     }
 
     /// Recompute pure-Rust IUPAC names & SMILES via `snapchem-web-ui::chem_naming`.

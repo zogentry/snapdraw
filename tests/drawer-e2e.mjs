@@ -237,6 +237,74 @@ try {
   assert.equal(afterXform.atoms.length, 11);
   assert.equal(afterXform.bonds.length, 12);
 
+  // 4b. Hypervalence validation + persistent red canvas error underglow + Undo/charge clear
+  await page.evaluate(() => window.snapdraw.execute('canvas.clear', {}));
+  await page.locator('[data-tool="single"]').click();
+  const baseX = canvasBox.x + 300;
+  const baseY = canvasBox.y + 240;
+  await page.mouse.click(baseX, baseY);
+  const centerAtom = await page.evaluate(() => window.snapdraw.snapshot().atoms[0]);
+  for (let i = 0; i < 3; i += 1) {
+    await page.mouse.click(centerAtom.screenX, centerAtom.screenY);
+  }
+  await page.mouse.move(canvasBox.x + 24, canvasBox.y + 24);
+  const snapFourBonds = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(snapFourBonds.invalidValenceAtomIds, [], '4-bond carbon must be valid');
+
+  const countRedPixelsAround = async (sx, sy) => page.evaluate(({ screenX, screenY }) => {
+    const canvas = document.querySelector('canvas[data-rust-viewport="true"]');
+    const ctx = canvas.getContext('2d');
+    const rect = canvas.getBoundingClientRect();
+    const dpr = canvas.width / rect.width;
+    const cx = Math.round((screenX - rect.left) * dpr);
+    const cy = Math.round((screenY - rect.top) * dpr);
+    const rad = Math.max(8, Math.round(10 * dpr));
+    const x0 = Math.max(0, cx - rad);
+    const y0 = Math.max(0, cy - rad);
+    const w = Math.min(canvas.width - x0, rad * 2);
+    const h = Math.min(canvas.height - y0, rad * 2);
+    const data = ctx.getImageData(x0, y0, w, h).data;
+    let redCount = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] >= 190 && data[i + 1] <= 75 && data[i + 2] <= 75) {
+        redCount += 1;
+      }
+    }
+    return redCount;
+  }, { screenX: sx, screenY: sy });
+
+  assert.equal(await countRedPixelsAround(centerAtom.screenX, centerAtom.screenY), 0, '4-bond carbon must have no red underglow');
+
+  // Add 5th bond -> invalidValenceAtomIds + persistent red error underglow
+  await page.mouse.click(centerAtom.screenX, centerAtom.screenY);
+  await page.mouse.move(canvasBox.x + 24, canvasBox.y + 24);
+  const snapFiveBonds = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(snapFiveBonds.invalidValenceAtomIds, [centerAtom.id], '5-bond carbon must be flagged hypervalent');
+  const redFive = await countRedPixelsAround(centerAtom.screenX, centerAtom.screenY);
+  assert.ok(redFive >= 15, `expected persistent red error underglow pixels around 5-bond C, got ${redFive}`);
+
+  // Undo clears hypervalence & red pixels
+  await page.keyboard.press(`${mod}+z`);
+  const snapAfterUndoValence = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(snapAfterUndoValence.invalidValenceAtomIds, [], 'Undo must clear invalidValenceAtomIds');
+  assert.equal(await countRedPixelsAround(centerAtom.screenX, centerAtom.screenY), 0, 'Undo must clear red error underglow');
+
+  // 4-bond neutral N -> invalid + red pixels; N+ charge fix -> clears both; Undo -> restores error
+  await page.evaluate(aid => window.snapdraw.execute('atom.setElement', { atomId: aid, element: 'N' }), centerAtom.id);
+  const snapNeutralN4 = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(snapNeutralN4.invalidValenceAtomIds, [centerAtom.id], '4-bond neutral N must be invalid');
+  const redN4 = await countRedPixelsAround(centerAtom.screenX, centerAtom.screenY);
+  assert.ok(redN4 >= 15, `expected red error underglow pixels around 4-bond neutral N, got ${redN4}`);
+
+  await page.evaluate(aid => window.snapdraw.execute('atom.incrementCharge', { atomId: aid, delta: 1 }), centerAtom.id);
+  const snapNPlus4 = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(snapNPlus4.invalidValenceAtomIds, [], '4-bond N+ must clear invalidValenceAtomIds');
+  assert.equal(await countRedPixelsAround(centerAtom.screenX, centerAtom.screenY), 0, '4-bond N+ must clear red error underglow');
+
+  await page.keyboard.press(`${mod}+z`);
+  const snapNReverted = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(snapNReverted.invalidValenceAtomIds, [centerAtom.id], 'Undo from N+ must restore invalidValenceAtomIds');
+
   // 5. Examples dropdown switches to Aspirin at 100% zoom, blurs select, and allows external SMILES paste immediately
   await page.getByTestId('snapdraw-examples').selectOption('aspirin');
   const aspirinZoom = await page.getByTestId('zoom-readout').innerText();

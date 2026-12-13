@@ -873,6 +873,24 @@ pub fn is_element_symbol(symbol: &str) -> bool {
     element_by_symbol(symbol).is_some()
 }
 
+/// Compute effective maximum covalent bond order sum for an element symbol and formal charge.
+/// Returns `None` for unknown symbols or elements with no listed valences (`valences.is_empty()`).
+#[must_use]
+pub fn effective_max_valence(symbol: &str, charge: i32) -> Option<i32> {
+    let el = element_by_symbol(symbol)?;
+    let max_v = i32::from(el.valences.iter().copied().max()?);
+    let z = el.atomic_number;
+    if z == 1 {
+        Some(1_i32.saturating_sub(charge.saturating_abs()))
+    } else if matches!(z, 5 | 13 | 31 | 49) {
+        Some(max_v.saturating_sub(charge))
+    } else if matches!(z, 6 | 14 | 32) {
+        Some(max_v.saturating_sub(charge.saturating_abs()))
+    } else {
+        Some(max_v.saturating_add(charge))
+    }
+}
+
 /// Compute implicit hydrogen count for an atom matching SnapDraw 0.33.1 / RDKit parity.
 #[must_use]
 pub fn implicit_hydrogens(symbol: &str, bond_order_sum: i32, charge: i32) -> u32 {

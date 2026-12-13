@@ -93,6 +93,7 @@ impl DomShell {
 
         self.render_selection_underglow(session, &cache, &by_id, &selection_color)?;
         self.render_hover_and_drag_underglow(session, &cache, &by_id, &hover_color, &error_color)?;
+        self.render_valence_error_underglow(session, &cache, &error_color)?;
         self.render_styled_bonds(session, &cache, &by_id, &palette.bond)?;
         self.render_atom_labels_and_charges(session, &cache, palette, is_dark)?;
         self.render_arrows_and_texts(session, palette, &error_color)?;
@@ -102,6 +103,25 @@ impl DomShell {
         self.render_stereo_annotations(session, is_dark)?;
 
         self.viewport.end_frame();
+        Ok(())
+    }
+
+    fn render_valence_error_underglow(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        error_color: &str,
+    ) -> Result<(), JsValue> {
+        if cache.invalid_valence_atoms.is_empty() {
+            return Ok(());
+        }
+        for atom in &session.scene.atoms {
+            if cache.invalid_valence_atoms.contains(&atom.id)
+                && !session.hidden_molecules.contains(atom.molecule_id.as_str())
+            {
+                self.paint_vertex_underglow(atom, cache, error_color)?;
+            }
+        }
         Ok(())
     }
 
