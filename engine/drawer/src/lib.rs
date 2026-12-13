@@ -30,8 +30,8 @@ pub use help_tour::{
 pub use render_cache::{
     base_atom_label_text, bond_parts_to_v3_shape, bond_to_v3_shape, build_render_cache,
     build_render_cache_with_style, build_render_cache_with_text, estimate_anchored_label_box,
-    estimate_text_box_size, ArrowHeadSize, EditorStyleSettings, PlacedAtomLabel, PlacedTextBox,
-    RenderCache, ATOM_FONT_FAMILY, ATOM_FONT_SIZE, BOND_LENGTH,
+    estimate_text_box_size, standalone_element_preview, ArrowHeadSize, EditorStyleSettings,
+    PlacedAtomLabel, PlacedTextBox, RenderCache, ATOM_FONT_FAMILY, ATOM_FONT_SIZE, BOND_LENGTH,
 };
 pub use session::{
     BondStyleName, CameraState, CyclePreviewSummary, DrawerError, DrawerOptions, DrawerSession,

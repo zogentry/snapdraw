@@ -356,11 +356,32 @@ try {
     }, { px: x, py: y, rad: radius });
   };
 
-  // Before hovering bond, no ghost preview green pixels exist at +/-3px or +/-6px
+  const minLumaAt = async (x, y, radius = 0) => {
+    return page.evaluate(({ px, py, rad }) => {
+      const c = document.querySelector('canvas[data-rust-viewport="true"]');
+      const rect = c.getBoundingClientRect();
+      const scaleX = c.width / rect.width;
+      const scaleY = c.height / rect.height;
+      const cx = Math.round((px - rect.left) * scaleX);
+      const cy = Math.round((py - rect.top) * scaleY);
+      const r = rad === 0 ? 0 : Math.max(1, Math.round(scaleX * rad));
+      const d = c.getContext('2d').getImageData(cx - r, cy - r, 2 * r + 1, 2 * r + 1).data;
+      let minLuma = 255;
+      for (let i = 0; i < d.length; i += 4) {
+        const luma = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+        if (luma < minLuma) minLuma = luma;
+      }
+      return Math.round(minLuma);
+    }, { px: x, py: y, rad: radius });
+  };
+
+  // Before hovering bond, no ghost preview green pixels exist at +/-3px or +/-6px, and center stroke is full-opacity dark
   await page.mouse.move(canvasBox.x + 60, canvasBox.y + 60);
   assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 3, bondGeom.midY + bondGeom.ny * 3), false);
+  const fullStrokeLuma = await minLumaAt(bondGeom.midX, bondGeom.midY, 1);
+  assert.ok(fullStrokeLuma < 85, `expected full-opacity dark single bond stroke (<85), got luma=${fullStrokeLuma}`);
 
-  // Hover single bond -> ghost preview shows Double(Center) (shape=1, doubleOrient=2)
+  // Hover single bond -> ghost preview shows Double(Center) (shape=1, doubleOrient=2) & mutes disappearing centerline
   await page.mouse.move(bondGeom.midX, bondGeom.midY);
   const hoverBefore1 = await page.evaluate(() => window.snapdraw.hover());
   assert.equal(hoverBefore1.mode, 'cycle');
@@ -371,6 +392,11 @@ try {
   assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 3, bondGeom.midY + bondGeom.ny * 3), true, 'expected Double(Center) ghost on +3px side');
   assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6, 0), false);
   assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 7.5, bondGeom.midY - bondGeom.ny * 7.5), false);
+  const mutedSingleCenterLuma = await minLumaAt(bondGeom.midX, bondGeom.midY, 0);
+  assert.ok(
+    mutedSingleCenterLuma > fullStrokeLuma + 60 && mutedSingleCenterLuma < 245,
+    `expected disappearing centerline muted (> ${fullStrokeLuma + 60}..245) on Single->Double(Center), got luma=${mutedSingleCenterLuma} (full=${fullStrokeLuma})`,
+  );
 
   // Click 1 -> Double(Center); hover updates to preview Double(Left) (doubleOrient=0)
   await page.mouse.click(bondGeom.midX, bondGeom.midY);
@@ -380,13 +406,18 @@ try {
   assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6), true, 'expected Double(Left) ghost at -6px');
   assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 6, bondGeom.midY + bondGeom.ny * 6), false);
 
-  // Click 2 -> Double(Left); hover updates to preview Double(Right) (doubleOrient=1)
+  // Click 2 -> Double(Left); hover updates to preview Double(Right) (doubleOrient=1) & mutes disappearing -6px left stroke
   await page.mouse.click(bondGeom.midX, bondGeom.midY);
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot().bonds[0])).doubleOrient, 0);
   const hoverBefore3 = await page.evaluate(() => window.snapdraw.hover());
   assert.deepEqual(hoverBefore3.cyclePreview, { order: 2, stereo: 0, doubleOrient: 1, shape: 1 });
   assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 6, bondGeom.midY + bondGeom.ny * 6), true, 'expected Double(Right) ghost at +6px');
   assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6), false);
+  const mutedOldLeftLuma = await minLumaAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6, 1);
+  assert.ok(
+    mutedOldLeftLuma > fullStrokeLuma + 80 && mutedOldLeftLuma < 245,
+    `expected disappearing -6px left stroke muted (> ${fullStrokeLuma + 80}..245) on Double(Left)->Double(Right), got luma=${mutedOldLeftLuma} (full=${fullStrokeLuma})`,
+  );
 
   // Click 3 -> Double(Right); hover updates to preview Triple (order=3, shape=2)
   await page.mouse.click(bondGeom.midX, bondGeom.midY);
@@ -398,13 +429,19 @@ try {
   assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 4.32, bondGeom.midY - bondGeom.ny * 4.32), true, 'expected Triple ghost at -4.32px');
   assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 4.32, bondGeom.midY + bondGeom.ny * 4.32), true, 'expected Triple ghost at +4.32px');
 
-  // Click 4 -> Triple; hover updates to preview Single (order=1, shape=0)
+  // Click 4 -> Triple; hover updates to preview Single (order=1, shape=0) & mutes BOTH disappearing outer triple bars
   await page.mouse.click(bondGeom.midX, bondGeom.midY);
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot().bonds[0])).order, 3);
   const hoverBefore5 = await page.evaluate(() => window.snapdraw.hover());
   assert.deepEqual(hoverBefore5.cyclePreview, { order: 1, stereo: 0, shape: 0 });
   assert.equal(await hasPreviewGreenAt(bondGeom.midX, bondGeom.midY), true, 'expected Single ghost along centerline');
   assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 4.32, bondGeom.midY - bondGeom.ny * 4.32, 0), false);
+  const mutedOuterNegLuma = await minLumaAt(bondGeom.midX - bondGeom.nx * 4.32, bondGeom.midY - bondGeom.ny * 4.32, 0);
+  const mutedOuterPosLuma = await minLumaAt(bondGeom.midX + bondGeom.nx * 4.32, bondGeom.midY + bondGeom.ny * 4.32, 0);
+  assert.ok(
+    mutedOuterNegLuma > fullStrokeLuma + 60 && mutedOuterNegLuma < 245 && mutedOuterPosLuma > fullStrokeLuma + 60 && mutedOuterPosLuma < 245,
+    `expected both outer triple bars muted (> ${fullStrokeLuma + 60}..245) on Triple->Single, got (${mutedOuterNegLuma}, ${mutedOuterPosLuma}) (full=${fullStrokeLuma})`,
+  );
 
   // Click 5 -> Single; hover wraps cleanly back to Double(Center)
   await page.mouse.click(bondGeom.midX, bondGeom.midY);
@@ -451,6 +488,96 @@ try {
   }
   assert.equal(new Set(ringOrients).size, 3, `ring bond must visit all 3 orientations before triple, got ${ringOrients}`);
   assert.notEqual(ringOrients[0], 2, 'ring bond must start on inward Left/Right orientation, not Center');
+
+  // 4d. Non-carbon element tools preview valence H-capped labels and place on blank canvas (Carbon stays no-op)
+  await page.evaluate(() => window.snapdraw.execute('canvas.clear', {}));
+  const countTintedPixels = async (sx, sy, channelFn) =>
+    page.evaluate(({ px, py, kind }) => {
+      const c = document.querySelector('canvas[data-rust-viewport="true"]');
+      const rect = c.getBoundingClientRect();
+      const dpr = c.width / rect.width;
+      const cx = Math.round((px - rect.left) * dpr);
+      const cy = Math.round((py - rect.top) * dpr);
+      const rx = Math.round(28 * dpr);
+      const ry = Math.round(14 * dpr);
+      const d = c.getContext('2d').getImageData(cx - rx, cy - ry, rx * 2, ry * 2).data;
+      let count = 0;
+      let minLuma = 255;
+      for (let i = 0; i < d.length; i += 4) {
+        const [r, g, b] = [d[i], d[i + 1], d[i + 2]];
+        const match = kind === 'red' ? r - g >= 35 && r - b >= 35 : b - r >= 35 && b - g >= 20;
+        if (match) {
+          count++;
+          const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          if (luma < minLuma) minLuma = luma;
+        }
+      }
+      return { count, minLuma: Math.round(minLuma) };
+    }, { px: sx, py: sy, kind: channelFn });
+
+  // Oxygen tool -> previews translucent H2O on blank canvas, click places solid H2O, Undo/Redo works
+  await page.locator('[data-tool="atom-O"]').click();
+  const ox = canvasBox.x + 220;
+  const oy = canvasBox.y + 220;
+  await page.mouse.move(ox, oy);
+  const oHover = await page.evaluate(() => window.snapdraw.hover());
+  assert.equal(oHover.kind, 'atom');
+  assert.equal(oHover.mode, 'blank');
+  assert.equal(oHover.previewLabel, 'H2O');
+  const oPreviewPx = await countTintedPixels(ox, oy, 'red');
+  assert.ok(oPreviewPx.count >= 20, `expected translucent CPK red H2O preview pixels, got ${JSON.stringify(oPreviewPx)}`);
+
+  await page.mouse.click(ox, oy);
+  await page.mouse.move(canvasBox.x + 60, canvasBox.y + 60);
+  const afterO = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterO.atoms.length, 1);
+  assert.equal(afterO.atoms[0].element, 'O');
+  const oSolidPx = await countTintedPixels(ox, oy, 'red');
+  assert.ok(
+    oSolidPx.count >= 20 && oSolidPx.minLuma < oPreviewPx.minLuma - 20,
+    `committed solid H2O must render strictly darker than 0.55-alpha preview: preview=${JSON.stringify(oPreviewPx)} solid=${JSON.stringify(oSolidPx)}`,
+  );
+
+  // Undo removes placed H2O; Redo restores it
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 0);
+  await page.keyboard.press(`${mod}+Shift+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 1);
+
+  // Nitrogen tool -> previews NH3 and places N
+  await page.locator('[data-tool="atom-N"]').click();
+  const nx = canvasBox.x + 310;
+  const ny = canvasBox.y + 220;
+  await page.mouse.move(nx, ny);
+  const nHover = await page.evaluate(() => window.snapdraw.hover());
+  assert.equal(nHover.mode, 'blank');
+  assert.equal(nHover.previewLabel, 'NH3');
+  const nPreviewPx = await countTintedPixels(nx, ny, 'blue');
+  assert.ok(nPreviewPx.count >= 20, `expected translucent CPK blue NH3 preview pixels, got ${JSON.stringify(nPreviewPx)}`);
+  await page.mouse.click(nx, ny);
+  const afterN = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterN.atoms.length, 2);
+  assert.equal(afterN.atoms[1].element, 'N');
+
+  // Carbon tool -> no preview and no placement on empty canvas
+  await page.locator('[data-tool="atom-C"]').click();
+  await page.mouse.move(canvasBox.x + 400, canvasBox.y + 220);
+  const cHover = await page.evaluate(() => window.snapdraw.hover());
+  assert.equal(cHover.mode, 'none');
+  assert.equal(cHover.previewLabel, undefined);
+  await page.mouse.click(canvasBox.x + 400, canvasBox.y + 220);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 2, 'atom-C must not place on empty canvas');
+
+  // Empty-canvas drag in atom-O mode selects enclosed O & N without placing a new atom
+  await page.locator('[data-tool="atom-O"]').click();
+  await page.mouse.move(ox - 55, oy - 45);
+  await page.mouse.down();
+  await page.mouse.move(nx + 55, ny + 45, { steps: 6 });
+  await page.mouse.up();
+  const afterElemDrag = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterElemDrag.atoms.length, 2, 'empty-canvas drag with atom-O must not place an atom');
+  assert.equal(afterElemDrag.selectedAtomIds.length, 2, 'empty-canvas drag with atom-O must box-select enclosed O and N');
+
 
 
   // 5. All standalone header controls are uniform 28x28 Phosphor icon buttons (matching PR #4),

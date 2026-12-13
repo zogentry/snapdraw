@@ -22,7 +22,8 @@ use crate::export::{component_to_mol_block, register_drawer_codecs};
 use crate::help_tour::TourState;
 use crate::render_cache::{
     bond_parts_to_v3_shape, build_render_cache_with_style, estimate_anchored_label_box,
-    estimate_text_box_size, EditorStyleSettings, PlacedAtomLabel, RenderCache,
+    estimate_text_box_size, standalone_element_preview, EditorStyleSettings, PlacedAtomLabel,
+    RenderCache,
 };
 use serde_json::{json, Value};
 use snapdraw_core::codec::CodecRegistry;
@@ -742,6 +743,15 @@ impl DrawerSession {
                     double_orient: orient.map(DoubleOrient::as_u8),
                     shape: bond_parts_to_v3_shape(order, stereo),
                 });
+        let preview_label =
+            if self.hover.mode == HoverMode::Blank && self.hover.kind == HoverKind::Atom {
+                self.hover
+                    .set_element
+                    .as_deref()
+                    .map(|el| standalone_element_preview(el).0)
+            } else {
+                None
+            };
         HoverSummary {
             kind,
             mode,
@@ -749,6 +759,7 @@ impl DrawerSession {
             target_bond_id: self.hover.target_bond_id.map(|id| id.0),
             segment_count: self.hover.segments.len(),
             cycle_preview,
+            preview_label,
         }
     }
 

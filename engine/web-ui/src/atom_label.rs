@@ -1439,6 +1439,71 @@ pub fn compute_styled_bond_strokes(spec: &BondGeometrySpec) -> Vec<ClippedStroke
     }
 }
 
+/// Partition of an existing bond's clipped world-space strokes during a bond-cycle hover preview.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BondCycleStrokePartition {
+    /// Existing strokes that persist at the same position in the upcoming bond style.
+    pub surviving: Vec<ClippedStroke>,
+    /// Existing strokes that will disappear or move in the upcoming bond style (rendered muted).
+    pub disappearing: Vec<ClippedStroke>,
+}
+
+const fn is_line_stroke_bond_shape(shape: u32) -> bool {
+    matches!(shape, 0 | 1 | 2 | 6)
+}
+
+fn strokes_coincide(a: ClippedStroke, b: ClippedStroke) -> bool {
+    const EPS: f64 = 0.75;
+    let same_dir =
+        (a.x1 - b.x1).hypot(a.y1 - b.y1) <= EPS && (a.x2 - b.x2).hypot(a.y2 - b.y2) <= EPS;
+    let rev_dir =
+        (a.x1 - b.x2).hypot(a.y1 - b.y2) <= EPS && (a.x2 - b.x1).hypot(a.y2 - b.y1) <= EPS;
+    same_dir || rev_dir
+}
+
+/// Partition the current bond's strokes into `surviving` vs `disappearing` relative to the
+/// upcoming `next_shape` and `next_orient` in a bond-order/stereo cycle preview.
+///
+/// Only line-stroke shapes (`Single=0`, `Double=1`, `Triple=2`, `Crossed=6`) produce world
+/// strokes here; non-line stereo shapes (`Wedge=3`, `Hashed=4`, `Wavy=5`) return empty vectors
+/// and are muted as a whole when transitioning to a different shape.
+#[must_use]
+pub fn partition_bond_cycle_strokes(
+    current: &BondGeometrySpec,
+    next_shape: u32,
+    next_orient: u32,
+) -> BondCycleStrokePartition {
+    if !is_line_stroke_bond_shape(current.shape) {
+        return BondCycleStrokePartition::default();
+    }
+    let cur_strokes = compute_styled_bond_strokes(current);
+    if !is_line_stroke_bond_shape(next_shape) {
+        return BondCycleStrokePartition {
+            surviving: Vec::new(),
+            disappearing: cur_strokes,
+        };
+    }
+    let next_spec = BondGeometrySpec {
+        shape: next_shape,
+        orient: next_orient,
+        ..*current
+    };
+    let next_strokes = compute_styled_bond_strokes(&next_spec);
+    let mut surviving = Vec::with_capacity(cur_strokes.len());
+    let mut disappearing = Vec::with_capacity(cur_strokes.len());
+    for stroke in cur_strokes {
+        if next_strokes.iter().any(|&ns| strokes_coincide(stroke, ns)) {
+            surviving.push(stroke);
+        } else {
+            disappearing.push(stroke);
+        }
+    }
+    BondCycleStrokePartition {
+        surviving,
+        disappearing,
+    }
+}
+
 /// Compute clipped endpoints `(cx1, cy1, cx2, cy2)` for wedge/hashed/wavy bonds taking
 /// the wide-end half-width into account so diagonal corners never poke inside label glyphs.
 #[must_use]
@@ -1579,6 +1644,10 @@ fn build_placement_candidates(
     let (iso_opt, core_body) = split_leading_isotope(core_no_chg);
     let is_single_element = core_body == elem && charge == 0 && core_no_chg == base_text;
     let can_anchor_right = !is_single_element && !(core_body == elem && iso_opt.is_some());
+    let prefers_right_anchor = can_anchor_right
+        && !elem.is_empty()
+        && !core_body.starts_with(elem)
+        && core_body.ends_with(elem);
     let stack_pair = extract_vertical_stack_parts(base_text, elem);
 
     let mut specs = Vec::with_capacity(14);
@@ -1587,7 +1656,7 @@ fn build_placement_candidates(
         anchor_right: false,
         dx: 0.0,
         dy: 0.0,
-        base_bias: 0.0,
+        base_bias: if prefers_right_anchor { 5.0 } else { 0.0 },
         is_displaced: false,
         stack_dir: 0,
         _marker: std::marker::PhantomData,
@@ -1598,7 +1667,7 @@ fn build_placement_candidates(
             anchor_right: true,
             dx: 0.0,
             dy: 0.0,
-            base_bias: 5.0,
+            base_bias: if prefers_right_anchor { 0.0 } else { 5.0 },
             is_displaced: false,
             stack_dir: 0,
             _marker: std::marker::PhantomData,
@@ -2925,5 +2994,130 @@ mod placement_tests {
             carbocation.y < 200.0,
             "carbocation badge should sit above bonds: {carbocation:?}"
         );
+    }
+
+    #[test]
+    fn bond_cycle_stroke_partition_marks_disappearing_vs_surviving_strokes() {
+        let base = |shape: u32, orient: u32| BondGeometrySpec {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 40.0,
+            y2: 0.0,
+            shape,
+            orient,
+            ends: 3,
+            spacing: 6.0,
+            shortening: 0.16,
+            r1: [0.0; 4],
+            r2: [0.0; 4],
+        };
+
+        // Single (center y=0) -> Double(Center) (y=+-3): center disappears.
+        let s_to_dc = partition_bond_cycle_strokes(&base(0, 2), 1, 2);
+        assert!(s_to_dc.surviving.is_empty());
+        assert_eq!(s_to_dc.disappearing.len(), 1);
+        assert!((s_to_dc.disappearing[0].y1).abs() < 1e-6);
+
+        // Single (center y=0) -> Double(Left) (y=0, y=-6): center survives, nothing disappears.
+        let s_to_dl = partition_bond_cycle_strokes(&base(0, 2), 1, 0);
+        assert_eq!(s_to_dl.surviving.len(), 1);
+        assert!(s_to_dl.disappearing.is_empty());
+
+        // Double(Center) (y=+-3) -> Double(Left) (y=0, y=-6): both +-3 strokes disappear.
+        let dc_to_dl = partition_bond_cycle_strokes(&base(1, 2), 1, 0);
+        assert!(dc_to_dl.surviving.is_empty());
+        assert_eq!(dc_to_dl.disappearing.len(), 2);
+
+        // Double(Left) (y=0, y=-6) -> Double(Right) (y=0, y=+6): center survives, y=-6 disappears.
+        let dl_to_dr = partition_bond_cycle_strokes(&base(1, 0), 1, 1);
+        assert_eq!(dl_to_dr.surviving.len(), 1);
+        assert!((dl_to_dr.surviving[0].y1).abs() < 1e-6);
+        assert_eq!(dl_to_dr.disappearing.len(), 1);
+        assert!((dl_to_dr.disappearing[0].y1 + 6.0).abs() < 1e-6);
+
+        // Double(Right) (y=0, y=+6) -> Triple (y=0, y=+-4.32): center survives, y=+6 disappears.
+        let dr_to_t = partition_bond_cycle_strokes(&base(1, 1), 2, 2);
+        assert_eq!(dr_to_t.surviving.len(), 1);
+        assert!((dr_to_t.surviving[0].y1).abs() < 1e-6);
+        assert_eq!(dr_to_t.disappearing.len(), 1);
+        assert!((dr_to_t.disappearing[0].y1 - 6.0).abs() < 1e-6);
+
+        // Double(Right) -> Double(Center): both center and y=+6 disappear.
+        let dr_to_dc = partition_bond_cycle_strokes(&base(1, 1), 1, 2);
+        assert!(dr_to_dc.surviving.is_empty());
+        assert_eq!(dr_to_dc.disappearing.len(), 2);
+
+        // Triple (y=0, y=+-4.32) -> Single (y=0): center survives, both outer bars disappear.
+        let t_to_s = partition_bond_cycle_strokes(&base(2, 2), 0, 2);
+        assert_eq!(t_to_s.surviving.len(), 1);
+        assert!((t_to_s.surviving[0].y1).abs() < 1e-6);
+        assert_eq!(t_to_s.disappearing.len(), 2);
+        assert!(t_to_s
+            .disappearing
+            .iter()
+            .all(|s| (s.y1.abs() - 6.0 * TRIPLE_BOND_SPACING_RATIO).abs() < 1e-6));
+
+        // Single -> Wedge (shape 3): center disappears.
+        let s_to_w = partition_bond_cycle_strokes(&base(0, 2), 3, 2);
+        assert!(s_to_w.surviving.is_empty());
+        assert_eq!(s_to_w.disappearing.len(), 1);
+
+        // Crossed (shape 6) -> Triple (shape 2): both diagonals disappear.
+        let x_to_t = partition_bond_cycle_strokes(&base(6, 2), 2, 2);
+        assert!(x_to_t.surviving.is_empty());
+        assert_eq!(x_to_t.disappearing.len(), 2);
+
+        // Label-clipped endpoints preserve exact surviving/disappearing classification.
+        let mut clipped = base(2, 2);
+        clipped.r2 = [-8.0, -7.0, 8.0, 7.0];
+        let clipped_t_to_s = partition_bond_cycle_strokes(&clipped, 0, 2);
+        assert_eq!(clipped_t_to_s.surviving.len(), 1);
+        assert_eq!(clipped_t_to_s.disappearing.len(), 2);
+        assert!(clipped_t_to_s.surviving[0].x2 < 35.0);
+    }
+
+    #[test]
+    fn standalone_h_first_hydrides_center_heavy_atom_via_right_anchor() {
+        for (el, text) in [("O", "H2O"), ("S", "H2S"), ("Cl", "HCl"), ("F", "HF")] {
+            let pl = solve_atom_label_placement(
+                100.0,
+                100.0,
+                text,
+                el,
+                0,
+                &[],
+                &[],
+                &[],
+                FONT_H * 0.68,
+                FONT_H,
+            );
+            assert_eq!(pl.text, text);
+            assert!(
+                pl.anchor_right,
+                "standalone {text} must anchor_right so {el} centers on atom position"
+            );
+            assert_eq!((pl.dx, pl.dy), (0.0, 0.0));
+        }
+
+        for (el, text) in [("N", "NH3"), ("P", "PH3"), ("H", "H2"), ("B", "BH3")] {
+            let pl = solve_atom_label_placement(
+                100.0,
+                100.0,
+                text,
+                el,
+                0,
+                &[],
+                &[],
+                &[],
+                FONT_H * 0.68,
+                FONT_H,
+            );
+            assert_eq!(pl.text, text);
+            assert!(
+                !pl.anchor_right,
+                "standalone {text} must stay left-anchored"
+            );
+            assert_eq!((pl.dx, pl.dy), (0.0, 0.0));
+        }
     }
 }

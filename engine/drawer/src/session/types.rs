@@ -169,6 +169,8 @@ pub struct HoverSummary {
     pub segment_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_preview: Option<CyclePreviewSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_label: Option<String>,
 }
 
 /// Connected-component chemical telemetry exposed to the host ELN notebook so it

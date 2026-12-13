@@ -122,6 +122,55 @@ pub const fn bond_to_v3_shape(bond: &BondEdge) -> u32 {
     bond_parts_to_v3_shape(bond.order, bond.stereo)
 }
 
+/// Whether a standalone (0-neighbor) hydride of `element` is conventionally written
+/// H-first (`H2O`, `H2S`, `HF`, `HCl`, `HBr`, `HI`, `H2Se`, `H2Te`).
+#[must_use]
+pub fn is_h_first_standalone_element(element: &str) -> bool {
+    matches!(element, "O" | "S" | "Se" | "Te" | "F" | "Cl" | "Br" | "I")
+}
+
+fn format_element_hydride(
+    element: &str,
+    h_count: u32,
+    iso: Option<u32>,
+    neighbor_count: usize,
+) -> String {
+    if neighbor_count == 0 && h_count > 0 && iso.is_none() {
+        if element == "H" {
+            return format!("H{}", h_count + 1);
+        }
+        if is_h_first_standalone_element(element) {
+            return if h_count == 1 {
+                format!("H{element}")
+            } else {
+                format!("H{h_count}{element}")
+            };
+        }
+    }
+    let mut out = String::new();
+    if let Some(m) = iso {
+        let _ = write!(out, "{m}");
+    }
+    out.push_str(element);
+    if h_count == 1 {
+        out.push('H');
+    } else if h_count > 1 {
+        let _ = write!(out, "H{h_count}");
+    }
+    out
+}
+
+/// Format the valence H-capped label and right-anchor preference for a standalone
+/// neutral element placed on empty canvas (e.g. `"O"` -> `("H2O", true)`,
+/// `"N"` -> `("NH3", false)`, `"Cl"` -> `("HCl", true)`, `"H"` -> `("H2", false)`).
+#[must_use]
+pub fn standalone_element_preview(element: &str) -> (String, bool) {
+    let h_count = implicit_hydrogens(element, 0, 0);
+    let text = format_element_hydride(element, h_count, None, 0);
+    let anchor_right = h_count > 0 && is_h_first_standalone_element(element);
+    (text, anchor_right)
+}
+
 /// Compute base chemical label text before orientation/clash placement.
 #[must_use]
 pub fn base_atom_label_text(
@@ -150,17 +199,12 @@ pub fn base_atom_label_text(
         return None;
     }
     let h_count = implicit_hydrogens(&atom.element, bond_order_sum, atom.charge);
-    let mut out = String::new();
-    if let Some(m) = iso {
-        let _ = write!(out, "{m}");
-    }
-    out.push_str(&atom.element);
-    if h_count == 1 {
-        out.push('H');
-    } else if h_count > 1 {
-        let _ = write!(out, "H{h_count}");
-    }
-    Some(out)
+    Some(format_element_hydride(
+        &atom.element,
+        h_count,
+        iso,
+        neighbor_count,
+    ))
 }
 
 /// Pure-Rust fallback anchored clearance box `[min_x, min_y, max_x, max_y]` relative to `(0, 0)`.
@@ -1248,6 +1292,43 @@ mod tests {
 
         let iso_h2 = make_atom(5, 0.0, 0.0, "H", None, 0, Some(2));
         assert_eq!(base_atom_label_text(&iso_h2, 1, 1).as_deref(), Some("2H"));
+
+        // Standalone 0-neighbor valence H-capped formulas match IUPAC/ChemDraw notation.
+        for (el, expected, expected_anchor_right) in [
+            ("O", "H2O", true),
+            ("S", "H2S", true),
+            ("F", "HF", true),
+            ("Cl", "HCl", true),
+            ("Br", "HBr", true),
+            ("I", "HI", true),
+            ("H", "H2", false),
+            ("N", "NH3", false),
+            ("P", "PH3", false),
+            ("B", "BH3", false),
+            ("Si", "SiH4", false),
+            ("He", "He", false),
+        ] {
+            let atom = make_atom(10, 0.0, 0.0, el, None, 0, None);
+            assert_eq!(
+                base_atom_label_text(&atom, 0, 0).as_deref(),
+                Some(expected),
+                "standalone {el}"
+            );
+            assert_eq!(
+                standalone_element_preview(el),
+                (expected.to_owned(), expected_anchor_right),
+                "preview for {el}"
+            );
+        }
+
+        // Bonded heteroatoms keep attachment-first form ("OH", "SH", "Cl") for side placement.
+        let bonded_o = make_atom(11, 0.0, 0.0, "O", None, 0, None);
+        assert_eq!(base_atom_label_text(&bonded_o, 1, 1).as_deref(), Some("OH"));
+        let bonded_cl = make_atom(12, 0.0, 0.0, "Cl", None, 0, None);
+        assert_eq!(
+            base_atom_label_text(&bonded_cl, 1, 1).as_deref(),
+            Some("Cl")
+        );
     }
 
     #[test]

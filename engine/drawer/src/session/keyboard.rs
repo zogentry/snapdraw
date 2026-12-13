@@ -48,6 +48,9 @@ impl DrawerSession {
         }
         if let Some(tool) = tool_shortcut_for(&lower, self.selected_atom_ids.is_empty()) {
             let _ = self.set_tool(tool);
+            if let Some(p) = self.last_pointer_world {
+                self.hover = self.compute_hover_at(p.x, p.y);
+            }
             return false;
         }
         if let Some(el) = element_hotkey_for(&lower) {
@@ -55,6 +58,9 @@ impl DrawerSession {
                 let _ = self.apply_atom_label(aid, el);
             } else {
                 let _ = self.set_tool(&format!("atom-{el}"));
+                if let Some(p) = self.last_pointer_world {
+                    self.hover = self.compute_hover_at(p.x, p.y);
+                }
             }
             return false;
         }
