@@ -586,8 +586,15 @@ impl DomShell {
             &"center".into(),
             &js_point((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)?,
         )?;
-        let can_transform = selected_atoms.len() >= 2
-            || (selected_atoms.len() == 1 && session.custom_pivot.is_some());
+        let plan = session.active_transform_plan();
+        if let Some(ref p) = plan {
+            Reflect::set(
+                &bounds_obj,
+                &"pivot".into(),
+                &js_point(p.pivot.x, p.pivot.y)?,
+            )?;
+        }
+        let can_transform = plan.is_some();
         let bounds: SelectionBounds = JsValue::from(bounds_obj).unchecked_into();
         self.transform_toolbar.update(
             session.selection_version,

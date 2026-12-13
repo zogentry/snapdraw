@@ -580,6 +580,10 @@ impl DrawerSession {
             self.handle_select_text_down(text_id, wx, wy, shift, ctrl_or_meta);
             return true;
         }
+        if let Some(bond) = hit_bond(&self.scene, wx, wy).cloned() {
+            self.handle_select_bond_down(bond.a, bond.b, wx, wy, shift, ctrl_or_meta);
+            return true;
+        }
         if is_select_tool || shift {
             self.interaction = if self.uses_lasso_selection() {
                 InteractionState::Lasso {
@@ -615,6 +619,47 @@ impl DrawerSession {
             self.selected_text_ids.clear();
             self.custom_pivot = None;
             self.selected_atom_ids.insert(atom_id);
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+        self.begin_selection_drag(wx, wy);
+    }
+
+    fn handle_select_bond_down(
+        &mut self,
+        a: AtomId,
+        b: AtomId,
+        wx: f64,
+        wy: f64,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        if ctrl_or_meta {
+            if self.selected_atom_ids.contains(&a) && self.selected_atom_ids.contains(&b) {
+                self.selected_atom_ids.remove(&a);
+                self.selected_atom_ids.remove(&b);
+            } else {
+                self.selected_atom_ids.insert(a);
+                self.selected_atom_ids.insert(b);
+            }
+            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+                self.custom_pivot = None;
+            }
+            self.selection_version = self.selection_version.wrapping_add(1);
+            return;
+        }
+        if shift {
+            self.handle_modifier_atom_click(a, true, false);
+            if self.selected_atom_ids.contains(&a) {
+                self.begin_selection_drag(wx, wy);
+            }
+            return;
+        }
+        if !(self.selected_atom_ids.contains(&a) && self.selected_atom_ids.contains(&b)) {
+            self.selected_atom_ids.clear();
+            self.selected_text_ids.clear();
+            self.custom_pivot = None;
+            self.selected_atom_ids.insert(a);
+            self.selected_atom_ids.insert(b);
             self.selection_version = self.selection_version.wrapping_add(1);
         }
         self.begin_selection_drag(wx, wy);
