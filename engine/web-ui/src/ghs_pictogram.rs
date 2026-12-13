@@ -272,7 +272,7 @@ impl GhsPictogramView {
         if let Some(spec) = find_ghs_spec(code) {
             let inner = spec.inner_svg;
             self.node.set_inner_html(&format!(
-                r##"<svg width="{size}" height="{size}" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><polygon points="50,2 98,50 50,98 2,50" fill="white" stroke="#c41e3a" stroke-width="4"/><g transform="translate(20, 20) scale(0.6)">{inner}</g></svg>"##
+                r##"<svg width="{size}" height="{size}" viewBox="0 0 100 100" style="pointer-events:none;display:block;" xmlns="http://www.w3.org/2000/svg"><polygon points="50,2 98,50 50,98 2,50" fill="white" stroke="#c41e3a" stroke-width="4"/><g transform="translate(20, 20) scale(0.6)">{inner}</g></svg>"##
             ));
         } else {
             self.node.set_inner_html("");

@@ -677,7 +677,6 @@ impl DomShell {
             let tip = ghs_tooltip(&code, &h_codes);
             let wrap = self.doc.create_element("span")?;
             wrap.set_attribute("data-ghs-code", &code)?;
-            wrap.set_attribute("title", &tip)?;
             wrap.set_attribute("aria-label", &tip)?;
             wrap.set_attribute(
                 "style",
@@ -712,6 +711,17 @@ impl DomShell {
             )?);
             self.molecular_info_ghs.append_child(&wrap)?;
         }
+        let tip_el_box_leave = self.molecular_info_ghs_tooltip.clone();
+        self.molecular_info_ghs_listeners.push(Listener::attach(
+            self.molecular_info_ghs.as_ref(),
+            "mouseleave",
+            move |_: Event| {
+                if let Ok(el) = tip_el_box_leave.clone().dyn_into::<HtmlElement>() {
+                    let _ = el.style().set_property("display", "none");
+                }
+                Ok(())
+            },
+        )?);
         Ok(())
     }
 

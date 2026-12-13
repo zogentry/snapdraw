@@ -463,9 +463,11 @@ fn mount_molecular_info(
     )?;
     let molecular_info_ghs_tooltip = doc.create_element("div")?;
     molecular_info_ghs_tooltip.set_attribute("data-testid", "molecular-info-ghs-tooltip")?;
+    molecular_info_ghs_tooltip
+        .set_class_name("bg-surface border border-default rounded-[5px] shadow-lg");
     molecular_info_ghs_tooltip.set_attribute(
         "style",
-        "display:none;margin-top:4px;font-size:11px;font-style:italic;color:var(--accent-warning,#d97706);max-width:220px;white-space:normal;line-height:1.3;",
+        "display:none;position:absolute;top:calc(100% + 6px);right:0;z-index:40;pointer-events:none;padding:6px 8px;width:max-content;max-width:230px;font-size:11px;font-style:italic;color:var(--accent-warning,#d97706);white-space:normal;line-height:1.35;",
     )?;
     if let Ok(Some(info_panel)) =
         stage_mount.query_selector("[data-testid=\"molecular-info-overlay\"]")

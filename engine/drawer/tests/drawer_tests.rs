@@ -3593,3 +3593,116 @@ fn pendant_substituent_transforms_and_selected_bond_drag_preserve_context() {
     assert!((a1_after.x - (a1.x + 25.0)).abs() < 1e-6);
     assert!((a1_after.y - (a1.y + 15.0)).abs() < 1e-6);
 }
+
+#[test]
+fn hover_delete_removes_hovered_atom_bond_or_text_and_respects_selection() {
+    let mut sess = DrawerSession::default();
+    sess.import_text_auto("CCCC", None, true).unwrap();
+    sess.clear_selection();
+
+    // 1. Hover terminal atom with empty selection + Delete -> removes atom; Undo restores
+    let initial_atoms = sess.scene.atoms.len();
+    let initial_bonds = sess.scene.bonds.len();
+    assert_eq!(initial_atoms, 4);
+    assert_eq!(initial_bonds, 3);
+    let term_pos = sess.scene.atoms[0].pos();
+    sess.handle_pointer(
+        PointerKind::Move,
+        term_pos.x,
+        term_pos.y,
+        term_pos.x,
+        term_pos.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.handle_key_down("Delete", false, false, false));
+    assert_eq!(sess.scene.atoms.len(), 3);
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.scene.bonds.len(), 3);
+
+    // 2. Hover middle bond with empty selection + Backspace -> splits into 2 fragments; Undo restores
+    let mid_bond = &sess.scene.bonds[1];
+    let a1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == mid_bond.a)
+        .unwrap()
+        .pos();
+    let a2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == mid_bond.b)
+        .unwrap()
+        .pos();
+    let bx = 0.5 * (a1.x + a2.x);
+    let by = 0.5 * (a1.y + a2.y);
+    sess.handle_pointer(PointerKind::Move, bx, by, bx, by, 0, false, false);
+    assert!(sess.handle_key_down("Backspace", false, false, false));
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.scene.bonds.len(), 2);
+    let unique_mols: std::collections::HashSet<_> = sess
+        .scene
+        .atoms
+        .iter()
+        .map(|a| a.molecule_id.clone())
+        .collect();
+    assert_eq!(
+        unique_mols.len(),
+        2,
+        "deleting middle bond splits into 2 molecules"
+    );
+    assert!(sess.undo());
+    assert_eq!(sess.scene.bonds.len(), 3);
+
+    // 3. Hover a text label with empty selection + Delete -> removes text; Undo restores
+    let text_id = sess
+        .commit_new_text(400.0, 220.0, "Et3N", None, None, None)
+        .unwrap();
+    sess.clear_selection();
+    sess.handle_pointer(
+        PointerKind::Move,
+        400.0,
+        220.0,
+        400.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.handle_key_down("Delete", false, false, false));
+    assert!(
+        !sess.scene.texts.iter().any(|t| t.id == text_id),
+        "hovered text label should be deleted"
+    );
+    assert!(sess.undo());
+    assert!(sess.scene.texts.iter().any(|t| t.id == text_id));
+
+    // 4. Non-empty selection prioritizes selected atoms over hovered atom
+    let sel_id = sess.scene.atoms[0].id;
+    let hovered_id = sess.scene.atoms[3].id;
+    let hov_pos = sess.scene.atoms[3].pos();
+    sess.select_atoms(&[sel_id]);
+    sess.handle_pointer(
+        PointerKind::Move,
+        hov_pos.x,
+        hov_pos.y,
+        hov_pos.x,
+        hov_pos.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.handle_key_down("Delete", false, false, false));
+    assert!(
+        !sess.scene.atoms.iter().any(|a| a.id == sel_id),
+        "selected atom should be deleted"
+    );
+    assert!(
+        sess.scene.atoms.iter().any(|a| a.id == hovered_id),
+        "hovered atom must remain untouched when selection is active"
+    );
+}
