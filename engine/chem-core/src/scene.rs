@@ -2,8 +2,10 @@
 //! planners, transforms, larger-fragment split/merge ownership, formula/MW/exact-mass
 //! calculation, and atomic undo/redo history.
 
-use crate::abbreviations::expand_label_composition;
-use crate::elements::{element_by_symbol, implicit_hydrogens, ELECTRON_MASS};
+use crate::abbreviations::{condensed_attachment_max_valence, expand_label_composition};
+use crate::elements::{
+    effective_max_valence, element_by_symbol, implicit_hydrogens, ELECTRON_MASS,
+};
 use crate::model::{
     AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, MoleculeId, Point,
     SceneSnapshot,
@@ -1677,6 +1679,43 @@ pub fn compute_scene_component_properties(
             Some((first.molecule_id.clone(), comp, props))
         })
         .collect()
+}
+
+/// Validate all atoms in `scene` against effective valence limits, returning hypervalent
+/// [`AtomId`] values sorted in ascending order.
+#[must_use]
+pub fn validate_scene_valences(scene: &SceneSnapshot) -> Vec<AtomId> {
+    let mut bond_order_sum: HashMap<AtomId, i32> = HashMap::with_capacity(scene.atoms.len());
+    for bond in &scene.bonds {
+        let order = i32::from(bond.order.as_u8());
+        if order <= 0 {
+            continue;
+        }
+        *bond_order_sum.entry(bond.a).or_insert(0) += order;
+        *bond_order_sum.entry(bond.b).or_insert(0) += order;
+    }
+
+    let mut invalid = Vec::new();
+    for atom in &scene.atoms {
+        let max_allowed = match atom
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(lbl) => condensed_attachment_max_valence(lbl, atom.charge),
+            None => effective_max_valence(&atom.element, atom.charge),
+        };
+        let Some(max_allowed) = max_allowed else {
+            continue;
+        };
+        let sum = bond_order_sum.get(&atom.id).copied().unwrap_or(0);
+        if sum > max_allowed {
+            invalid.push(atom.id);
+        }
+    }
+    invalid.sort();
+    invalid
 }
 
 // ---------- Atomic Undo / Redo History ----------

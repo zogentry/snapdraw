@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use snapdraw_core::elements::implicit_hydrogens;
 use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondOrder, BondStereo, SceneSnapshot};
-use snapdraw_core::scene::shortest_cycle_centroid;
+use snapdraw_core::scene::{shortest_cycle_centroid, validate_scene_valences};
 pub use snapdraw_web_ui::atom_label::estimate_label_width;
 use snapdraw_web_ui::atom_label::{
     bond_endpoint_clip_rect, estimate_anchored_label_box as shared_estimate_anchored_label_box,
@@ -14,7 +14,7 @@ use snapdraw_web_ui::atom_label::{
     AtomLabelPlacement, BondObstacle, ChargePlacementQuery, PlacementQuery, LABEL_PAD_X,
     LABEL_PAD_Y, TRIPLE_BOND_SPACING_RATIO,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// Exact SnapDraw `Theme.ts` constants for canvas rendering.
@@ -96,6 +96,7 @@ pub struct RenderCache {
     pub bond_labels: Vec<u32>,
     pub bond_ends: Vec<u32>,
     pub bond_clips: Vec<f64>,
+    pub invalid_valence_atoms: HashSet<AtomId>,
 }
 
 /// Convert a [`BondEdge`] to its SnapDraw v3 / `snapchem-bond-geometry` shape code:
@@ -900,6 +901,8 @@ pub fn build_render_cache_with_text(
         bond_clips.extend_from_slice(&r2);
     }
 
+    let invalid_valence_atoms = validate_scene_valences(scene).into_iter().collect();
+
     RenderCache {
         revision,
         adj,
@@ -913,6 +916,7 @@ pub fn build_render_cache_with_text(
         bond_labels,
         bond_ends,
         bond_clips,
+        invalid_valence_atoms,
     }
 }
 

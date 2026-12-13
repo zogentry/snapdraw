@@ -1,7 +1,9 @@
 //! Functional group abbreviations (`abbreviations.json`), label autocomplete
 //! suggestions, element derivation, and condensed-label graph expansion.
 
-use crate::elements::{element_by_symbol, implicit_hydrogens, is_element_symbol, ELEMENTS};
+use crate::elements::{
+    effective_max_valence, element_by_symbol, implicit_hydrogens, is_element_symbol, ELEMENTS,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -1182,6 +1184,51 @@ fn materialize_part(
     }
 }
 
+fn build_condensed_graph(trimmed: &str, joined: bool) -> Option<(FragmentGraph, usize)> {
+    let parts = parse_condensed_parts(trimmed, joined)?;
+    let mut graph = FragmentGraph::default();
+    let mut remaining_atoms = 999usize;
+    let mut previous: Option<usize> = None;
+    let mut first_root: Option<usize> = None;
+    for part in &parts {
+        let mut root = previous;
+        for _ in 0..part.count {
+            let attach = root.map(|r| (r, i32::from(part.bond_order) * 2));
+            let next = materialize_part(part, attach, &mut graph, &mut remaining_atoms)?;
+            first_root.get_or_insert(next);
+            if previous.is_none() || part.count == 1 {
+                root = Some(next);
+            }
+        }
+        previous = root;
+    }
+    Some((graph, first_root?))
+}
+
+/// Resolve the maximum external covalent bond order sum allowed at the attachment point of an atom label
+/// (element symbol, functional-group abbreviation, or composite/condensed formula such as `OMe`/`NMe2`/`NH2`).
+/// Returns `None` for custom non-chemical labels (e.g. `"R"`, `"R*"`, `"PG"`) or elements without valences.
+#[must_use]
+pub fn condensed_attachment_max_valence(label: &str, atom_charge: i32) -> Option<i32> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_element_symbol(trimmed) {
+        return effective_max_valence(trimmed, atom_charge);
+    }
+    if abbreviation_by_symbol(trimmed).is_some() {
+        return Some(1_i32.saturating_add(atom_charge));
+    }
+    let (graph, root_idx) = build_condensed_graph(trimmed, true)?;
+    let root = graph.atoms.get(root_idx)?;
+    let total_charge = root.charge.saturating_add(atom_charge);
+    let max_v = effective_max_valence(root.element, total_charge)?;
+    let internal_bonds = (root.bond_sum_times_2 + 1) / 2;
+    let exp_h = i32::try_from(root.explicit_h).unwrap_or(i32::MAX);
+    Some(max_v.saturating_sub(internal_bonds).saturating_sub(exp_h))
+}
+
 /// Expand a vertex label (element, abbreviation, composite, or condensed formula)
 /// into its constituent element counts (including implicit/explicit hydrogens) and net charge.
 ///
@@ -1212,27 +1259,12 @@ pub fn expand_label_composition(
         });
     }
 
-    let mut graph = FragmentGraph::default();
-    let root_idx = if let Some(abbr) = abbreviation_by_symbol(trimmed) {
-        graph.merge_smiles(abbr.smiles, None)?
+    let (mut graph, root_idx) = if let Some(abbr) = abbreviation_by_symbol(trimmed) {
+        let mut g = FragmentGraph::default();
+        let root_idx = g.merge_smiles(abbr.smiles, None)?;
+        (g, root_idx)
     } else {
-        let parts = parse_condensed_parts(trimmed, external_bond_order_sum > 0)?;
-        let mut remaining_atoms = 999usize;
-        let mut previous: Option<usize> = None;
-        let mut first_root: Option<usize> = None;
-        for part in &parts {
-            let mut root = previous;
-            for _ in 0..part.count {
-                let attach = root.map(|r| (r, i32::from(part.bond_order) * 2));
-                let next = materialize_part(part, attach, &mut graph, &mut remaining_atoms)?;
-                first_root.get_or_insert(next);
-                if previous.is_none() || part.count == 1 {
-                    root = Some(next);
-                }
-            }
-            previous = root;
-        }
-        first_root?
+        build_condensed_graph(trimmed, external_bond_order_sum > 0)?
     };
 
     if let Some(root) = graph.atoms.get_mut(root_idx) {
