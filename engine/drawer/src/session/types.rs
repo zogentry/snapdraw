@@ -252,12 +252,23 @@ impl CameraState {
     }
 }
 
-/// Drag-grow state for extending alkyl chains or orienting rings.
+/// What geometry a drag-grow gesture produces once pointer movement crosses threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragGrowKind {
+    /// Dragging out of a vertex grows a 1..=24 bond zig-zag chain.
+    Chain,
+    /// Dragging off an edge fuses a ring (`dynamic_sides` scales 3..=8 by drag distance).
+    Ring {
+        sides: u8,
+        aromatic: bool,
+        dynamic_sides: bool,
+    },
+}
+
+/// Drag-grow state for extending alkyl chains out of a vertex or fusing rings off an edge.
 #[derive(Debug, Clone)]
 pub struct DragGrowState {
-    pub is_ring: bool,
-    pub sides: u8,
-    pub aromatic: bool,
+    pub kind: DragGrowKind,
     pub start_x: f64,
     pub start_y: f64,
     pub anchor_atom_id: Option<AtomId>,
@@ -331,6 +342,9 @@ pub enum InteractionState {
     Panning {
         start_screen: Point,
     },
+    PendingEmptyCanvasDrag {
+        start: Point,
+    },
     Marquee {
         rect: [f64; 4],
     },
@@ -394,6 +408,7 @@ impl InteractionState {
         match self {
             Self::Idle => "idle",
             Self::Panning { .. } => "panning",
+            Self::PendingEmptyCanvasDrag { .. } => "pending-empty-drag",
             Self::Marquee { .. } => "marquee",
             Self::Lasso { .. } => "lasso",
             Self::DragGrow(_) => "drag-grow",

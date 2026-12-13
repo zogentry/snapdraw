@@ -63,7 +63,18 @@ mod web_app {
                 }
             }
         }
-        let _ = Url::revoke_object_url(&url);
+        if let Some(win) = web_sys::window() {
+            let revoke = Closure::once(move || {
+                let _ = Url::revoke_object_url(&url);
+            });
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                revoke.as_ref().unchecked_ref(),
+                10_000,
+            );
+            revoke.forget();
+        } else {
+            let _ = Url::revoke_object_url(&url);
+        }
     }
 
     fn normalize_theme_mode(raw: &str) -> &str {
@@ -214,8 +225,8 @@ mod web_app {
             let cb = Closure::wrap(Box::new(move |id: String| {
                 if let Some(scene) = build_example_scene(&id) {
                     sup.set(true);
-                    d.load_scene(scene, false, true);
-                    d.zoom_to_fit();
+                    d.load_scene(scene, true, true);
+                    d.zoom_to_fit_max(1.0);
                     d.render_now();
                     sup.set(false);
                     ex_sel.set_value(&id);
@@ -407,8 +418,8 @@ mod web_app {
                 drawer.render_now();
             }
         } else if let Some(caffeine) = build_example_scene("caffeine") {
-            drawer.load_scene(caffeine, false, false);
-            drawer.zoom_to_fit();
+            drawer.load_scene(caffeine, true, false);
+            drawer.zoom_to_fit_max(1.0);
             drawer.render_now();
             examples_select.set_value("caffeine");
         }
@@ -447,8 +458,8 @@ mod web_app {
                 let val = sel.value();
                 if let Some(scene) = build_example_scene(&val) {
                     sup.set(true);
-                    d.load_scene(scene, false, true);
-                    d.zoom_to_fit();
+                    d.load_scene(scene, true, true);
+                    d.zoom_to_fit_max(1.0);
                     d.render_now();
                     sup.set(false);
                     if val == "blank" {
@@ -459,6 +470,7 @@ mod web_app {
                         let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
                     }
                 }
+                let _ = sel.blur();
             }) as Box<dyn FnMut(Event)>);
             examples_select
                 .add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
@@ -531,6 +543,7 @@ mod web_app {
                         let _ = ls.set_item(THEME_STORAGE_KEY, &mode);
                     }
                 }
+                let _ = sel.blur();
             }) as Box<dyn FnMut(Event)>);
             theme_select.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
             cb.forget();

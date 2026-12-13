@@ -49,11 +49,47 @@ try {
     }
   });
 
-  // 1. Default boot loads built-in Caffeine example cleanly
+  // 1. Default boot loads built-in Caffeine example cleanly at 100% zoom (NOT 200%)
   await page.goto(`${origin}/index.html`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
   const defaultSnap = await page.evaluate(() => window.snapdraw.snapshot());
   assert.ok(defaultSnap.atoms.length >= 10, `expected default caffeine example atoms, got ${defaultSnap.atoms.length}`);
+  const bootZoom = await page.getByTestId('zoom-readout').innerText();
+  assert.equal(bootZoom.trim(), '100%', `expected default boot zoom to be 100%, got ${bootZoom}`);
+
+  // 1b. Fragment-row Export popover stays within viewport bounds, gives feedback, and saves real PNG
+  const exportBtn = page.locator('[data-testid^="canvas-item-row-"] button[title="Export molecule"]').first();
+  await exportBtn.click();
+  const exportDropdown = page.getByTestId('export-menu-dropdown');
+  await exportDropdown.waitFor({ state: 'visible', timeout: 5000 });
+  const ddBox = await exportDropdown.boundingBox();
+  assert.ok(ddBox && ddBox.x >= 0 && ddBox.x + ddBox.width <= 1280, `export popover clipped horizontally: ${JSON.stringify(ddBox)}`);
+  assert.ok(ddBox && ddBox.y >= 0 && ddBox.y + ddBox.height <= 820, `export popover clipped vertically: ${JSON.stringify(ddBox)}`);
+
+  const pngDownloadPromise = page.waitForEvent('download');
+  await page.getByTestId('export-row-save-png').click();
+  const pngDownload = await pngDownloadPromise;
+  assert.equal(pngDownload.suggestedFilename(), 'snapdraw-structure.png');
+  const pngPath = await pngDownload.path();
+  const pngBytes = await readFile(pngPath);
+  assert.ok(pngBytes.length > 500 && pngBytes[0] === 0x89 && pngBytes[1] === 0x50, 'exported PNG must be a valid non-empty PNG');
+  await page.getByTestId('drawer-toast').waitFor({ state: 'visible', timeout: 5000 });
+  // Dismiss fragment export popover by clicking outside
+  await page.mouse.click(400, 120);
+  await exportDropdown.waitFor({ state: 'hidden', timeout: 5000 });
+
+  // 1c. Toolbar Copy/Export dropdown includes SDF + Copy & Save buttons + toast feedback
+  await page.getByTestId('drawer-copy-btn').click();
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-copy-fmt-smiles').click();
+  const toastAfterCopy = await page.getByTestId('drawer-toast').innerText();
+  assert.ok(/Copied SMILES/i.test(toastAfterCopy), `expected copy toast, got "${toastAfterCopy}"`);
+  const sdfDownloadPromise = page.waitForEvent('download');
+  await page.getByTestId('drawer-save-fmt-sdf').click();
+  const sdfDownload = await sdfDownloadPromise;
+  assert.equal(sdfDownload.suggestedFilename(), 'snapdraw-structures.sdf');
+  // Dismiss dropdown by clicking stage
+  await page.mouse.click(400, 120);
 
   // 2. `?blank=1` starts completely empty
   await page.goto(`${origin}/index.html?blank=1`, { waitUntil: 'domcontentloaded' });
@@ -108,6 +144,23 @@ try {
   await page.keyboard.press(`${mod}+Shift+Z`);
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 11);
 
+  // 3b. Empty-canvas drag in bond mode selects atoms; keyboard Ctrl+C + Ctrl+V duplicates them with toast
+  await page.locator('[data-tool="single"]').click();
+  await page.mouse.move(canvasBox.x + 120, canvasBox.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(canvasBox.x + 480, canvasBox.y + 420, { steps: 6 });
+  await page.mouse.up();
+  const selAfterDrag = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(selAfterDrag.atoms.length, 11, 'empty-canvas drag in single tool must select without drawing');
+  await page.keyboard.press(`${mod}+c`);
+  const copyToast = await page.getByTestId('drawer-toast').innerText();
+  assert.ok(/Copied \d+ atoms/i.test(copyToast), `expected keyboard copy toast, got "${copyToast}"`);
+  await page.keyboard.press(`${mod}+v`);
+  const afterPaste = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterPaste.atoms.length, 22, `expected Ctrl+C / Ctrl+V to duplicate 11 -> 22 atoms, got ${afterPaste.atoms.length}`);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 11);
+
   // 4. Selection, 15-degree rotation & flip transform preserve bond connectivity
   const xformRes = await page.evaluate(() => {
     const s = window.snapdraw.snapshot();
@@ -122,10 +175,24 @@ try {
   assert.equal(afterXform.atoms.length, 11);
   assert.equal(afterXform.bonds.length, 12);
 
-  // 5. Examples dropdown switches to Aspirin and updates scene
+  // 5. Examples dropdown switches to Aspirin at 100% zoom, blurs select, and allows external SMILES paste immediately
   await page.getByTestId('snapdraw-examples').selectOption('aspirin');
+  const aspirinZoom = await page.getByTestId('zoom-readout').innerText();
+  assert.equal(aspirinZoom.trim(), '100%', `expected Aspirin zoom to stay 100%, got ${aspirinZoom}`);
   const aspirinSmiles = await page.evaluate(() => window.snapdraw.exportSmiles());
   assert.ok(aspirinSmiles.includes('C(=O)') || aspirinSmiles.includes('O=C'), `unexpected aspirin SMILES: ${aspirinSmiles}`);
+
+  // External paste (benzene SMILES) right after using <select> must append 6 atoms and show toast
+  const atomsBeforeExtPaste = (await page.evaluate(() => window.snapdraw.snapshot())).atoms.length;
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'c1ccccc1');
+    window.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  const atomsAfterExtPaste = (await page.evaluate(() => window.snapdraw.snapshot())).atoms.length;
+  assert.equal(atomsAfterExtPaste, atomsBeforeExtPaste + 6, 'external SMILES paste must add 6 benzene atoms');
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, atomsBeforeExtPaste);
 
   // 6. Theme selector cycles light -> dark -> mocha -> nord cleanly
   for (const themeId of ['dark', 'mocha', 'nord', 'light']) {
@@ -166,7 +233,7 @@ try {
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, rings, transforms, exports, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

@@ -1,6 +1,6 @@
 use super::{
-    BondStyleName, DragGrowState, DrawerSession, InteractionState, SelectionDragSession,
-    TextDragSession,
+    BondStyleName, DragGrowKind, DragGrowState, DrawerSession, InteractionState,
+    SelectionDragSession, SelectionMode, TextDragSession,
 };
 use crate::render_cache::RenderCache;
 use snapdraw_core::model::{AtomId, Point, SceneSnapshot};
@@ -335,6 +335,22 @@ impl DrawerSession {
                 );
                 true
             }
+            InteractionState::PendingEmptyCanvasDrag { start } => {
+                let origin = *start;
+                if (wx - origin.x).hypot(wy - origin.y) >= 6.0 {
+                    self.hover = HoverPlan::empty();
+                    self.interaction = if self.uses_lasso_selection() {
+                        InteractionState::Lasso {
+                            points: vec![origin.x, origin.y, wx, wy],
+                        }
+                    } else {
+                        InteractionState::Marquee {
+                            rect: [origin.x, origin.y, wx, wy],
+                        }
+                    };
+                }
+                true
+            }
             InteractionState::Marquee { rect } => {
                 rect[2] = wx;
                 rect[3] = wy;
@@ -366,6 +382,11 @@ impl DrawerSession {
         }
     }
 
+    #[must_use]
+    fn uses_lasso_selection(&self) -> bool {
+        self.selection_mode == SelectionMode::Lasso || self.active_tool == "lasso"
+    }
+
     fn handle_pointer_release(&mut self, kind: super::PointerKind, wx: f64, wy: f64, shift: bool) {
         if matches!(
             self.interaction,
@@ -378,6 +399,12 @@ impl DrawerSession {
             InteractionState::Idle
             | InteractionState::Rotating(_)
             | InteractionState::Panning { .. } => {}
+            InteractionState::PendingEmptyCanvasDrag { start } => {
+                if is_up {
+                    self.commit_single_click(start.x, start.y);
+                }
+                self.hover = self.compute_hover_at(wx, wy);
+            }
             InteractionState::TextDrag(td) => self.finish_text_drag(td, is_up),
             InteractionState::PendingTextCreate { at } => {
                 if is_up {
@@ -434,9 +461,15 @@ impl DrawerSession {
     fn finish_drag_grow(&mut self, drag: DragGrowState, is_up: bool, wx: f64, wy: f64) {
         if is_up {
             if drag.moved {
-                if let (Some(plan), Some(tool)) = (drag.preview, self.core_drawing_tool()) {
+                if let Some(plan) = drag.preview {
+                    let commit_tool = match drag.kind {
+                        DragGrowKind::Ring {
+                            sides, aromatic, ..
+                        } => DrawingTool::Ring { sides, aromatic },
+                        DragGrowKind::Chain => active_bond_tool_or_single(&self.active_tool),
+                    };
                     self.commit_mutation(|draft| {
-                        let _ = apply_hover_plan(draft, &plan, &tool);
+                        let _ = apply_hover_plan(draft, &plan, &commit_tool);
                     });
                 }
             } else {
@@ -473,6 +506,17 @@ impl DrawerSession {
         if self.try_pointer_down_drag_grow(wx, wy) {
             return;
         }
+        // Empty-canvas drag in any remaining mode triggers the user's active selection mode
+        // (Box or Lasso), while a plain click (< 6 px drag) still runs commit_single_click.
+        if hit_atom(&self.scene, wx, wy).is_none()
+            && hit_bond(&self.scene, wx, wy).is_none()
+            && self.hit_text(wx, wy).is_none()
+        {
+            self.interaction = InteractionState::PendingEmptyCanvasDrag {
+                start: Point::new(wx, wy),
+            };
+            return;
+        }
         self.commit_single_click(wx, wy);
     }
 
@@ -496,7 +540,7 @@ impl DrawerSession {
             return true;
         }
         if is_select_tool || shift {
-            self.interaction = if self.active_tool == "lasso" {
+            self.interaction = if self.uses_lasso_selection() {
                 InteractionState::Lasso {
                     points: vec![wx, wy],
                 }
@@ -584,23 +628,41 @@ impl DrawerSession {
     }
 
     fn try_pointer_down_drag_grow(&mut self, wx: f64, wy: f64) -> bool {
-        let (is_ring, sides, aromatic) = if let Some((sides, aromatic)) = self.ring_spec() {
-            (true, sides, aromatic)
-        } else if self.is_bond_tool() {
-            (false, 0, false)
-        } else {
+        let is_drawable = self.ring_spec().is_some()
+            || self.is_bond_tool()
+            || self.active_tool.starts_with("atom-");
+        if !is_drawable {
             return false;
-        };
+        }
         let atom_id = hit_atom(&self.scene, wx, wy).map(|a| a.id);
         let bond_id = if atom_id.is_some() {
             None
         } else {
             hit_bond(&self.scene, wx, wy).map(|b| b.id)
         };
+        // Vertex drag -> grow chain out of vertex; Edge drag -> fuse/grow ring off edge.
+        // Empty canvas falls through to PendingEmptyCanvasDrag (selection drag / single click).
+        let kind = if atom_id.is_some() {
+            DragGrowKind::Chain
+        } else if bond_id.is_some() {
+            if let Some((sides, aromatic)) = self.ring_spec() {
+                DragGrowKind::Ring {
+                    sides,
+                    aromatic,
+                    dynamic_sides: false,
+                }
+            } else {
+                DragGrowKind::Ring {
+                    sides: 6,
+                    aromatic: false,
+                    dynamic_sides: true,
+                }
+            }
+        } else {
+            return false;
+        };
         self.interaction = InteractionState::DragGrow(DragGrowState {
-            is_ring,
-            sides,
-            aromatic,
+            kind,
             start_x: wx,
             start_y: wy,
             anchor_atom_id: atom_id,
@@ -693,6 +755,34 @@ fn step_selection_drag(
     *render_cache = None;
 }
 
+fn active_bond_tool_or_single(active_tool: &str) -> DrawingTool {
+    match active_tool {
+        "double" => DrawingTool::DoubleBond,
+        "triple" => DrawingTool::TripleBond,
+        "wedge" => DrawingTool::WedgeBond,
+        "dash" => DrawingTool::DashBond,
+        "mixed-double" => DrawingTool::RacemicBond,
+        _ => DrawingTool::SingleBond,
+    }
+}
+
+fn dynamic_ring_sides_from_drag(dist: f64, bond_length_px: f64) -> u8 {
+    let ratio = dist / bond_length_px.max(12.0);
+    if ratio < 0.75 {
+        3
+    } else if ratio < 1.15 {
+        4
+    } else if ratio < 1.55 {
+        5
+    } else if ratio < 2.25 {
+        6
+    } else if ratio < 3.0 {
+        7
+    } else {
+        8
+    }
+}
+
 fn step_drag_grow(
     drag: &mut DragGrowState,
     scene: &SceneSnapshot,
@@ -702,42 +792,54 @@ fn step_drag_grow(
     wx: f64,
     wy: f64,
 ) {
-    if (wx - drag.start_x).hypot(wy - drag.start_y) < 6.0 {
+    let dist = (wx - drag.start_x).hypot(wy - drag.start_y);
+    if dist < 6.0 {
         return;
     }
     drag.moved = true;
-    let preview = if drag.is_ring {
-        plan_drag_grow_ring(
-            scene,
-            drag.sides,
-            drag.aromatic,
-            drag.start_x,
-            drag.start_y,
-            drag.anchor_atom_id,
-            drag.anchor_bond_id,
-            wx,
-            wy,
-            bond_length_px,
-        )
-    } else {
-        let tool = match active_tool {
-            "double" => DrawingTool::DoubleBond,
-            "triple" => DrawingTool::TripleBond,
-            "wedge" => DrawingTool::WedgeBond,
-            "dash" => DrawingTool::DashBond,
-            "mixed-double" => DrawingTool::RacemicBond,
-            _ => DrawingTool::SingleBond,
-        };
-        plan_drag_grow_bond(
-            scene,
-            &tool,
-            drag.start_x,
-            drag.start_y,
-            drag.anchor_atom_id,
-            wx,
-            wy,
-            bond_length_px,
-        )
+    let preview = match drag.kind {
+        DragGrowKind::Ring {
+            sides,
+            aromatic,
+            dynamic_sides,
+        } => {
+            let eff_sides = if dynamic_sides {
+                let s = dynamic_ring_sides_from_drag(dist, bond_length_px);
+                drag.kind = DragGrowKind::Ring {
+                    sides: s,
+                    aromatic,
+                    dynamic_sides: true,
+                };
+                s
+            } else {
+                sides
+            };
+            plan_drag_grow_ring(
+                scene,
+                eff_sides,
+                aromatic,
+                drag.start_x,
+                drag.start_y,
+                drag.anchor_atom_id,
+                drag.anchor_bond_id,
+                wx,
+                wy,
+                bond_length_px,
+            )
+        }
+        DragGrowKind::Chain => {
+            let tool = active_bond_tool_or_single(active_tool);
+            plan_drag_grow_bond(
+                scene,
+                &tool,
+                drag.start_x,
+                drag.start_y,
+                drag.anchor_atom_id,
+                wx,
+                wy,
+                bond_length_px,
+            )
+        }
     };
     drag.preview = Some(preview.clone());
     *hover = preview;

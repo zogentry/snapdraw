@@ -659,6 +659,11 @@ impl SnapChemDrawer {
         self.flush_sync_and_notify(true);
     }
 
+    pub fn zoom_to_fit_max(&self, max_scale: f64) {
+        self.inner.session.borrow_mut().zoom_to_fit_max(max_scale);
+        self.flush_sync_and_notify(true);
+    }
+
     pub fn zoom_in(&self) {
         self.inner.session.borrow_mut().zoom_in();
         self.flush_sync_and_notify(true);
@@ -1112,6 +1117,8 @@ impl SnapChemDrawer {
         let d_close = self.clone();
         let d_dark = self.clone();
         let d_imp_auto = self.clone();
+        let d_paste = self.clone();
+        let d_copy_cut = self.clone();
         let d_clean = self.clone();
         let d_st = self.clone();
         let d_help = self.clone();
@@ -1222,8 +1229,7 @@ impl SnapChemDrawer {
                     .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
                 {
                     let tag = target.tag_name();
-                    if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT")
-                        || target.is_content_editable()
+                    if matches!(tag.as_str(), "INPUT" | "TEXTAREA") || target.is_content_editable()
                     {
                         return;
                     }
@@ -1253,23 +1259,16 @@ impl SnapChemDrawer {
                     }
                 }
                 let ctrl_meta = ke.ctrl_key() || ke.meta_key();
+                if ctrl_meta
+                    && matches!(key.to_ascii_lowercase().as_str(), "c" | "x" | "v")
+                    && ke.is_trusted()
+                {
+                    // Let the browser's native `copy`/`cut`/`paste` events fire on `window` so
+                    // `clipboardData` reads and writes synchronously without permission races.
+                    return;
+                }
                 if d_kd.handle_key_down(&key, ctrl_meta, ke.shift_key(), ke.alt_key()) {
                     ke.prevent_default();
-                    if ctrl_meta && matches!(key.to_ascii_lowercase().as_str(), "c" | "x") {
-                        let smi_opt = d_kd
-                            .inner
-                            .session
-                            .borrow()
-                            .clipboard
-                            .as_ref()
-                            .filter(|c| !c.atoms.is_empty())
-                            .map(|c| export_scene_smiles(c, None))
-                            .filter(|s| !s.is_empty());
-                        if let (Some(smi), Some(win)) = (smi_opt, web_sys::window()) {
-                            let clip = win.navigator().clipboard();
-                            let _ = clip.write_text(&smi);
-                        }
-                    }
                 }
             }),
             on_key_up: Rc::new(move |ke| {
@@ -1375,6 +1374,107 @@ impl SnapChemDrawer {
                     Ok((fmt, ids)) => Ok(format!("Imported {fmt:?} ({} atoms)", ids.len())),
                     Err(e) => Err(e.to_string()),
                 }
+            }),
+            on_paste_text: Rc::new(move |text_opt| {
+                let format_internal_toast = |ids: &[AtomId]| -> String {
+                    let n = ids.len();
+                    if n == 0 {
+                        "Pasted selection".to_owned()
+                    } else if n == 1 {
+                        "Pasted 1 atom".to_owned()
+                    } else {
+                        format!("Pasted {n} atoms")
+                    }
+                };
+                if let Some(raw) = text_opt {
+                    let trimmed = raw.trim();
+                    let matches_internal = {
+                        let sess = d_paste.inner.session.borrow();
+                        sess.clipboard.is_some()
+                            && sess.last_copied_text.as_deref().map(str::trim) == Some(trimmed)
+                    };
+                    if matches_internal {
+                        if let Ok(ids) = d_paste.paste_clipboard() {
+                            let msg = format_internal_toast(&ids);
+                            if let Some(dom) = d_paste.inner.dom.borrow().as_ref() {
+                                dom.show_toast(&msg);
+                            }
+                            return Ok(msg);
+                        }
+                    }
+                    match d_paste.import_text_auto(raw, None, false) {
+                        Ok((fmt, ids)) => {
+                            let n = ids.len();
+                            let noun = if n == 1 { "atom" } else { "atoms" };
+                            let msg = format!("Pasted {fmt:?} ({n} {noun})");
+                            if let Some(dom) = d_paste.inner.dom.borrow().as_ref() {
+                                dom.show_toast(&msg);
+                            }
+                            return Ok(msg);
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                match d_paste.paste_clipboard() {
+                    Ok(ids) => {
+                        let msg = format_internal_toast(&ids);
+                        if let Some(dom) = d_paste.inner.dom.borrow().as_ref() {
+                            dom.show_toast(&msg);
+                        }
+                        Ok(msg)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }),
+            on_copy_or_cut: Rc::new(move |is_cut| {
+                let changed = if is_cut {
+                    d_copy_cut.cut_selection()
+                } else {
+                    d_copy_cut.copy_selection()
+                };
+                if !changed {
+                    return None;
+                }
+                let (clip_text, summary) = {
+                    let mut sess = d_copy_cut.inner.session.borrow_mut();
+                    let verb = if is_cut { "Cut" } else { "Copied" };
+                    let (txt, msg) = if let Some(clip) = sess.clipboard.as_ref() {
+                        if !clip.atoms.is_empty() {
+                            let smi = export_scene_smiles(clip, None);
+                            let n = clip.atoms.len();
+                            let noun = if n == 1 { "atom" } else { "atoms" };
+                            (
+                                (!smi.is_empty()).then_some(smi),
+                                Some(format!("{verb} {n} {noun}")),
+                            )
+                        } else if !clip.texts.is_empty() {
+                            let joined = clip
+                                .texts
+                                .iter()
+                                .map(|t| t.content.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let n = clip.texts.len();
+                            let noun = if n == 1 { "label" } else { "labels" };
+                            (
+                                (!joined.is_empty()).then_some(joined),
+                                Some(format!("{verb} {n} {noun}")),
+                            )
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    sess.last_copied_text.clone_from(&txt);
+                    (txt, msg)
+                };
+                if let (Some(msg), Some(dom)) =
+                    (summary.as_deref(), d_copy_cut.inner.dom.borrow().as_ref())
+                {
+                    dom.show_toast(msg);
+                }
+                clip_text
             }),
             on_cleanup_2d: Rc::new(move || {
                 let _ = d_clean.clean_2d();

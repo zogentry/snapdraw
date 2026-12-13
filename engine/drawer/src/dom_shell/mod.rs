@@ -46,6 +46,10 @@ pub type TemplateSelectCb = Rc<dyn Fn(&str, Option<f64>, Option<f64>)>;
 pub type TextCommitCb = Rc<dyn Fn(Option<String>, f64, f64, String)>;
 /// Callback returning status text (`Ok(summary)`) or error message (`Err(msg)`) after auto-importing.
 pub type ImportAutoCb = Rc<dyn Fn(&str, Option<&str>, bool) -> Result<String, String>>;
+/// Callback handling system or internal clipboard paste, returning toast message on success.
+pub type PasteTextCb = Rc<dyn Fn(Option<&str>) -> Result<String, String>>;
+/// Callback handling native copy (`false`) or cut (`true`), returning plain-text clipboard payload.
+pub type CopyOrCutCb = Rc<dyn Fn(bool) -> Option<String>>;
 
 /// Callback dispatch table handed into [`DomShell::mount`] so all UI events route
 /// straight back to [`crate::SnapChemDrawer`] safely without reentrant `RefCell` borrows.
@@ -65,6 +69,8 @@ pub struct DomActions {
     pub on_theme_cycle: Rc<dyn Fn()>,
     pub on_import_v3: Rc<dyn Fn(&str)>,
     pub on_import_auto: ImportAutoCb,
+    pub on_paste_text: PasteTextCb,
+    pub on_copy_or_cut: CopyOrCutCb,
     pub on_cleanup_2d: Rc<dyn Fn()>,
     pub on_toggle_stereo: Rc<dyn Fn()>,
     pub on_toggle_help: Rc<dyn Fn(Option<bool>)>,

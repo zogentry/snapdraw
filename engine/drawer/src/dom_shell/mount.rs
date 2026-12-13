@@ -117,6 +117,8 @@ impl DomShell {
             &win,
             &ws.stage_mount,
             &actions.on_import_auto,
+            &actions.on_paste_text,
+            &actions.on_copy_or_cut,
             &mut listeners,
         )?;
         wire_window_keyboard(

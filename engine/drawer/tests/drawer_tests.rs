@@ -6,6 +6,7 @@ use snapdraw_core::experiment::{ExperimentRole, ExperimentState};
 use snapdraw_core::model::{AtomId, Point};
 use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::FlipAxis;
+use snapdraw_drawer::session::DrawerSession;
 use snapdraw_drawer::{BondStyleName, DrawerOptions, PointerKind, SnapChemDrawer, BOND_LENGTH};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
 use std::cell::Cell;
@@ -1620,4 +1621,253 @@ fn search_substructure_matches_formula_name_smiles_and_updates_selection() {
     assert!(empty_res["moleculeIds"].as_array().unwrap().is_empty());
     assert!(empty_res["atomIds"].as_array().unwrap().is_empty());
     assert!(drawer.selected_atom_ids().is_empty());
+}
+
+#[test]
+fn empty_canvas_drag_triggers_active_selection_mode_in_drawing_tools() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    // Place a single bond near (200, 200)
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 200.0, 200.0, 200.0, 200.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 2);
+
+    // Stay in single-bond tool (Box selection mode by default): drag on empty canvas around the bond
+    sess.handle_pointer(
+        PointerKind::Down,
+        120.0,
+        120.0,
+        120.0,
+        120.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        290.0,
+        290.0,
+        290.0,
+        290.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "marquee");
+    sess.handle_pointer(PointerKind::Up, 290.0, 290.0, 290.0, 290.0, 0, false, false);
+    assert_eq!(
+        sess.scene.atoms.len(),
+        2,
+        "empty-canvas drag must select, not draw"
+    );
+    assert_eq!(
+        sess.selected_atom_ids.len(),
+        2,
+        "marquee drag should select both atoms"
+    );
+
+    // Switch selection preference to Lasso, then switch back to ring-6 drawing tool
+    sess.set_tool("lasso").unwrap();
+    sess.set_tool("ring-6").unwrap();
+    sess.clear_selection();
+
+    // Drag a closed lasso loop around the two atoms while ring-6 tool is active
+    sess.handle_pointer(
+        PointerKind::Down,
+        120.0,
+        120.0,
+        120.0,
+        120.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        290.0,
+        120.0,
+        290.0,
+        120.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "lasso");
+    sess.handle_pointer(
+        PointerKind::Move,
+        290.0,
+        290.0,
+        290.0,
+        290.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        120.0,
+        290.0,
+        120.0,
+        290.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 120.0, 120.0, 120.0, 120.0, 0, false, false);
+    assert_eq!(
+        sess.scene.atoms.len(),
+        2,
+        "empty-canvas lasso drag in ring tool must not draw"
+    );
+    assert_eq!(
+        sess.selected_atom_ids.len(),
+        2,
+        "lasso drag should select both atoms"
+    );
+}
+
+#[test]
+fn vertex_drag_grows_chain_and_edge_drag_fuses_ring() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.set_tool("single").unwrap();
+    // Plain click places 1 bond (2 atoms)
+    sess.handle_pointer(
+        PointerKind::Down,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 200.0, 200.0, 200.0, 200.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 2);
+    assert_eq!(sess.scene.bonds.len(), 1);
+
+    // 1. Drag out from the bond midpoint in single-bond mode -> fuses a ring onto that edge
+    let a1 = sess.scene.atoms[0].clone();
+    let a2 = sess.scene.atoms[1].clone();
+    let mid_x = 0.5 * (a1.x + a2.x);
+    let mid_y = 0.5 * (a1.y + a2.y);
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid_x,
+        mid_y,
+        mid_x,
+        mid_y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid_x,
+        mid_y - 75.0,
+        mid_x,
+        mid_y - 75.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "drag-grow");
+    sess.handle_pointer(
+        PointerKind::Up,
+        mid_x,
+        mid_y - 75.0,
+        mid_x,
+        mid_y - 75.0,
+        0,
+        false,
+        false,
+    );
+    let atoms_after_ring = sess.scene.atoms.len();
+    let bonds_after_ring = sess.scene.bonds.len();
+    assert!(
+        atoms_after_ring >= 5 && bonds_after_ring >= 5,
+        "edge drag should fuse a ring, got {atoms_after_ring} atoms / {bonds_after_ring} bonds"
+    );
+    assert_eq!(
+        atoms_after_ring, bonds_after_ring,
+        "single fused ring should have equal atoms and bonds"
+    );
+
+    // 2. Drag out from a vertex in ring-6 mode -> grows a zig-zag chain (not a spiro ring!)
+    sess.set_tool("ring-6").unwrap();
+    let anchor = sess.scene.atoms[0].clone();
+    sess.handle_pointer(
+        PointerKind::Down,
+        anchor.x,
+        anchor.y,
+        anchor.x,
+        anchor.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        anchor.x + 120.0,
+        anchor.y,
+        anchor.x + 120.0,
+        anchor.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "drag-grow");
+    sess.handle_pointer(
+        PointerKind::Up,
+        anchor.x + 120.0,
+        anchor.y,
+        anchor.x + 120.0,
+        anchor.y,
+        0,
+        false,
+        false,
+    );
+    let atoms_after_chain = sess.scene.atoms.len();
+    let bonds_after_chain = sess.scene.bonds.len();
+    assert!(
+        atoms_after_chain >= atoms_after_ring + 2,
+        "vertex drag should grow a multi-bond chain, got {atoms_after_ring} -> {atoms_after_chain} atoms"
+    );
+    assert_eq!(
+        atoms_after_chain - atoms_after_ring,
+        bonds_after_chain - bonds_after_ring,
+        "vertex drag should add open chain bonds without closing a ring"
+    );
+}
+
+#[test]
+fn zoom_to_fit_max_caps_initial_zoom_at_100_percent() {
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    drawer.set_tool("ring-6").unwrap();
+    drawer.handle_pointer(
+        PointerKind::Down,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    drawer.handle_pointer(PointerKind::Up, 200.0, 200.0, 200.0, 200.0, 0, false, false);
+
+    drawer.zoom_to_fit_max(1.0);
+    assert_eq!(
+        drawer.zoom_percent(),
+        100,
+        "small molecule with zoom_to_fit_max(1.0) should start at 100% zoom, not 200%"
+    );
 }

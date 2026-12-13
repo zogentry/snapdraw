@@ -1,9 +1,10 @@
 use super::helpers::{
-    is_el_displayed, make_navbar_btn, make_navbar_divider, set_import_error_state, wrap_inline_flex,
+    is_el_displayed, make_navbar_btn, make_navbar_divider, set_import_error_state, show_toast,
+    wrap_inline_flex,
 };
 use super::panels::ImportDialogDom;
 use super::reflow::{NavbarOverflow, NAVBAR_DOTS_SVG};
-use super::{DomActions, DomShell, ExportCb, ImportAutoCb};
+use super::{CopyOrCutCb, DomActions, DomShell, ExportCb, ImportAutoCb, PasteTextCb};
 use crate::session::DrawerSession;
 use js_sys::{Array, Function, Promise, Reflect};
 use snapdraw_ui_primitives::ui::components::{
@@ -14,8 +15,8 @@ use snapdraw_ui_primitives::ui::components::{
 use snapdraw_ui_primitives::ui::icons::{
     render_svg_class, EMPTY_CANVAS_CROSSHAIR_SVG, ICON_ARROW_CLOCKWISE,
     ICON_ARROW_COUNTER_CLOCKWISE, ICON_BROOM, ICON_CARET_DOWN, ICON_CLIPBOARD_TEXT, ICON_COPY,
-    ICON_CROSSHAIR_SIMPLE, ICON_FOLDER_OPEN, ICON_GEAR, ICON_QUESTION, ICON_SIDEBAR_COLLAPSE,
-    ICON_TRASH,
+    ICON_CROSSHAIR_SIMPLE, ICON_FLOPPY_DISK, ICON_FOLDER_OPEN, ICON_GEAR, ICON_QUESTION,
+    ICON_SIDEBAR_COLLAPSE, ICON_TRASH,
 };
 use snapdraw_web_ui::dom_listener::Listener;
 use snapdraw_web_ui::project_table::ProjectTableList;
@@ -27,6 +28,14 @@ use web_sys::{
     HtmlElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent, ResizeObserver,
     Window,
 };
+
+pub(super) struct CopyMenuRow {
+    pub fmt_id: &'static str,
+    pub copy_btn: HtmlButtonElement,
+    pub copy_check: Element,
+    pub save_btn: HtmlButtonElement,
+    pub save_check: Element,
+}
 
 pub(super) struct NavbarDom {
     pub top_bar: Element,
@@ -42,7 +51,7 @@ pub(super) struct NavbarDom {
     pub copy_wrap: Element,
     pub copy_btn: HtmlButtonElement,
     pub copy_menu: HtmlElement,
-    pub copy_menu_items: Vec<(&'static str, HtmlButtonElement, Element)>,
+    pub copy_menu_items: Vec<CopyMenuRow>,
     pub paste_wrap: Element,
     pub paste_btn: HtmlButtonElement,
     pub div_1: HtmlElement,
@@ -262,7 +271,7 @@ struct CopyDropdownDom {
     copy_wrap: Element,
     copy_btn: HtmlButtonElement,
     copy_menu: HtmlElement,
-    copy_menu_items: Vec<(&'static str, HtmlButtonElement, Element)>,
+    copy_menu_items: Vec<CopyMenuRow>,
 }
 
 fn build_copy_dropdown(doc: &Document) -> Result<CopyDropdownDom, JsValue> {
@@ -270,9 +279,9 @@ fn build_copy_dropdown(doc: &Document) -> Result<CopyDropdownDom, JsValue> {
     copy_wrap.set_class_name("relative");
     let copy_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
     copy_btn.set_type("button");
-    copy_btn.set_title("Copy (click for formats)");
+    copy_btn.set_title("Copy / Export (click for formats)");
     copy_btn.set_attribute("data-testid", "drawer-copy-btn")?;
-    copy_btn.set_attribute("aria-label", "Copy (click for formats)")?;
+    copy_btn.set_attribute("aria-label", "Copy / Export (click for formats)")?;
     copy_btn.set_attribute("aria-haspopup", "menu")?;
     copy_btn.set_attribute("aria-expanded", "false")?;
     copy_btn.set_class_name(&copy_dropdown_btn_classes(true));
@@ -283,32 +292,64 @@ fn build_copy_dropdown(doc: &Document) -> Result<CopyDropdownDom, JsValue> {
     ));
     let copy_menu: HtmlElement = doc.create_element("div")?.dyn_into()?;
     copy_menu.set_attribute("data-testid", "drawer-copy-menu")?;
-    copy_menu.set_attribute("aria-label", "Copy format")?;
+    copy_menu.set_attribute("aria-label", "Copy or save format")?;
     copy_menu.set_class_name(COPY_MENU_CLASS);
-    copy_menu.set_attribute("style", "display: none;")?;
-    let mut copy_menu_items: Vec<(&'static str, HtmlButtonElement, Element)> = Vec::new();
+    copy_menu.set_attribute("style", "display: none; min-width: 152px;")?;
+    let mut copy_menu_items: Vec<CopyMenuRow> = Vec::new();
     for (fmt_id, fmt_label) in [
         ("cdxml", "CDXML"),
         ("mol", "MOL"),
+        ("sdf", "SDF"),
         ("smiles", "SMILES"),
         ("png", "PNG"),
         ("svg", "SVG"),
     ] {
-        let item: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
-        item.set_type("button");
-        item.set_attribute("role", "menuitem")?;
-        item.set_attribute("data-testid", &format!("drawer-copy-fmt-{fmt_id}"))?;
-        item.set_class_name(COPY_MENU_ITEM_CLASS);
+        let row = doc.create_element("div")?;
+        row.set_class_name("flex items-center gap-0.5 pr-1");
+
+        let copy_item: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        copy_item.set_type("button");
+        copy_item.set_attribute("role", "menuitem")?;
+        copy_item.set_attribute("data-testid", &format!("drawer-copy-fmt-{fmt_id}"))?;
+        copy_item.set_title(&format!("Copy {fmt_label} to clipboard"));
+        copy_item.set_class_name(&format!("{COPY_MENU_ITEM_CLASS} flex-1"));
         let lbl_span = doc.create_element("span")?;
         lbl_span.set_text_content(Some(fmt_label));
         let chk_span = doc.create_element("span")?;
         chk_span.set_class_name("text-emerald-500 text-[10px]");
         chk_span.set_attribute("style", "display: none;")?;
         chk_span.set_text_content(Some("✓"));
-        item.append_child(&lbl_span)?;
-        item.append_child(&chk_span)?;
-        copy_menu.append_child(&item)?;
-        copy_menu_items.push((fmt_id, item, chk_span));
+        copy_item.append_child(&lbl_span)?;
+        copy_item.append_child(&chk_span)?;
+
+        let save_item: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        save_item.set_type("button");
+        save_item.set_attribute("role", "menuitem")?;
+        save_item.set_attribute("data-testid", &format!("drawer-save-fmt-{fmt_id}"))?;
+        save_item.set_title(&format!("Save {fmt_label} file"));
+        save_item.set_attribute("aria-label", &format!("Save {fmt_label} file"))?;
+        save_item.set_class_name(
+            "p-1 rounded text-muted-foreground hover:text-foreground hover:bg-[var(--hover)] transition-colors inline-flex items-center justify-center",
+        );
+        let save_icon = doc.create_element("span")?;
+        save_icon.set_inner_html(&render_svg_class(ICON_FLOPPY_DISK, "h-3.5 w-3.5"));
+        let save_chk = doc.create_element("span")?;
+        save_chk.set_class_name("text-emerald-500 text-[10px]");
+        save_chk.set_attribute("style", "display: none;")?;
+        save_chk.set_text_content(Some("✓"));
+        save_item.append_child(&save_icon)?;
+        save_item.append_child(&save_chk)?;
+
+        row.append_child(&copy_item)?;
+        row.append_child(&save_item)?;
+        copy_menu.append_child(&row)?;
+        copy_menu_items.push(CopyMenuRow {
+            fmt_id,
+            copy_btn: copy_item,
+            copy_check: chk_span,
+            save_btn: save_item,
+            save_check: save_chk,
+        });
     }
     let copy_inner = wrap_inline_flex(doc, copy_btn.clone().into())?;
     copy_wrap.append_child(&copy_inner)?;
@@ -663,7 +704,7 @@ pub(super) fn wire_navbar_and_zoom_listeners(
         win,
         &nav.paste_btn,
         import_dom,
-        &actions.on_import_auto,
+        &actions.on_paste_text,
         listeners,
     )?;
     wire_copy_menu(win, nav, &actions.on_export, listeners)?;
@@ -806,12 +847,12 @@ fn wire_paste_button(
     win: &Window,
     paste_btn: &HtmlButtonElement,
     import_dom: &ImportDialogDom,
-    on_import_auto: &ImportAutoCb,
+    on_paste_text: &PasteTextCb,
     listeners: &mut Vec<Listener>,
 ) -> Result<(), JsValue> {
     listeners.push(Listener::attach(paste_btn.as_ref(), "click", {
         let win_c = win.clone();
-        let cb = Rc::clone(on_import_auto);
+        let cb = Rc::clone(on_paste_text);
         let dlg = import_dom.import_dialog.clone();
         let err = import_dom.import_error.clone();
         let ta = import_dom.import_textarea.clone();
@@ -825,30 +866,41 @@ fn wire_paste_button(
 
 fn trigger_clipboard_paste(
     win: &Window,
-    cb: &ImportAutoCb,
+    cb: &PasteTextCb,
     dlg: &HtmlElement,
     err: &Element,
     ta: &HtmlTextAreaElement,
 ) {
-    let open_fallback = || {
-        set_import_error_state(err, None);
-        let _ = dlg.style().set_property("display", "flex");
-        let _ = ta.focus();
-    };
+    let try_internal_or_open_dialog =
+        |paste_cb: &PasteTextCb,
+         dlg_el: &HtmlElement,
+         err_el: &Element,
+         ta_el: &HtmlTextAreaElement,
+         prefill: Option<&str>| {
+            if paste_cb(None).is_ok() {
+                return;
+            }
+            if let Some(text) = prefill.filter(|s| !s.is_empty()) {
+                ta_el.set_value(text);
+            }
+            set_import_error_state(err_el, None);
+            let _ = dlg_el.style().set_property("display", "flex");
+            let _ = ta_el.focus();
+        };
     let clip = win.navigator().clipboard();
     let Ok(read_fn_val) = Reflect::get(clip.as_ref(), &JsValue::from_str("readText")) else {
-        open_fallback();
+        try_internal_or_open_dialog(cb, dlg, err, ta, None);
         return;
     };
     let Ok(read_fn) = read_fn_val.dyn_into::<Function>() else {
-        open_fallback();
+        try_internal_or_open_dialog(cb, dlg, err, ta, None);
         return;
     };
     let Ok(promise) = read_fn
         .call0(clip.as_ref())
         .and_then(JsCast::dyn_into::<Promise>)
     else {
-        open_fallback();
+        try_internal_or_open_dialog(cb, dlg, err, ta, None);
         return;
     };
     let cb_ok = Rc::clone(cb);
@@ -857,7 +909,11 @@ fn trigger_clipboard_paste(
     let ta_ok = ta.clone();
     let on_ok = Closure::once(move |v: JsValue| {
         let txt = v.as_string().unwrap_or_default();
-        if !txt.trim().is_empty() && cb_ok(&txt, None, false).is_ok() {
+        let arg = (!txt.trim().is_empty()).then_some(txt.as_str());
+        if cb_ok(arg).is_ok() {
+            return;
+        }
+        if arg.is_some() && cb_ok(None).is_ok() {
             return;
         }
         if !txt.is_empty() {
@@ -867,10 +923,14 @@ fn trigger_clipboard_paste(
         let _ = dlg_ok.style().set_property("display", "flex");
         let _ = ta_ok.focus();
     });
+    let cb_err = Rc::clone(cb);
     let dlg_err = dlg.clone();
     let err_err = err.clone();
     let ta_err = ta.clone();
     let on_err = Closure::once(move |_e: JsValue| {
+        if cb_err(None).is_ok() {
+            return;
+        }
         set_import_error_state(&err_err, None);
         let _ = dlg_err.style().set_property("display", "flex");
         let _ = ta_err.focus();
@@ -878,6 +938,21 @@ fn trigger_clipboard_paste(
     let _ = promise.then2(&on_ok, &on_err);
     on_ok.forget();
     on_err.forget();
+}
+
+fn flash_checkmark(win: &Window, chk: &Element) {
+    if let Ok(chk_html) = chk.clone().dyn_into::<HtmlElement>() {
+        let _ = chk_html.style().set_property("display", "inline");
+        let chk_hide = chk_html;
+        let hide_cb = Closure::once(move || {
+            let _ = chk_hide.style().set_property("display", "none");
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            hide_cb.as_ref().unchecked_ref(),
+            1500,
+        );
+        hide_cb.forget();
+    }
 }
 
 fn wire_copy_menu(
@@ -910,32 +985,22 @@ fn wire_copy_menu(
             Ok(())
         },
     )?);
-    for (fmt_id, item_btn, check_el) in &nav.copy_menu_items {
-        let fmt_id = *fmt_id;
-        let win_c = win.clone();
-        let chk = check_el.clone();
-        let cb = Rc::clone(on_export);
-        listeners.push(Listener::attach(
-            item_btn.as_ref(),
-            "click",
-            move |e: Event| {
+    for row in &nav.copy_menu_items {
+        let fmt_id = row.fmt_id;
+        for (btn, chk, act) in [
+            (&row.copy_btn, &row.copy_check, "copy"),
+            (&row.save_btn, &row.save_check, "save"),
+        ] {
+            let win_c = win.clone();
+            let chk_c = chk.clone();
+            let cb = Rc::clone(on_export);
+            listeners.push(Listener::attach(btn.as_ref(), "click", move |e: Event| {
                 e.stop_propagation();
-                cb(None, fmt_id, "copy");
-                if let Ok(chk_html) = chk.clone().dyn_into::<HtmlElement>() {
-                    let _ = chk_html.style().set_property("display", "inline");
-                    let chk_hide = chk_html;
-                    let hide_cb = Closure::once(move || {
-                        let _ = chk_hide.style().set_property("display", "none");
-                    });
-                    let _ = win_c.set_timeout_with_callback_and_timeout_and_arguments_0(
-                        hide_cb.as_ref().unchecked_ref(),
-                        1500,
-                    );
-                    hide_cb.forget();
-                }
+                cb(None, fmt_id, act);
+                flash_checkmark(&win_c, &chk_c);
                 Ok(())
-            },
-        )?);
+            })?);
+        }
     }
     Ok(())
 }
@@ -945,24 +1010,74 @@ pub(super) fn wire_stage_drop_and_paste(
     win: &Window,
     stage_mount: &Element,
     on_import_auto: &ImportAutoCb,
+    on_paste_text: &PasteTextCb,
+    on_copy_or_cut: &CopyOrCutCb,
     listeners: &mut Vec<Listener>,
 ) -> Result<(), JsValue> {
+    for (event_name, is_cut) in [("copy", false), ("cut", true)] {
+        let doc_c = doc.clone();
+        let cb = Rc::clone(on_copy_or_cut);
+        listeners.push(Listener::attach(
+            win.as_ref(),
+            event_name,
+            move |e: Event| {
+                if is_editable_element(e.target().and_then(|t| t.dyn_into::<Element>().ok()))
+                    || is_editable_element(doc_c.active_element())
+                {
+                    return Ok(());
+                }
+                if let Some(txt) = cb(is_cut) {
+                    if let Some((ce, dt)) = e
+                        .dyn_ref::<ClipboardEvent>()
+                        .and_then(|ce| ce.clipboard_data().map(|dt| (ce, dt)))
+                    {
+                        let _ = dt.set_data("text/plain", &txt);
+                        ce.prevent_default();
+                    }
+                }
+                Ok(())
+            },
+        )?);
+    }
     listeners.push(Listener::attach(win.as_ref(), "paste", {
         let doc_c = doc.clone();
-        let cb = Rc::clone(on_import_auto);
+        let win_c = win.clone();
+        let imp_cb = Rc::clone(on_import_auto);
+        let paste_cb = Rc::clone(on_paste_text);
         move |e: Event| {
             if is_editable_element(e.target().and_then(|t| t.dyn_into::<Element>().ok()))
                 || is_editable_element(doc_c.active_element())
             {
                 return Ok(());
             }
-            if let Some(text) = e
+            if let Some((ce, dt)) = e
                 .dyn_ref::<ClipboardEvent>()
                 .and_then(|ce| ce.clipboard_data().map(|dt| (ce, dt)))
-                .and_then(|(ce, dt)| dt.get_data("text/plain").ok().map(|t| (ce, t)))
             {
-                if !text.1.trim().is_empty() && cb(&text.1, None, false).is_ok() {
-                    text.0.prevent_default();
+                if let Some(file) = dt.files().and_then(|files| files.get(0)) {
+                    ce.prevent_default();
+                    let fname = file.name();
+                    let reader = FileReader::new()?;
+                    let r_clone = reader.clone();
+                    let import_cb = Rc::clone(&imp_cb);
+                    let doc_load = doc_c.clone();
+                    let win_load = win_c.clone();
+                    let on_load = Closure::once(move |_: Event| {
+                        if let Some(text) = r_clone.result().ok().and_then(|res| res.as_string()) {
+                            if let Ok(msg) = import_cb(&text, Some(&fname), false) {
+                                show_toast(&doc_load, &win_load, &format!("Pasted {msg}"));
+                            }
+                        }
+                    });
+                    reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
+                    on_load.forget();
+                    reader.read_as_text(&file)?;
+                    return Ok(());
+                }
+                let raw_text = dt.get_data("text/plain").unwrap_or_default();
+                let arg = (!raw_text.trim().is_empty()).then_some(raw_text.as_str());
+                if paste_cb(arg).is_ok() || (arg.is_some() && paste_cb(None).is_ok()) {
+                    ce.prevent_default();
                 }
             }
             Ok(())
@@ -978,6 +1093,8 @@ pub(super) fn wire_stage_drop_and_paste(
     )?);
     listeners.push(Listener::attach(stage_mount.as_ref(), "drop", {
         let cb = Rc::clone(on_import_auto);
+        let doc_c = doc.clone();
+        let win_c = win.clone();
         move |e: Event| {
             e.prevent_default();
             if let Some(file) = e
@@ -990,9 +1107,13 @@ pub(super) fn wire_stage_drop_and_paste(
                 let reader = FileReader::new()?;
                 let r_clone = reader.clone();
                 let import_cb = Rc::clone(&cb);
+                let doc_load = doc_c.clone();
+                let win_load = win_c.clone();
                 let on_load = Closure::once(move |_: Event| {
                     if let Some(text) = r_clone.result().ok().and_then(|res| res.as_string()) {
-                        let _ = import_cb(&text, Some(&fname), false);
+                        if let Ok(msg) = import_cb(&text, Some(&fname), false) {
+                            show_toast(&doc_load, &win_load, &format!("Imported {msg}"));
+                        }
                     }
                 });
                 reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
@@ -1009,8 +1130,7 @@ fn is_editable_element(el_opt: Option<Element>) -> bool {
     el_opt
         .and_then(|el| el.dyn_into::<HtmlElement>().ok())
         .is_some_and(|h| {
-            matches!(h.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
-                || h.is_content_editable()
+            matches!(h.tag_name().as_str(), "INPUT" | "TEXTAREA") || h.is_content_editable()
         })
 }
 

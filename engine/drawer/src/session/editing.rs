@@ -795,6 +795,10 @@ impl DrawerSession {
     }
 
     pub fn zoom_to_fit(&mut self) {
+        self.zoom_to_fit_max(2.0);
+    }
+
+    pub fn zoom_to_fit_max(&mut self, max_scale: f64) {
         if self.scene.atoms.is_empty() {
             self.camera.reset();
             return;
@@ -813,7 +817,8 @@ impl DrawerSession {
         let h = self.camera.height.max(200.0);
         let span_x = (max_x - min_x + 80.0).max(60.0);
         let span_y = (max_y - min_y + 80.0).max(60.0);
-        let scale = (w / span_x).min(h / span_y).clamp(0.25, 2.0);
+        let upper = max_scale.clamp(0.25, 4.0);
+        let scale = (w / span_x).min(h / span_y).clamp(0.25, upper);
         let cx = (min_x + max_x) * 0.5;
         let cy = (min_y + max_y) * 0.5;
         self.camera.scale = scale;

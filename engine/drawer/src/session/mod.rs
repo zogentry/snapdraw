@@ -13,9 +13,9 @@ mod smarts;
 mod types;
 
 pub use types::{
-    BondStyleName, CameraState, DragGrowState, DrawerError, DrawerOptions, HoverSummary,
-    InteractionState, OverlayRequest, PointerKind, RotateSession, SelectionDragSession,
-    SelectionMode, StoichiometricFragmentSummary, TextDragSession,
+    BondStyleName, CameraState, DragGrowKind, DragGrowState, DrawerError, DrawerOptions,
+    HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
+    SelectionDragSession, SelectionMode, StoichiometricFragmentSummary, TextDragSession,
 };
 
 use crate::export::{component_to_mol_block, register_drawer_codecs};
@@ -75,6 +75,7 @@ pub struct DrawerSession {
     pub molecule_names: BTreeMap<String, MoleculeAnalysis>,
     name_cache_by_molblock: HashMap<String, MoleculeAnalysis>,
     pub clipboard: Option<SceneSnapshot>,
+    pub last_copied_text: Option<String>,
     pub paste_count: u32,
     pub show_stereo_labels: bool,
     pub show_role_badges: bool,
@@ -159,6 +160,7 @@ impl DrawerSession {
             molecule_names: BTreeMap::new(),
             name_cache_by_molblock: HashMap::new(),
             clipboard: None,
+            last_copied_text: None,
             paste_count: 0,
             show_stereo_labels: true,
             show_role_badges: options.mode == AppMode::Notebook,
@@ -372,6 +374,7 @@ impl DrawerSession {
         match prev {
             InteractionState::Idle => false,
             InteractionState::Panning { .. }
+            | InteractionState::PendingEmptyCanvasDrag { .. }
             | InteractionState::Marquee { .. }
             | InteractionState::Lasso { .. }
             | InteractionState::PendingTextCreate { .. } => true,

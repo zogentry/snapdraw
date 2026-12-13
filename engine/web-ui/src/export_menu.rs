@@ -117,19 +117,41 @@ impl MenuState {
             (doc, rect, st.can_cdxml)
         };
 
+        let (win_w, win_h) = web_sys::window()
+            .map(|w| {
+                let ww = w
+                    .inner_width()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1024.0);
+                let wh = w
+                    .inner_height()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(768.0);
+                (ww, wh)
+            })
+            .unwrap_or((1024.0, 768.0));
+        let menu_w = 158.0;
+        let menu_h = (FORMATS.len() as f64) * 30.0 + 14.0;
+        let left = (rect.right() - menu_w).clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+        let top = if rect.bottom() + 4.0 + menu_h <= win_h - 8.0 {
+            rect.bottom() + 4.0
+        } else {
+            (rect.top() - menu_h - 4.0).max(8.0)
+        };
+
         let backdrop = doc.create_element("div")?;
-        backdrop.set_class_name("fixed inset-0 z-40");
-        backdrop.set_attribute("style", "position: fixed; inset: 0; z-index: 40;")?;
+        backdrop.set_class_name("fixed inset-0 z-[1000]");
+        backdrop.set_attribute("style", "position: fixed; inset: 0; z-index: 1000;")?;
 
         let panel = doc.create_element("div")?;
-        panel.set_class_name("fixed z-50 p-1 rounded-lg bg-elevated shadow-lg min-w-[140px]");
+        panel.set_class_name("fixed z-[1001] p-1 rounded-lg bg-elevated shadow-lg min-w-[152px]");
         panel.set_attribute("data-testid", "export-menu-dropdown")?;
         panel.set_attribute(
             "style",
             &format!(
-                "position: fixed; z-index: 50; border: 1px solid var(--frame-border); top: {}px; left: {}px;",
-                rect.bottom() + 4.0,
-                rect.left()
+                "position: fixed; z-index: 1001; border: 1px solid var(--frame-border); top: {top:.1}px; left: {left:.1}px; background-color: var(--elevated); color: var(--foreground, var(--text-primary));",
             ),
         )?;
 
@@ -188,6 +210,7 @@ impl MenuState {
             let copy_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
             copy_btn.set_type("button");
             copy_btn.set_disabled(disabled);
+            copy_btn.set_attribute("data-testid", &format!("export-row-copy-{}", spec.id))?;
             copy_btn.set_class_name(button_class(disabled, false));
             copy_btn.set_attribute(
                 "title",
@@ -204,6 +227,7 @@ impl MenuState {
             let save_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
             save_btn.set_type("button");
             save_btn.set_disabled(disabled);
+            save_btn.set_attribute("data-testid", &format!("export-row-save-{}", spec.id))?;
             save_btn.set_class_name(button_class(disabled, false));
             save_btn.set_attribute(
                 "title",
@@ -225,7 +249,13 @@ impl MenuState {
                     "click",
                     move |e: Event| {
                         e.stop_propagation();
-                        let cb = rc_act.borrow().on_action.clone();
+                        let cb = {
+                            let mut st = rc_act.borrow_mut();
+                            st.feedback = Some((id.to_owned(), "copy".to_owned()));
+                            st.sync_feedback();
+                            st.on_action.clone()
+                        };
+                        schedule_clear_feedback(&rc_act);
                         cb.call2(&JsValue::UNDEFINED, &id.into(), &"copy".into())?;
                         Ok(())
                     },
@@ -238,7 +268,13 @@ impl MenuState {
                     "click",
                     move |e: Event| {
                         e.stop_propagation();
-                        let cb = rc_act.borrow().on_action.clone();
+                        let cb = {
+                            let mut st = rc_act.borrow_mut();
+                            st.feedback = Some((id.to_owned(), "save".to_owned()));
+                            st.sync_feedback();
+                            st.on_action.clone()
+                        };
+                        schedule_clear_feedback(&rc_act);
                         cb.call2(&JsValue::UNDEFINED, &id.into(), &"save".into())?;
                         Ok(())
                     },
@@ -254,8 +290,13 @@ impl MenuState {
         }
 
         let mut st = rc.borrow_mut();
-        st.root.append_child(&backdrop)?;
-        st.root.append_child(&panel)?;
+        if let Some(body) = doc.body() {
+            body.append_child(&backdrop)?;
+            body.append_child(&panel)?;
+        } else {
+            st.root.append_child(&backdrop)?;
+            st.root.append_child(&panel)?;
+        }
         st.popover = Some(PopoverNodes {
             backdrop,
             panel,
@@ -264,6 +305,22 @@ impl MenuState {
         });
         st.sync_feedback();
         Ok(())
+    }
+}
+
+fn schedule_clear_feedback(rc: &Rc<RefCell<MenuState>>) {
+    if let Some(win) = web_sys::window() {
+        let rc_c = Rc::clone(rc);
+        let cb = Closure::once(move || {
+            let mut st = rc_c.borrow_mut();
+            st.feedback = None;
+            st.sync_feedback();
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            1200,
+        );
+        cb.forget();
     }
 }
 

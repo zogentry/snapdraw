@@ -41,6 +41,7 @@ web-sys = { version = "0.3", features = [
     "HtmlButtonElement",
     "HtmlCanvasElement",
     "HtmlElement",
+    "HtmlImageElement",
     "HtmlInputElement",
     "HtmlOptionElement",
     "HtmlSelectElement",

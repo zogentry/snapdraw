@@ -1,4 +1,6 @@
-use super::helpers::{copy_text_to_clipboard, download_data_url, download_text_file, js_point};
+use super::helpers::{
+    copy_text_to_clipboard, download_text_file, export_svg_as_png, js_point, show_toast,
+};
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
     export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf, export_scene_smiles,
@@ -972,6 +974,10 @@ impl DomShell {
 
     pub fn set_export_feedback(&self, _fmt: Option<&str>, _act: Option<&str>) {}
 
+    pub fn show_toast(&self, message: &str) {
+        show_toast(&self.doc, &self.win, message);
+    }
+
     pub fn handle_export(
         &self,
         session: &mut DrawerSession,
@@ -995,21 +1001,36 @@ impl DomShell {
                     &bg_color,
                     only,
                 );
-                self.deliver_text_export(act, "snapdraw-structure.svg", "image/svg+xml", &svg);
+                self.deliver_text_export(
+                    act,
+                    "SVG",
+                    "snapdraw-structure.svg",
+                    "image/svg+xml",
+                    &svg,
+                );
             }
             "png" => {
-                if let Some(url) = self.export_png_data_url() {
-                    if act == "copy" {
-                        copy_text_to_clipboard(&self.win, &url);
-                    } else {
-                        download_data_url(&self.doc, "snapdraw-structure.png", &url);
-                    }
-                }
+                let svg = export_scene_svg(
+                    &session.scene,
+                    &cache,
+                    is_dark,
+                    &bond_color,
+                    &bg_color,
+                    only,
+                );
+                export_svg_as_png(
+                    &self.win,
+                    &self.doc,
+                    &svg,
+                    "snapdraw-structure.png",
+                    act == "copy",
+                );
             }
             "mol" => {
                 let mol = export_scene_mol_v2000(&session.scene, only);
                 self.deliver_text_export(
                     act,
+                    "MOL",
                     "snapdraw-structure.mol",
                     "chemical/x-mdl-molfile",
                     &mol,
@@ -1019,6 +1040,7 @@ impl DomShell {
                 let smiles = export_scene_smiles(&session.scene, only);
                 self.deliver_text_export(
                     act,
+                    "SMILES",
                     "snapdraw-structure.smi",
                     "chemical/x-daylight-smiles",
                     &smiles,
@@ -1028,6 +1050,7 @@ impl DomShell {
                 if let Ok(cdxml) = export_scene_cdxml(&session.scene, only) {
                     self.deliver_text_export(
                         act,
+                        "CDXML",
                         "snapdraw-structure.cdxml",
                         "chemical/x-cdxml",
                         &cdxml,
@@ -1039,6 +1062,7 @@ impl DomShell {
                 if !sdf.is_empty() {
                     self.deliver_text_export(
                         act,
+                        "SDF",
                         "snapdraw-structures.sdf",
                         "chemical/x-mdl-sdfile",
                         &sdf,
@@ -1049,6 +1073,7 @@ impl DomShell {
                 if let Ok(v3) = scene_to_v3_json(&session.scene) {
                     self.deliver_text_export(
                         act,
+                        "SnapDraw JSON",
                         "snapdraw-scene.snapdraw",
                         "application/json",
                         &v3,
@@ -1059,11 +1084,24 @@ impl DomShell {
         self.set_export_feedback(Some(fmt), Some(act));
     }
 
-    fn deliver_text_export(&self, act: &str, filename: &str, mime: &str, content: &str) {
+    fn deliver_text_export(
+        &self,
+        act: &str,
+        label: &str,
+        filename: &str,
+        mime: &str,
+        content: &str,
+    ) {
         if act == "copy" {
-            copy_text_to_clipboard(&self.win, content);
+            copy_text_to_clipboard(&self.win, &self.doc, content);
+            show_toast(
+                &self.doc,
+                &self.win,
+                &format!("Copied {label} to clipboard"),
+            );
         } else {
-            download_text_file(&self.doc, filename, mime, content);
+            download_text_file(&self.win, &self.doc, filename, mime, content);
+            show_toast(&self.doc, &self.win, &format!("Saved {filename}"));
         }
     }
 }
