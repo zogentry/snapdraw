@@ -361,9 +361,13 @@ impl SnapChemDrawer {
             .borrow()
             .codec_registry
             .decode(format, input)?;
-        self.inner.session.borrow_mut().commit_mutation(|draft| {
-            *draft = parsed;
-        });
+        {
+            let mut sess = self.inner.session.borrow_mut();
+            sess.clear_selection();
+            sess.commit_mutation(|draft| {
+                *draft = parsed;
+            });
+        }
         self.flush_sync_and_notify(true);
         Ok(())
     }

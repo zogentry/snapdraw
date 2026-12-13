@@ -343,6 +343,9 @@ impl DrawerSession {
         }
 
         if self.selected_atom_ids.len() != before || self.selected_text_ids.len() != before_texts {
+            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+                self.custom_pivot = None;
+            }
             self.selection_version = self.selection_version.wrapping_add(1);
         }
     }
@@ -420,6 +423,7 @@ impl DrawerSession {
         }
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
+        self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         self.interaction = InteractionState::Idle;
         self.active_editing_text_id = None;

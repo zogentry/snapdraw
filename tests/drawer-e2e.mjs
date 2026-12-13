@@ -91,6 +91,69 @@ try {
   // Dismiss dropdown by clicking stage
   await page.mouse.click(400, 120);
 
+  // 1d. Active selection underglow & transform toolbar clear immediately on first non-selection draw action
+  const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
+  await page.evaluate(() => window.snapdraw.loadExample('caffeine'));
+  const stageBox = await page.locator('[data-testid="rust-canvas-stage"] canvas').first().boundingBox();
+  assert.ok(stageBox && stageBox.width > 300 && stageBox.height > 250, 'caffeine stage must be sized');
+
+  const countUnderglowPixels = () => page.evaluate(() => {
+    const canvas = document.querySelector('canvas[data-rust-viewport="true"]');
+    const ctx = canvas.getContext('2d');
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      // Light-theme selection underglow is #10b981 (rgb(16, 185, 129))
+      if (g > 140 && r < 60 && g - r > 80 && b > 90) count++;
+    }
+    return count;
+  });
+
+  // Select Caffeine via Ctrl/Cmd+A and confirm non-zero selection, visible transform toolbar, and underglow pixels
+  await page.mouse.move(stageBox.x + 20, stageBox.y + 20);
+  await page.keyboard.press(`${mod}+a`);
+  const selCaf = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(selCaf.selectedAtomIds.length, 14, `expected 14 selected caffeine atoms, got ${selCaf.selectedAtomIds.length}`);
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+  const glowBefore = await countUnderglowPixels();
+  assert.ok(glowBefore > 50, `expected visible selection underglow pixels on caffeine, got ${glowBefore}`);
+
+  // Switching drawing tool preserves selection until an actual draw action starts
+  await page.locator('[data-tool="single"]').click();
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 14);
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+
+  // Pointer-down on a caffeine atom to grow a bond clears selection, hides transform toolbar, and clears underglow immediately
+  const targetAtom = selCaf.atoms[0];
+  await page.mouse.move(targetAtom.screenX, targetAtom.screenY);
+  await page.mouse.down();
+  const snapOnDown = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(snapOnDown.selectedAtomIds.length, 0, 'selection count must become 0 immediately on draw pointer-down');
+  await page.getByTestId('transform-rotate').waitFor({ state: 'hidden', timeout: 5000 });
+  const glowOnDown = await countUnderglowPixels();
+  assert.equal(glowOnDown, 0, `expected selection underglow pixels to clear on draw pointer-down, got ${glowOnDown}`);
+  await page.mouse.move(targetAtom.screenX + 40, targetAtom.screenY, { steps: 4 });
+  await page.mouse.up();
+  const snapAfterDraw = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(snapAfterDraw.selectedAtomIds.length, 0, 'selection count must remain 0 after draw commit');
+  assert.ok(snapAfterDraw.atoms.length > 14, 'bond draw should add atom');
+  assert.equal(await countUnderglowPixels(), 0, 'underglow pixels must stay cleared after draw commit');
+
+  // Re-select via sidebar row, move pointer off sidebar, and single-click empty canvas with ring-6 tool
+  await page.locator('[data-testid^="canvas-item-row-"]').first().click();
+  await page.mouse.move(stageBox.x + 80, stageBox.y + 80);
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+  assert.ok((await countUnderglowPixels()) > 50, 'expected underglow pixels after re-selecting caffeine');
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.click(stageBox.x + 90, stageBox.y + 90);
+  const snapAfterRing = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(snapAfterRing.selectedAtomIds.length, 0, 'selection count must become 0 after ring click');
+  await page.getByTestId('transform-rotate').waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal(await countUnderglowPixels(), 0, 'underglow pixels must clear after ring click');
+
   // 2. `?blank=1` starts completely empty
   await page.goto(`${origin}/index.html?blank=1`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
@@ -136,7 +199,6 @@ try {
   assert.equal(afterFused.bonds.length, 17, `expected 17 bonds after bond fusion, got ${afterFused.bonds.length}`);
 
   // Undo twice (back to 6 atoms), then redo once (11 atoms)
-  const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
   await page.keyboard.press(`${mod}+z`);
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 11);
   await page.keyboard.press(`${mod}+z`);
