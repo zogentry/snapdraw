@@ -194,12 +194,110 @@ try {
   await page.keyboard.press(`${mod}+z`);
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, atomsBeforeExtPaste);
 
-  // 6. Theme selector cycles light -> dark -> mocha -> nord cleanly
-  for (const themeId of ['dark', 'mocha', 'nord', 'light']) {
-    await page.getByTestId('snapdraw-theme-select').selectOption(themeId);
-    const applied = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
-    assert.equal(applied, themeId, `expected data-theme=${themeId}`);
+  // 6. Icon theme menu replaces <select>, stays unclipped, closes on outside click / Escape, and cycles themes
+  assert.equal(
+    await page.getByTestId('snapdraw-theme-select').count(),
+    0,
+    'legacy <select data-testid="snapdraw-theme-select"> must be removed',
+  );
+  const themeBtn = page.getByTestId('snapdraw-theme-btn');
+  const themeMenu = page.getByTestId('snapdraw-theme-menu');
+  await themeBtn.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await themeBtn.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(await themeBtn.getAttribute('aria-expanded'), 'false');
+  await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  const initialIconInfo = await page.evaluate(() => {
+    const svg = document.querySelector('[data-testid="snapdraw-theme-btn"] svg');
+    if (!svg) return null;
+    const r = svg.getBoundingClientRect();
+    return {
+      fill: svg.getAttribute('fill'),
+      w: r.width,
+      h: r.height,
+      path: svg.querySelector('path')?.getAttribute('d') || '',
+    };
+  });
+  assert.ok(initialIconInfo, 'snapdraw-theme-btn must render an SVG icon');
+  assert.equal(initialIconInfo.fill, 'currentColor');
+  assert.ok(
+    initialIconInfo.w >= 16 && initialIconInfo.w <= 20 && initialIconInfo.h >= 16 && initialIconInfo.h <= 20,
+    `expected theme trigger SVG 16-20px, got ${JSON.stringify(initialIconInfo)}`,
+  );
+
+  // Open menu and verify all 5 options render unclipped inside viewport
+  await themeBtn.click();
+  await themeMenu.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await themeBtn.getAttribute('aria-expanded'), 'true');
+  const menuBox = await themeMenu.boundingBox();
+  assert.ok(
+    menuBox && menuBox.width > 0 && menuBox.height > 0 && menuBox.x >= 0 && menuBox.y >= 0 && menuBox.x + menuBox.width <= 1280 && menuBox.y + menuBox.height <= 820,
+    `theme menu must not be clipped by header or viewport: ${JSON.stringify(menuBox)}`,
+  );
+
+  const optionSvgPaths = {};
+  for (const optId of ['auto', 'light', 'dark', 'nord', 'mocha']) {
+    const opt = page.getByTestId(`snapdraw-theme-option-${optId}`);
+    await opt.waitFor({ state: 'visible', timeout: 5000 });
+    assert.equal(await opt.getAttribute('role'), 'menuitem');
+    const optBox = await opt.boundingBox();
+    assert.ok(
+      optBox && optBox.width > 0 && optBox.height > 0 && optBox.x >= 0 && optBox.y >= 0 && optBox.x + optBox.width <= 1280 && optBox.y + optBox.height <= 820,
+      `theme option ${optId} clipped: ${JSON.stringify(optBox)}`,
+    );
+    optionSvgPaths[optId] = await opt.locator('svg path').getAttribute('d');
+    assert.ok(optionSvgPaths[optId]?.length > 10, `expected SVG path on theme option ${optId}`);
   }
+  assert.equal(
+    await page.getByTestId('snapdraw-theme-option-light').getAttribute('data-active'),
+    'true',
+  );
+
+  // Outside click (on header brand) closes menu without mutating the canvas
+  await page.locator('.sd-brand').click();
+  await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal(await themeBtn.getAttribute('aria-expanded'), 'false');
+
+  // Reopen and press Escape closes menu
+  await themeBtn.click();
+  await themeMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal(await themeBtn.getAttribute('aria-expanded'), 'false');
+
+  // Cycle through dark -> nord -> auto -> mocha via UI dropdown options
+  for (const themeId of ['dark', 'nord', 'auto', 'mocha']) {
+    await themeBtn.click();
+    await themeMenu.waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByTestId(`snapdraw-theme-option-${themeId}`).click();
+    await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
+    const stateAfter = await page.evaluate(() => ({
+      dataTheme: document.documentElement.getAttribute('data-theme'),
+      triggerPath: document.querySelector('[data-testid="snapdraw-theme-btn"] svg path')?.getAttribute('d') || '',
+      stored: localStorage.getItem('snapdraw.theme'),
+    }));
+    assert.equal(stateAfter.stored, themeId, `expected localStorage theme=${themeId}`);
+    assert.equal(stateAfter.triggerPath, optionSvgPaths[themeId], `trigger icon must match ${themeId}`);
+    if (themeId === 'auto') {
+      assert.ok(stateAfter.dataTheme === 'light' || stateAfter.dataTheme === 'dark');
+    } else {
+      assert.equal(stateAfter.dataTheme, themeId, `expected data-theme=${themeId}`);
+    }
+  }
+
+  // Verify ICON_COFFEE path specifically on mocha + active highlight in menu
+  const ICON_COFFEE_PATH_PREFIX = 'M80 56V24a8 8 0 0 1 16 0v32';
+  const mochaTriggerPath = await page.locator('[data-testid="snapdraw-theme-btn"] svg path').getAttribute('d');
+  assert.ok(
+    mochaTriggerPath?.startsWith(ICON_COFFEE_PATH_PREFIX),
+    `expected mocha trigger SVG to be ICON_COFFEE, got ${mochaTriggerPath}`,
+  );
+  await themeBtn.click();
+  await themeMenu.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await page.getByTestId('snapdraw-theme-option-mocha').getAttribute('data-active'), 'true');
+  assert.equal(await page.getByTestId('snapdraw-theme-option-light').getAttribute('data-active'), 'false');
+  await page.keyboard.press('Escape');
+  await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
 
   // 7. Export API & Save `.snapdraw` download
   const [svg, mol, v3] = await page.evaluate(() => [
@@ -216,11 +314,22 @@ try {
   const download = await downloadPromise;
   assert.equal(download.suggestedFilename(), 'snapdraw-scene.snapdraw');
 
-  // 8. localStorage persistence across reload (without ?blank=1)
+  // 8. localStorage persistence across reload (without ?blank=1) for scene AND mocha theme
   await page.goto(`${origin}/index.html`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => Boolean(window.snapdraw && window.snapdraw.ready), { timeout: 10000 });
   const reloadedSmiles = await page.evaluate(() => window.snapdraw.exportSmiles());
   assert.equal(reloadedSmiles, aspirinSmiles, 'localStorage should persist last scene across reload');
+  const reloadedTheme = await page.evaluate(() => ({
+    dataTheme: document.documentElement.getAttribute('data-theme'),
+    triggerPath: document.querySelector('[data-testid="snapdraw-theme-btn"] svg path')?.getAttribute('d') || '',
+    mochaActive: document.querySelector('[data-testid="snapdraw-theme-option-mocha"]')?.getAttribute('data-active'),
+  }));
+  assert.equal(reloadedTheme.dataTheme, 'mocha', 'mocha theme must persist across reload');
+  assert.equal(reloadedTheme.mochaActive, 'true', 'mocha option must stay highlighted after reload');
+  assert.ok(
+    reloadedTheme.triggerPath.startsWith(ICON_COFFEE_PATH_PREFIX),
+    'mocha trigger ICON_COFFEE must persist across reload',
+  );
 
   // 9. Open Help modal & verify standalone copy (no notebook/cloud sync copy)
   await page.getByTestId('drawer-help-btn').click();

@@ -7,7 +7,10 @@ pub mod theme;
 #[cfg(target_arch = "wasm32")]
 mod web_app {
     use crate::examples::{build_example_scene, EXAMPLES};
-    use crate::theme::{apply_theme_vars, ensure_shell_styles, system_prefers_dark};
+    use crate::theme::{
+        apply_theme_vars, ensure_shell_styles, normalize_theme_mode, system_prefers_dark,
+        ThemeSwitcher,
+    };
     use js_sys::{Array, Reflect, JSON};
     use serde_json::Value;
     use snapdraw_drawer::{DrawerOptions, SnapChemDrawer};
@@ -18,9 +21,9 @@ mod web_app {
     use std::rc::Rc;
     use wasm_bindgen::{prelude::*, JsCast};
     use web_sys::{
-        Blob, BlobPropertyBag, Document, Event, FileReader, HtmlAnchorElement, HtmlButtonElement,
-        HtmlElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement, Storage, Url,
-        UrlSearchParams, Window,
+        Blob, BlobPropertyBag, Document, Element, Event, FileReader, HtmlAnchorElement,
+        HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement,
+        KeyboardEvent, Storage, Url, UrlSearchParams, Window,
     };
 
     const SCENE_STORAGE_KEY: &str = "snapdraw.scene.v3";
@@ -77,13 +80,16 @@ mod web_app {
         }
     }
 
-    fn normalize_theme_mode(raw: &str) -> &str {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "system" | "auto" => "auto",
-            "dark" => "dark",
-            "mocha" => "mocha",
-            "nord" => "nord",
-            _ => "light",
+    fn apply_theme_mode(drawer: &SnapChemDrawer, win: &Window, raw_id: &str) -> bool {
+        let mode = normalize_theme_mode(raw_id);
+        drawer.set_system_prefers_dark(system_prefers_dark());
+        if drawer.set_theme(mode).is_ok() {
+            if let Some(ls) = local_storage(win) {
+                let _ = ls.set_item(THEME_STORAGE_KEY, mode);
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -108,7 +114,7 @@ mod web_app {
     fn install_window_bridge(
         win: &Window,
         drawer: SnapChemDrawer,
-        theme_select: HtmlSelectElement,
+        theme_ui: ThemeSwitcher,
         examples_select: HtmlSelectElement,
         suppress_save: Rc<Cell<bool>>,
     ) -> Result<(), JsValue> {
@@ -171,20 +177,14 @@ mod web_app {
         }
         {
             let d = drawer.clone();
-            let sel = theme_select.clone();
+            let tui = theme_ui;
             let w = win.clone();
             let cb = Closure::wrap(Box::new(move |id: String| {
-                let mode = normalize_theme_mode(&id);
-                d.set_system_prefers_dark(system_prefers_dark());
-                match d.set_theme(mode) {
-                    Ok(_) => {
-                        sel.set_value(mode);
-                        if let Some(ls) = local_storage(&w) {
-                            let _ = ls.set_item(THEME_STORAGE_KEY, mode);
-                        }
-                        JsValue::TRUE
-                    }
-                    Err(_) => JsValue::FALSE,
+                if apply_theme_mode(&d, &w, &id) {
+                    tui.sync_active(&d.theme_mode());
+                    JsValue::TRUE
+                } else {
+                    JsValue::FALSE
                 }
             }) as Box<dyn FnMut(String) -> JsValue>);
             Reflect::set(&obj, &JsValue::from_str("setTheme"), cb.as_ref())?;
@@ -288,6 +288,101 @@ mod web_app {
         Ok(())
     }
 
+    fn wire_theme_switcher(
+        win: &Window,
+        doc: &Document,
+        header: &Element,
+        drawer: &SnapChemDrawer,
+        theme_ui: &ThemeSwitcher,
+    ) -> Result<(), JsValue> {
+        {
+            let tui = theme_ui.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                let next = !tui.is_open();
+                tui.set_open(&w, next);
+            }) as Box<dyn FnMut(Event)>);
+            theme_ui
+                .trigger_btn
+                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+        for &(mode, ref btn) in &theme_ui.items {
+            let d = drawer.clone();
+            let w = win.clone();
+            let tui = theme_ui.clone();
+            let btn_c = btn.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                apply_theme_mode(&d, &w, mode);
+                tui.set_open(&w, false);
+                let _ = btn_c.blur();
+            }) as Box<dyn FnMut(Event)>);
+            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+        for ev_name in ["pointerdown", "click"] {
+            let tui = theme_ui.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |ev: Event| {
+                if tui.is_open() && !tui.contains_target(ev.target()) {
+                    tui.set_open(&w, false);
+                }
+            }) as Box<dyn FnMut(Event)>);
+            doc.add_event_listener_with_callback_and_bool(
+                ev_name,
+                cb.as_ref().unchecked_ref(),
+                true,
+            )?;
+            cb.forget();
+        }
+        {
+            let tui = theme_ui.clone();
+            let w = win.clone();
+            let doc_c = doc.clone();
+            let cb = Closure::wrap(Box::new(move |ev: Event| {
+                let Ok(ke) = ev.dyn_into::<KeyboardEvent>() else {
+                    return;
+                };
+                if ke.key() == "Escape" && tui.is_open() {
+                    ke.prevent_default();
+                    ke.stop_propagation();
+                    let focus_back = doc_c
+                        .active_element()
+                        .is_some_and(|el| tui.menu.contains(Some(&el)));
+                    tui.set_open(&w, false);
+                    if focus_back {
+                        let _ = tui.trigger_btn.focus();
+                    }
+                }
+            }) as Box<dyn FnMut(Event)>);
+            win.add_event_listener_with_callback_and_bool(
+                "keydown",
+                cb.as_ref().unchecked_ref(),
+                true,
+            )?;
+            cb.forget();
+        }
+        {
+            let tui = theme_ui.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                tui.reposition(&w);
+            }) as Box<dyn FnMut(Event)>);
+            win.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+        {
+            let tui = theme_ui.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                tui.reposition(&w);
+            }) as Box<dyn FnMut(Event)>);
+            header.add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+        Ok(())
+    }
+
     #[wasm_bindgen]
     pub fn boot_snapdraw() -> Result<(), JsValue> {
         let win = web_sys::window().ok_or_else(|| JsValue::from_str("No window"))?;
@@ -357,20 +452,12 @@ mod web_app {
         ));
         controls.append_child(&save_btn)?;
 
-        let theme_select: HtmlSelectElement = doc.create_element("select")?.dyn_into()?;
-        theme_select.set_class_name("sd-select");
-        theme_select.set_attribute("data-testid", "snapdraw-theme-select")?;
-        theme_select.set_attribute("aria-label", "Theme")?;
-        for (id, label) in [
-            ("auto", "Theme: System"),
-            ("light", "Theme: Light"),
-            ("dark", "Theme: Dark"),
-            ("mocha", "Theme: Mocha"),
-            ("nord", "Theme: Nord"),
-        ] {
-            add_option(&doc, &theme_select, id, label)?;
-        }
-        controls.append_child(&theme_select)?;
+        let saved_theme = local_storage(&win)
+            .and_then(|s| s.get_item(THEME_STORAGE_KEY).ok().flatten())
+            .map(|t| normalize_theme_mode(&t).to_owned())
+            .unwrap_or_else(|| "light".to_owned());
+
+        let theme_ui = ThemeSwitcher::mount(&doc, &controls, &saved_theme)?;
 
         let gh_link = doc.create_element("a")?;
         gh_link.set_class_name("sd-link");
@@ -388,11 +475,6 @@ mod web_app {
         drawer_host.set_class_name("sd-drawer-host");
         stage.append_child(&drawer_host)?;
 
-        let saved_theme = local_storage(&win)
-            .and_then(|s| s.get_item(THEME_STORAGE_KEY).ok().flatten())
-            .map(|t| normalize_theme_mode(&t).to_owned())
-            .unwrap_or_else(|| "light".to_owned());
-
         let drawer = SnapChemDrawer::new(DrawerOptions {
             initial_theme_id: saved_theme.clone(),
             ..DrawerOptions::default()
@@ -402,7 +484,7 @@ mod web_app {
             .mount(&drawer_host)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-        theme_select.set_value(&saved_theme);
+        theme_ui.sync_active(&drawer.theme_mode());
         apply_theme_vars(&doc, &drawer.active_theme());
 
         let suppress_save = Rc::new(Cell::new(true));
@@ -440,11 +522,14 @@ mod web_app {
             });
         }
 
-        // Sync theme selector + document variables on theme change
+        // Sync theme switcher UI + document variables on theme change
         {
             let doc_c = doc.clone();
+            let d_c = drawer.clone();
+            let tui = theme_ui.clone();
             drawer.on_theme_change(move |active| {
                 apply_theme_vars(&doc_c, active);
+                tui.sync_active(&d_c.theme_mode());
             });
         }
 
@@ -530,24 +615,7 @@ mod web_app {
             cb.forget();
         }
 
-        // Theme selector handler
-        {
-            let d = drawer.clone();
-            let sel = theme_select.clone();
-            let w = win.clone();
-            let cb = Closure::wrap(Box::new(move |_: Event| {
-                let mode = normalize_theme_mode(&sel.value()).to_owned();
-                d.set_system_prefers_dark(system_prefers_dark());
-                if d.set_theme(&mode).is_ok() {
-                    if let Some(ls) = local_storage(&w) {
-                        let _ = ls.set_item(THEME_STORAGE_KEY, &mode);
-                    }
-                }
-                let _ = sel.blur();
-            }) as Box<dyn FnMut(Event)>);
-            theme_select.add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
+        wire_theme_switcher(&win, &doc, &header, &drawer, &theme_ui)?;
 
         // System dark mode listener
         if let Ok(Some(mql)) = win.match_media("(prefers-color-scheme: dark)") {
@@ -559,7 +627,7 @@ mod web_app {
             cb.forget();
         }
 
-        install_window_bridge(&win, drawer, theme_select, examples_select, suppress_save)?;
+        install_window_bridge(&win, drawer, theme_ui, examples_select, suppress_save)?;
         Ok(())
     }
 }
