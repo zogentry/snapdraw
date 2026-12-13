@@ -335,6 +335,13 @@ impl DrawerSession {
             self.hovered_text_id = None;
         }
         if self
+            .hovered_mol_id
+            .as_ref()
+            .is_some_and(|mid| !self.scene.atoms.iter().any(|a| &a.molecule_id == mid))
+        {
+            self.hovered_mol_id = None;
+        }
+        if self
             .active_editing_text_id
             .as_deref()
             .is_some_and(|id| !valid_texts.contains(id))
@@ -428,6 +435,7 @@ impl DrawerSession {
         self.interaction = InteractionState::Idle;
         self.active_editing_text_id = None;
         self.hovered_text_id = None;
+        self.hovered_mol_id = None;
         self.hover = HoverPlan::empty();
         self.after_scene_change(notify);
     }

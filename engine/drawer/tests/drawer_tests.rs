@@ -2829,3 +2829,54 @@ fn selection_preserved_for_selection_drag_modifiers_transforms_and_zoom_pan() {
     sess.handle_pointer(PointerKind::Up, 70.0, 70.0, 70.0, 70.0, 0, false, false);
     assert_eq!(sess.selected_atom_ids.len(), 5);
 }
+
+#[test]
+fn stale_hovered_mol_id_clears_on_pointer_clear_selection_prune_and_load_scene() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 6, "x": 150.0, "y": 150.0 }));
+    let mol_id = sess.scene.atoms[0].molecule_id.clone();
+
+    // (a) Canvas pointer move / down clears sidebar molecule hover even if mouseleave never fired.
+    sess.hovered_mol_id = Some(mol_id.clone());
+    sess.handle_pointer(PointerKind::Move, 20.0, 20.0, 20.0, 20.0, 0, false, false);
+    assert!(
+        sess.hovered_mol_id.is_none(),
+        "expected canvas pointer move to clear hovered_mol_id"
+    );
+
+    sess.hovered_mol_id = Some(mol_id.clone());
+    sess.set_tool("ring-6").unwrap();
+    sess.handle_pointer(PointerKind::Down, 40.0, 40.0, 40.0, 40.0, 0, false, false);
+    assert!(
+        sess.hovered_mol_id.is_none(),
+        "expected canvas pointer down to clear hovered_mol_id"
+    );
+    sess.handle_pointer(PointerKind::Up, 40.0, 40.0, 40.0, 40.0, 0, false, false);
+
+    // (b) Explicit clear_selection clears hovered_mol_id even when no atoms are selected.
+    sess.hovered_mol_id = Some(mol_id.clone());
+    sess.clear_selection();
+    assert!(
+        sess.hovered_mol_id.is_none(),
+        "expected clear_selection() to clear hovered_mol_id"
+    );
+
+    // (c) Deleting the hovered molecule prunes hovered_mol_id inside after_scene_change/prune_selection.
+    sess.hovered_mol_id = Some(mol_id.clone());
+    sess.delete_molecule(&mol_id);
+    assert!(!sess.scene.atoms.iter().any(|a| a.molecule_id == mol_id));
+    assert!(
+        sess.hovered_mol_id.is_none(),
+        "expected deleting hovered molecule to clear hovered_mol_id"
+    );
+
+    // (d) load_scene replaces scene and clears hovered_mol_id.
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 5, "x": 200.0, "y": 200.0 }));
+    let mol2 = sess.scene.atoms[0].molecule_id.clone();
+    sess.hovered_mol_id = Some(mol2);
+    sess.load_scene(snapdraw_core::model::SceneSnapshot::default(), true, false);
+    assert!(
+        sess.hovered_mol_id.is_none(),
+        "expected load_scene() to clear hovered_mol_id"
+    );
+}

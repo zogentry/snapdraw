@@ -281,6 +281,7 @@ impl DrawerSession {
     ) {
         self.shift_held = shift;
         self.last_pointer_world = Some(Point::new(wx, wy));
+        self.hovered_mol_id = None;
 
         match kind {
             super::PointerKind::Move => self.handle_pointer_move(sx, sy, wx, wy, shift),

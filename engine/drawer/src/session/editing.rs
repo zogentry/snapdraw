@@ -41,6 +41,7 @@ impl DrawerSession {
     }
 
     pub fn clear_selection(&mut self) {
+        self.hovered_mol_id = None;
         if !self.selected_atom_ids.is_empty()
             || !self.selected_text_ids.is_empty()
             || self.custom_pivot.is_some()
