@@ -33,7 +33,7 @@ pub fn normalize_save_filename(raw: &str) -> String {
 
 #[cfg(target_arch = "wasm32")]
 mod web_app {
-    use crate::examples::{build_example_scene, EXAMPLES};
+    use crate::examples::{build_example_scene, ExamplePicker};
     use crate::theme::{
         apply_theme_vars, ensure_shell_styles, normalize_theme_mode, system_prefers_dark,
         ThemeSwitcher,
@@ -42,15 +42,16 @@ mod web_app {
     use serde_json::Value;
     use snapdraw_drawer::{DrawerOptions, SnapChemDrawer};
     use snapdraw_ui_primitives::ui::icons::{
-        render_svg_class, ICON_EXPORT, ICON_FOLDER_OPEN, ICON_SNAPCHEM_TREE,
+        render_svg_class, render_svg_icon, ICON_FLOPPY_DISK, ICON_FOLDER_OPEN, ICON_GITHUB_LOGO,
+        ICON_SNAPCHEM_TREE,
     };
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use wasm_bindgen::{prelude::*, JsCast};
     use web_sys::{
         Blob, BlobPropertyBag, Document, Element, Event, FileReader, HtmlAnchorElement,
-        HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlOptionElement, HtmlSelectElement,
-        KeyboardEvent, Storage, Url, UrlSearchParams, Window,
+        HtmlButtonElement, HtmlElement, HtmlInputElement, KeyboardEvent, Storage, Url,
+        UrlSearchParams, Window,
     };
 
     const SCENE_STORAGE_KEY: &str = "snapdraw.scene.v3";
@@ -142,7 +143,7 @@ mod web_app {
         win: &Window,
         drawer: SnapChemDrawer,
         theme_ui: ThemeSwitcher,
-        examples_select: HtmlSelectElement,
+        example_ui: ExamplePicker,
         suppress_save: Rc<Cell<bool>>,
     ) -> Result<(), JsValue> {
         let obj = js_sys::Object::new();
@@ -247,7 +248,7 @@ mod web_app {
         }
         {
             let d = drawer.clone();
-            let ex_sel = examples_select.clone();
+            let ex_ui = example_ui;
             let sup = suppress_save.clone();
             let cb = Closure::wrap(Box::new(move |id: String| {
                 if let Some(scene) = build_example_scene(&id) {
@@ -256,7 +257,7 @@ mod web_app {
                     d.zoom_to_fit_max(1.0);
                     d.render_now();
                     sup.set(false);
-                    ex_sel.set_value(&id);
+                    ex_ui.sync_active(Some(&id));
                     true
                 } else {
                     false
@@ -302,34 +303,43 @@ mod web_app {
         Ok(())
     }
 
-    fn add_option(
-        doc: &Document,
-        select: &HtmlSelectElement,
-        value: &str,
-        label: &str,
-    ) -> Result<(), JsValue> {
-        let opt: HtmlOptionElement = doc.create_element("option")?.dyn_into()?;
-        opt.set_value(value);
-        opt.set_text_content(Some(label));
-        select.append_child(&opt)?;
-        Ok(())
-    }
-
-    fn wire_theme_switcher(
+    fn wire_header_menus(
         win: &Window,
         doc: &Document,
         header: &Element,
         drawer: &SnapChemDrawer,
         theme_ui: &ThemeSwitcher,
+        example_ui: &ExamplePicker,
+        suppress_save: &Rc<Cell<bool>>,
     ) -> Result<(), JsValue> {
         {
             let tui = theme_ui.clone();
+            let eui = example_ui.clone();
             let w = win.clone();
             let cb = Closure::wrap(Box::new(move |_: Event| {
                 let next = !tui.is_open();
+                if next && eui.is_open() {
+                    eui.set_open(&w, false);
+                }
                 tui.set_open(&w, next);
             }) as Box<dyn FnMut(Event)>);
             theme_ui
+                .trigger_btn
+                .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
+        {
+            let tui = theme_ui.clone();
+            let eui = example_ui.clone();
+            let w = win.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                let next = !eui.is_open();
+                if next && tui.is_open() {
+                    tui.set_open(&w, false);
+                }
+                eui.set_open(&w, next);
+            }) as Box<dyn FnMut(Event)>);
+            example_ui
                 .trigger_btn
                 .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
             cb.forget();
@@ -347,12 +357,45 @@ mod web_app {
             btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
             cb.forget();
         }
+        for &(example_id, ref btn) in &example_ui.items {
+            let d = drawer.clone();
+            let w = win.clone();
+            let eui = example_ui.clone();
+            let sup = Rc::clone(suppress_save);
+            let btn_c = btn.clone();
+            let cb = Closure::wrap(Box::new(move |_: Event| {
+                if let Some(scene) = build_example_scene(example_id) {
+                    sup.set(true);
+                    d.load_scene(scene, true, true);
+                    d.zoom_to_fit_max(1.0);
+                    d.render_now();
+                    sup.set(false);
+                    eui.sync_active(Some(example_id));
+                    if example_id == "blank" {
+                        if let Some(ls) = local_storage(&w) {
+                            let _ = ls.remove_item(SCENE_STORAGE_KEY);
+                        }
+                    } else if let (Some(ls), Ok(v3)) = (local_storage(&w), d.export_v3()) {
+                        let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
+                    }
+                }
+                eui.set_open(&w, false);
+                let _ = btn_c.blur();
+            }) as Box<dyn FnMut(Event)>);
+            btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
+            cb.forget();
+        }
         for ev_name in ["pointerdown", "click"] {
             let tui = theme_ui.clone();
+            let eui = example_ui.clone();
             let w = win.clone();
             let cb = Closure::wrap(Box::new(move |ev: Event| {
-                if tui.is_open() && !tui.contains_target(ev.target()) {
+                let target = ev.target();
+                if tui.is_open() && !tui.contains_target(target.clone()) {
                     tui.set_open(&w, false);
+                }
+                if eui.is_open() && !eui.contains_target(target) {
+                    eui.set_open(&w, false);
                 }
             }) as Box<dyn FnMut(Event)>);
             doc.add_event_listener_with_callback_and_bool(
@@ -364,13 +407,17 @@ mod web_app {
         }
         {
             let tui = theme_ui.clone();
+            let eui = example_ui.clone();
             let w = win.clone();
             let doc_c = doc.clone();
             let cb = Closure::wrap(Box::new(move |ev: Event| {
                 let Ok(ke) = ev.dyn_into::<KeyboardEvent>() else {
                     return;
                 };
-                if ke.key() == "Escape" && tui.is_open() {
+                if ke.key() != "Escape" {
+                    return;
+                }
+                if tui.is_open() {
                     ke.prevent_default();
                     ke.stop_propagation();
                     let focus_back = doc_c
@@ -379,6 +426,17 @@ mod web_app {
                     tui.set_open(&w, false);
                     if focus_back {
                         let _ = tui.trigger_btn.focus();
+                    }
+                }
+                if eui.is_open() {
+                    ke.prevent_default();
+                    ke.stop_propagation();
+                    let focus_back = doc_c
+                        .active_element()
+                        .is_some_and(|el| eui.menu.contains(Some(&el)));
+                    eui.set_open(&w, false);
+                    if focus_back {
+                        let _ = eui.trigger_btn.focus();
                     }
                 }
             }) as Box<dyn FnMut(Event)>);
@@ -391,18 +449,22 @@ mod web_app {
         }
         {
             let tui = theme_ui.clone();
+            let eui = example_ui.clone();
             let w = win.clone();
             let cb = Closure::wrap(Box::new(move |_: Event| {
                 tui.reposition(&w);
+                eui.reposition(&w);
             }) as Box<dyn FnMut(Event)>);
             win.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref())?;
             cb.forget();
         }
         {
             let tui = theme_ui.clone();
+            let eui = example_ui.clone();
             let w = win.clone();
             let cb = Closure::wrap(Box::new(move |_: Event| {
                 tui.reposition(&w);
+                eui.reposition(&w);
             }) as Box<dyn FnMut(Event)>);
             header.add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref())?;
             cb.forget();
@@ -628,14 +690,7 @@ mod web_app {
         controls.set_class_name("sd-controls");
         header.append_child(&controls)?;
 
-        let examples_select: HtmlSelectElement = doc.create_element("select")?.dyn_into()?;
-        examples_select.set_class_name("sd-select");
-        examples_select.set_attribute("data-testid", "snapdraw-examples")?;
-        examples_select.set_attribute("aria-label", "Load example structure")?;
-        for ex in EXAMPLES {
-            add_option(&doc, &examples_select, ex.id, ex.label)?;
-        }
-        controls.append_child(&examples_select)?;
+        let example_ui = ExamplePicker::mount(&doc, &controls, None)?;
 
         let file_input: HtmlInputElement = doc.create_element("input")?.dyn_into()?;
         file_input.set_type("file");
@@ -646,23 +701,21 @@ mod web_app {
 
         let open_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
         open_btn.set_type("button");
-        open_btn.set_class_name("sd-control-btn");
+        open_btn.set_class_name("sd-icon-btn");
         open_btn.set_attribute("data-testid", "snapdraw-open-btn")?;
-        open_btn.set_inner_html(&format!(
-            "{}<span>Open</span>",
-            render_svg_class(ICON_FOLDER_OPEN, "w-3.5 h-3.5")
-        ));
+        open_btn.set_attribute("title", "Open file (.snapdraw, .mol, .sdf, .cdxml, .smi)")?;
+        open_btn.set_attribute("aria-label", "Open file")?;
+        open_btn.set_inner_html(&render_svg_icon(ICON_FOLDER_OPEN, 18));
         controls.append_child(&open_btn)?;
 
         let save_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
         save_btn.set_type("button");
-        save_btn.set_class_name("sd-control-btn");
+        save_btn.set_class_name("sd-icon-btn");
         save_btn.set_attribute("data-testid", "snapdraw-save-btn")?;
+        save_btn.set_attribute("title", "Save .snapdraw")?;
+        save_btn.set_attribute("aria-label", "Save .snapdraw")?;
         save_btn.set_attribute("aria-haspopup", "dialog")?;
-        save_btn.set_inner_html(&format!(
-            "{}<span>Save .snapdraw</span>",
-            render_svg_class(ICON_EXPORT, "w-3.5 h-3.5")
-        ));
+        save_btn.set_inner_html(&render_svg_icon(ICON_FLOPPY_DISK, 18));
         controls.append_child(&save_btn)?;
 
         let saved_theme = local_storage(&win)
@@ -673,11 +726,14 @@ mod web_app {
         let theme_ui = ThemeSwitcher::mount(&doc, &controls, &saved_theme)?;
 
         let gh_link = doc.create_element("a")?;
-        gh_link.set_class_name("sd-link");
+        gh_link.set_class_name("sd-icon-btn");
+        gh_link.set_attribute("data-testid", "snapdraw-github-link")?;
         gh_link.set_attribute("href", "https://github.com/zogentry/snapdraw")?;
         gh_link.set_attribute("target", "_blank")?;
         gh_link.set_attribute("rel", "noopener noreferrer")?;
-        gh_link.set_text_content(Some("GitHub"));
+        gh_link.set_attribute("title", "View on GitHub")?;
+        gh_link.set_attribute("aria-label", "SnapDraw on GitHub")?;
+        gh_link.set_inner_html(&render_svg_icon(ICON_GITHUB_LOGO, 18));
         controls.append_child(&gh_link)?;
 
         let stage = doc.create_element("main")?;
@@ -708,18 +764,19 @@ mod web_app {
         // Initial scene restore unless `?blank=1` is requested
         let start_blank = query_param_is_truthy(&win, "blank");
         if start_blank {
-            examples_select.set_value("blank");
+            example_ui.sync_active(Some("blank"));
         } else if let Some(saved_v3) =
             local_storage(&win).and_then(|s| s.get_item(SCENE_STORAGE_KEY).ok().flatten())
         {
             if drawer.import_v3(&saved_v3).is_ok() {
                 drawer.render_now();
+                example_ui.sync_active(None);
             }
         } else if let Some(caffeine) = build_example_scene("caffeine") {
             drawer.load_scene(caffeine, true, false);
             drawer.zoom_to_fit_max(1.0);
             drawer.render_now();
-            examples_select.set_value("caffeine");
+            example_ui.sync_active(Some("caffeine"));
         }
         suppress_save.set(false);
 
@@ -749,35 +806,6 @@ mod web_app {
             });
         }
 
-        // Example selector handler
-        {
-            let d = drawer.clone();
-            let sel = examples_select.clone();
-            let sup = suppress_save.clone();
-            let w = win.clone();
-            let cb = Closure::wrap(Box::new(move |_: Event| {
-                let val = sel.value();
-                if let Some(scene) = build_example_scene(&val) {
-                    sup.set(true);
-                    d.load_scene(scene, true, true);
-                    d.zoom_to_fit_max(1.0);
-                    d.render_now();
-                    sup.set(false);
-                    if val == "blank" {
-                        if let Some(ls) = local_storage(&w) {
-                            let _ = ls.remove_item(SCENE_STORAGE_KEY);
-                        }
-                    } else if let (Some(ls), Ok(v3)) = (local_storage(&w), d.export_v3()) {
-                        let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
-                    }
-                }
-                let _ = sel.blur();
-            }) as Box<dyn FnMut(Event)>);
-            examples_select
-                .add_event_listener_with_callback("change", cb.as_ref().unchecked_ref())?;
-            cb.forget();
-        }
-
         // Open button + file input handler
         {
             let fi = file_input.clone();
@@ -791,7 +819,7 @@ mod web_app {
             let d = drawer.clone();
             let fi = file_input.clone();
             let w = win.clone();
-            let ex_sel = examples_select.clone();
+            let ex_ui = example_ui.clone();
             let last_save_c = Rc::clone(&last_save_filename);
             let sup = Rc::clone(&suppress_save);
             let cb = Closure::wrap(Box::new(move |_: Event| {
@@ -804,7 +832,7 @@ mod web_app {
                 let reader_c = reader.clone();
                 let d_c = d.clone();
                 let w_c = w.clone();
-                let ex_c = ex_sel.clone();
+                let ex_c = ex_ui.clone();
                 let last_c = Rc::clone(&last_save_c);
                 let sup_c = Rc::clone(&sup);
                 let onload = Closure::wrap(Box::new(move |_: Event| {
@@ -818,7 +846,7 @@ mod web_app {
                         d_c.select_atoms(&[]);
                         d_c.zoom_to_fit_max(1.0);
                         d_c.render_now();
-                        ex_c.set_selected_index(-1);
+                        ex_c.sync_active(None);
                         if let (Some(ls), Ok(v3)) = (local_storage(&w_c), d_c.export_v3()) {
                             let _ = ls.set_item(SCENE_STORAGE_KEY, &v3);
                         }
@@ -851,7 +879,15 @@ mod web_app {
             &last_save_filename,
         )?;
 
-        wire_theme_switcher(&win, &doc, &header, &drawer, &theme_ui)?;
+        wire_header_menus(
+            &win,
+            &doc,
+            &header,
+            &drawer,
+            &theme_ui,
+            &example_ui,
+            &suppress_save,
+        )?;
 
         // System dark mode listener
         if let Ok(Some(mql)) = win.match_media("(prefers-color-scheme: dark)") {
@@ -863,7 +899,7 @@ mod web_app {
             cb.forget();
         }
 
-        install_window_bridge(&win, drawer, theme_ui, examples_select, suppress_save)?;
+        install_window_bridge(&win, drawer, theme_ui, example_ui, suppress_save)?;
         Ok(())
     }
 }

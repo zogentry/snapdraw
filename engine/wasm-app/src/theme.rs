@@ -132,36 +132,7 @@ html, body {
   gap: 6px;
   flex-shrink: 0;
 }
-.sd-control-btn,
-.sd-select,
-.sd-link {
-  height: 28px;
-  padding: 0 9px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-primary, var(--foreground));
-  background-color: var(--elevated, var(--surface));
-  border: 1px solid var(--frame-border, var(--border-default));
-  border-radius: 4px;
-  cursor: pointer;
-  text-decoration: none;
-  box-sizing: border-box;
-  white-space: nowrap;
-}
-.sd-control-btn:hover,
-.sd-select:hover,
-.sd-link:hover {
-  background-color: var(--hover);
-}
-.sd-theme-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
+.sd-icon-btn,
 .sd-theme-btn {
   width: 28px;
   height: 28px;
@@ -174,16 +145,28 @@ html, body {
   border: 1px solid var(--frame-border, var(--border-default));
   border-radius: 4px;
   cursor: pointer;
+  text-decoration: none;
   box-sizing: border-box;
+  flex-shrink: 0;
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
+.sd-icon-btn:hover,
 .sd-theme-btn:hover,
+.sd-icon-btn[aria-expanded="true"],
 .sd-theme-btn[aria-expanded="true"] {
   background-color: var(--hover);
 }
+.sd-icon-btn:active,
 .sd-theme-btn:active {
   background-color: var(--active);
 }
+.sd-menu-wrap,
+.sd-theme-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.sd-icon-btn svg,
 .sd-theme-btn svg,
 .sd-theme-option svg {
   width: 18px;
@@ -191,7 +174,8 @@ html, body {
   display: block;
   flex-shrink: 0;
 }
-.sd-theme-menu[role="menu"] {
+.sd-theme-menu[role="menu"],
+.sd-examples-menu[role="menu"] {
   position: fixed;
   z-index: 9999;
   display: none;
@@ -204,6 +188,9 @@ html, body {
   border-radius: 8px;
   box-shadow: var(--shadow-md, 0 4px 12px color-mix(in srgb, var(--foreground) 16%, transparent));
   box-sizing: border-box;
+}
+.sd-examples-menu[role="menu"] {
+  min-width: 196px;
 }
 .sd-theme-option[role="menuitem"] {
   width: 32px;
@@ -220,18 +207,47 @@ html, body {
   box-sizing: border-box;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
-.sd-theme-option[role="menuitem"]:hover {
+.sd-examples-option[role="menuitem"] {
+  height: 30px;
+  padding: 0 10px 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary, var(--foreground));
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  box-sizing: border-box;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.sd-examples-option[role="menuitem"] svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  flex-shrink: 0;
+}
+.sd-theme-option[role="menuitem"]:hover,
+.sd-examples-option[role="menuitem"]:hover {
   background-color: var(--hover);
 }
-.sd-theme-option[role="menuitem"]:active {
+.sd-theme-option[role="menuitem"]:active,
+.sd-examples-option[role="menuitem"]:active {
   background-color: var(--active);
 }
-.sd-theme-option[role="menuitem"][data-active="true"] {
+.sd-theme-option[role="menuitem"][data-active="true"],
+.sd-examples-option[role="menuitem"][data-active="true"] {
   border-color: var(--accent-on-soft, var(--accent-primary));
   background-color: var(--accent-primary-soft, var(--accent-muted));
   color: var(--accent-on-soft, var(--accent-primary));
 }
-.sd-theme-option[role="menuitem"][data-active="true"]:hover {
+.sd-theme-option[role="menuitem"][data-active="true"]:hover,
+.sd-examples-option[role="menuitem"][data-active="true"]:hover {
   background-color: var(--accent-primary-soft, var(--accent-muted));
 }
 .sd-stage {
@@ -367,7 +383,7 @@ impl ThemeSwitcher {
 
         let trigger_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
         trigger_btn.set_type("button");
-        trigger_btn.set_class_name("sd-theme-btn");
+        trigger_btn.set_class_name("sd-icon-btn sd-theme-btn");
         trigger_btn.set_attribute("data-testid", "snapdraw-theme-btn")?;
         trigger_btn.set_attribute("aria-label", "Color Theme")?;
         trigger_btn.set_attribute("aria-haspopup", "menu")?;

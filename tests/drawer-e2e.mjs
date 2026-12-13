@@ -453,14 +453,98 @@ try {
   assert.notEqual(ringOrients[0], 2, 'ring bond must start on inward Left/Right orientation, not Center');
 
 
-  // 5. Examples dropdown switches to Aspirin at 100% zoom, blurs select, and allows external SMILES paste immediately
-  await page.getByTestId('snapdraw-examples').selectOption('aspirin');
+  // 5. All standalone header controls are uniform 28x28 Phosphor icon buttons (matching PR #4),
+  //    and the icon Examples menu replaces <select>, stays unclipped, dismisses cleanly, and loads Aspirin at 100% zoom.
+  assert.equal(
+    await page.getByTestId('snapdraw-examples').count(),
+    0,
+    'legacy <select data-testid="snapdraw-examples"> must be removed',
+  );
+  const headerButtonAudit = await page.evaluate(() => {
+    const ids = [
+      'snapdraw-examples-btn',
+      'snapdraw-open-btn',
+      'snapdraw-save-btn',
+      'snapdraw-theme-btn',
+      'snapdraw-github-link',
+    ];
+    return ids.map(id => {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      if (!el) return { id, missing: true };
+      const r = el.getBoundingClientRect();
+      const svg = el.querySelector('svg');
+      const sr = svg ? svg.getBoundingClientRect() : null;
+      return {
+        id,
+        missing: false,
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        text: (el.textContent || '').trim(),
+        title: el.getAttribute('title') || '',
+        ariaLabel: el.getAttribute('aria-label') || '',
+        hasSvg: Boolean(svg),
+        svgFill: svg?.getAttribute('fill') || '',
+        svgW: sr ? Math.round(sr.width) : 0,
+        svgH: sr ? Math.round(sr.height) : 0,
+      };
+    });
+  });
+  for (const b of headerButtonAudit) {
+    assert.equal(b.missing, false, `header control ${b.id} must exist`);
+    assert.equal(b.w, 28, `header control ${b.id} must be 28px wide, got ${b.w}`);
+    assert.equal(b.h, 28, `header control ${b.id} must be 28px tall, got ${b.h}`);
+    assert.equal(b.text, '', `header control ${b.id} must be icon-only (no text), got "${b.text}"`);
+    assert.ok(b.title.length > 0 && b.ariaLabel.length > 0, `header control ${b.id} must have title and aria-label`);
+    assert.ok(b.hasSvg && b.svgFill === 'currentColor', `header control ${b.id} must render a currentColor SVG icon`);
+    assert.ok(b.svgW >= 16 && b.svgW <= 20 && b.svgH >= 16 && b.svgH <= 20, `header control ${b.id} icon must be ~18px, got ${b.svgW}x${b.svgH}`);
+  }
+
+  const examplesBtn = page.getByTestId('snapdraw-examples-btn');
+  const examplesMenu = page.getByTestId('snapdraw-examples-menu');
+  const selectExample = async exampleId => {
+    await examplesBtn.click();
+    await examplesMenu.waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByTestId(`snapdraw-example-option-${exampleId}`).click();
+    await examplesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+  };
+
+  assert.equal(await examplesBtn.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(await examplesBtn.getAttribute('aria-expanded'), 'false');
+  await examplesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await examplesBtn.click();
+  await examplesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await examplesBtn.getAttribute('aria-expanded'), 'true');
+  const exMenuBox = await examplesMenu.boundingBox();
+  assert.ok(
+    exMenuBox && exMenuBox.width > 0 && exMenuBox.height > 0 && exMenuBox.x >= 0 && exMenuBox.y >= 0 && exMenuBox.x + exMenuBox.width <= 1280 && exMenuBox.y + exMenuBox.height <= 820,
+    `examples menu must not be clipped by header or viewport: ${JSON.stringify(exMenuBox)}`,
+  );
+  for (const exId of ['caffeine', 'aspirin', 'nitro-triples-sulfonate', 'ibuprofen', 'blank']) {
+    const opt = page.getByTestId(`snapdraw-example-option-${exId}`);
+    await opt.waitFor({ state: 'visible', timeout: 5000 });
+    assert.equal(await opt.getAttribute('role'), 'menuitem');
+    assert.ok((await opt.locator('svg path').getAttribute('d'))?.length > 10, `expected SVG icon on example option ${exId}`);
+  }
+  // Opening Theme menu closes Examples menu (mutual exclusion)
+  await page.getByTestId('snapdraw-theme-btn').click();
+  await examplesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.getByTestId('snapdraw-theme-menu').waitFor({ state: 'visible', timeout: 5000 });
+  // Opening Examples closes Theme menu, then Escape closes Examples
+  await examplesBtn.click();
+  await page.getByTestId('snapdraw-theme-menu').waitFor({ state: 'hidden', timeout: 5000 });
+  await examplesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await examplesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await selectExample('aspirin');
   const aspirinZoom = await page.getByTestId('zoom-readout').innerText();
   assert.equal(aspirinZoom.trim(), '100%', `expected Aspirin zoom to stay 100%, got ${aspirinZoom}`);
   const aspirinSmiles = await page.evaluate(() => window.snapdraw.exportSmiles());
   assert.ok(aspirinSmiles.includes('C(=O)') || aspirinSmiles.includes('O=C'), `unexpected aspirin SMILES: ${aspirinSmiles}`);
+  assert.equal(await examplesBtn.getAttribute('title'), 'Examples: Aspirin');
 
-  // External paste (benzene SMILES) right after using <select> must append 6 atoms and show toast
+  // External paste (benzene SMILES) right after selecting an example must append 6 atoms and show toast
   const atomsBeforeExtPaste = (await page.evaluate(() => window.snapdraw.snapshot())).atoms.length;
   await page.evaluate(() => {
     const dt = new DataTransfer();
@@ -773,7 +857,7 @@ try {
   await saveDialog.waitFor({ state: 'hidden', timeout: 5000 });
 
   // Switch to Blank, then upload the saved `.snapdraw` file via snapdraw-file-input
-  await page.getByTestId('snapdraw-examples').selectOption('blank');
+  await selectExample('blank');
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 0);
 
   await page.getByTestId('snapdraw-file-input').setInputFiles(savedFilePath);
@@ -834,7 +918,7 @@ try {
   //     of ONLY the selected subset in light-mode strokes on a transparent background.
   await selectTheme('mocha');
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), 'mocha');
-  await page.getByTestId('snapdraw-examples').selectOption('caffeine');
+  await selectExample('caffeine');
   const cafSetup = await page.evaluate(() => {
     window.snapdraw.execute('draw.text', { content: 'EXCLUDED_NOTE', x: 560, y: 390 });
     window.snapdraw.execute('selection.set', { clear: true });
