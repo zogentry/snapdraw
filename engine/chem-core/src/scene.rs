@@ -7,8 +7,8 @@ use crate::elements::{
     effective_max_valence, element_by_symbol, implicit_hydrogens, ELECTRON_MASS,
 };
 use crate::model::{
-    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, MoleculeId, Point,
-    SceneSnapshot,
+    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, DoubleOrient, MoleculeId,
+    Point, SceneSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -507,6 +507,14 @@ pub struct HoverPlan {
     pub new_atoms: Vec<Point>,
     pub new_bonds: Vec<PlannedBond>,
     pub set_element: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_preview: Option<(BondOrder, BondStereo, Option<DoubleOrient>)>,
+}
+
+impl Default for HoverPlan {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl HoverPlan {
@@ -521,7 +529,93 @@ impl HoverPlan {
             new_atoms: Vec::new(),
             new_bonds: Vec::new(),
             set_element: None,
+            cycle_preview: None,
         }
+    }
+}
+
+/// Compute the automatic double-bond secondary-stroke orientation (`0=Left, 1=Right, 2=Center`)
+/// for `bond` within `scene`. Picks the inward ring side (`Left` or `Right`) when `bond` lies
+/// in a 3..=8-membered cycle, otherwise `Center`.
+#[must_use]
+pub fn auto_double_bond_orient(scene: &SceneSnapshot, bond: &BondEdge) -> DoubleOrient {
+    let Some(a1) = scene.atoms.iter().find(|a| a.id == bond.a) else {
+        return DoubleOrient::Center;
+    };
+    let Some(a2) = scene.atoms.iter().find(|a| a.id == bond.b) else {
+        return DoubleOrient::Center;
+    };
+    if let Some(ring_center) = shortest_cycle_centroid(scene, bond.a, bond.b) {
+        let cross = (a2.x - a1.x) * (ring_center.y - a1.y) - (a2.y - a1.y) * (ring_center.x - a1.x);
+        if cross >= 0.0 {
+            DoubleOrient::Right
+        } else {
+            DoubleOrient::Left
+        }
+    } else {
+        DoubleOrient::Center
+    }
+}
+
+/// Compute the next `(order, stereo, double_orient, next_start_orient)` state for a bond-click
+/// cycle on `bond` using `tool` and optional cycle-tracking `start_orient`.
+#[must_use]
+pub fn compute_next_bond_cycle(
+    scene: &SceneSnapshot,
+    bond: &BondEdge,
+    tool: &DrawingTool,
+    start_orient: Option<DoubleOrient>,
+) -> (
+    BondOrder,
+    BondStereo,
+    Option<DoubleOrient>,
+    Option<DoubleOrient>,
+) {
+    let (_, target_stereo) = tool
+        .bond_spec()
+        .unwrap_or((BondOrder::Single, BondStereo::None));
+    if target_stereo != BondStereo::None {
+        let next_stereo = if bond.stereo == target_stereo {
+            BondStereo::None
+        } else {
+            target_stereo
+        };
+        return (BondOrder::Single, next_stereo, None, None);
+    }
+
+    match bond.order {
+        BondOrder::Single => {
+            if matches!(
+                bond.stereo,
+                BondStereo::Wedge | BondStereo::Dash | BondStereo::Racemic
+            ) {
+                (BondOrder::Single, BondStereo::None, None, None)
+            } else {
+                let auto = auto_double_bond_orient(scene, bond);
+                (BondOrder::Double, BondStereo::None, Some(auto), Some(auto))
+            }
+        }
+        BondOrder::Double => {
+            if bond.stereo == BondStereo::DoubleEither {
+                (BondOrder::Triple, BondStereo::None, None, None)
+            } else {
+                let cur = bond
+                    .double_orient
+                    .unwrap_or_else(|| auto_double_bond_orient(scene, bond));
+                let start = start_orient.unwrap_or(cur);
+                let next = match cur {
+                    DoubleOrient::Left => DoubleOrient::Right,
+                    DoubleOrient::Right => DoubleOrient::Center,
+                    DoubleOrient::Center => DoubleOrient::Left,
+                };
+                if next == start {
+                    (BondOrder::Triple, BondStereo::None, None, None)
+                } else {
+                    (BondOrder::Double, BondStereo::None, Some(next), Some(start))
+                }
+            }
+        }
+        BondOrder::Triple => (BondOrder::Single, BondStereo::None, None, None),
     }
 }
 
@@ -579,6 +673,7 @@ fn ring_plan_from_points(spec: RingPlanSpec<'_>) -> HoverPlan {
         new_atoms: spec.new_atoms,
         new_bonds,
         set_element: None,
+        cycle_preview: None,
     }
 }
 
@@ -590,6 +685,20 @@ pub fn plan_hover(
     wx: f64,
     wy: f64,
     bond_length: f64,
+) -> HoverPlan {
+    plan_hover_with_cycle_state(scene, tool, wx, wy, bond_length, None)
+}
+
+/// Plan the hover preview (and exact click result) at world coordinates `(wx, wy)`
+/// using optional double-bond cycle start orientation `cycle_start`.
+#[must_use]
+pub fn plan_hover_with_cycle_state(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    cycle_start: Option<DoubleOrient>,
 ) -> HoverPlan {
     let atom = hit_atom(scene, wx, wy);
     let bond = if atom.is_some() {
@@ -683,19 +792,26 @@ pub fn plan_hover(
                     stereo,
                 }],
                 set_element: None,
+                cycle_preview: None,
             };
         }
         if let Some(b) = bond {
-            return HoverPlan {
-                kind: HoverKind::Bond,
-                mode: HoverMode::Cycle,
-                target_atom_id: None,
-                target_bond_id: Some(b.id),
-                segments: Vec::new(),
-                new_atoms: Vec::new(),
-                new_bonds: Vec::new(),
-                set_element: None,
-            };
+            let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+            if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+                let (next_order, next_stereo, next_double_orient, _) =
+                    compute_next_bond_cycle(scene, b, tool, cycle_start);
+                return HoverPlan {
+                    kind: HoverKind::Bond,
+                    mode: HoverMode::Cycle,
+                    target_atom_id: None,
+                    target_bond_id: Some(b.id),
+                    segments: vec![[a1.x, a1.y, a2.x, a2.y]],
+                    new_atoms: Vec::new(),
+                    new_bonds: Vec::new(),
+                    set_element: None,
+                    cycle_preview: Some((next_order, next_stereo, next_double_orient)),
+                };
+            }
         }
         let ang = -PI / 6.0;
         let p1 = Point::new(wx, wy);
@@ -714,6 +830,7 @@ pub fn plan_hover(
                 stereo,
             }],
             set_element: None,
+            cycle_preview: None,
         };
     }
 
@@ -733,6 +850,7 @@ pub fn plan_hover(
             new_atoms: Vec::new(),
             new_bonds: Vec::new(),
             set_element: None,
+            cycle_preview: None,
         },
         DrawingTool::Element(el) => HoverPlan {
             kind: if atom.is_some() {
@@ -751,6 +869,7 @@ pub fn plan_hover(
             new_atoms: Vec::new(),
             new_bonds: Vec::new(),
             set_element: Some(el.clone()),
+            cycle_preview: None,
         },
         _ => HoverPlan {
             kind: HoverKind::None,
@@ -761,6 +880,7 @@ pub fn plan_hover(
             new_atoms: Vec::new(),
             new_bonds: Vec::new(),
             set_element: None,
+            cycle_preview: None,
         },
     }
 }
@@ -844,6 +964,7 @@ pub fn plan_drag_grow_bond(
         new_atoms,
         new_bonds,
         set_element: None,
+        cycle_preview: None,
     }
 }
 
@@ -950,19 +1071,31 @@ pub fn apply_hover_plan(
     plan: &HoverPlan,
     tool: &DrawingTool,
 ) -> Result<Vec<AtomId>, CoreError> {
+    let (created, _) = apply_hover_plan_with_cycle(scene, plan, tool, None)?;
+    Ok(created)
+}
+
+/// Apply a [`HoverPlan`] to `scene` using optional cycle-tracking `cycle_start`,
+/// returning `(created_atom_ids, next_cycle_start_orient)`.
+pub fn apply_hover_plan_with_cycle(
+    scene: &mut SceneSnapshot,
+    plan: &HoverPlan,
+    tool: &DrawingTool,
+    cycle_start: Option<DoubleOrient>,
+) -> Result<(Vec<AtomId>, Option<DoubleOrient>), CoreError> {
     match plan.mode {
-        HoverMode::None => Ok(Vec::new()),
+        HoverMode::None => Ok((Vec::new(), None)),
         HoverMode::EraseAtom => {
             if let Some(aid) = plan.target_atom_id {
                 delete_atoms(scene, &[aid]);
             }
-            Ok(Vec::new())
+            Ok((Vec::new(), None))
         }
         HoverMode::EraseBond => {
             if let Some(bid) = plan.target_bond_id {
                 let _ = delete_bond(scene, bid);
             }
-            Ok(Vec::new())
+            Ok((Vec::new(), None))
         }
         HoverMode::SetElement => {
             if let (Some(aid), Some(el)) = (plan.target_atom_id, &plan.set_element) {
@@ -971,35 +1104,23 @@ pub fn apply_hover_plan(
                     atom.label = None;
                 }
             }
-            Ok(Vec::new())
+            Ok((Vec::new(), None))
         }
         HoverMode::Cycle => {
             let Some(bid) = plan.target_bond_id else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             };
-            let (_, target_stereo) = tool
-                .bond_spec()
-                .unwrap_or((BondOrder::Single, BondStereo::None));
+            let Some(bond_snapshot) = scene.bonds.iter().find(|b| b.id == bid).cloned() else {
+                return Ok((Vec::new(), None));
+            };
+            let (next_order, next_stereo, next_double_orient, next_start_orient) =
+                compute_next_bond_cycle(scene, &bond_snapshot, tool, cycle_start);
             if let Some(b) = scene.bonds.iter_mut().find(|b| b.id == bid) {
-                if target_stereo != BondStereo::None {
-                    b.order = BondOrder::Single;
-                    b.stereo = if b.stereo == target_stereo {
-                        BondStereo::None
-                    } else {
-                        target_stereo
-                    };
-                    b.double_orient = None;
-                } else {
-                    b.order = match b.order {
-                        BondOrder::Single => BondOrder::Double,
-                        BondOrder::Double => BondOrder::Triple,
-                        BondOrder::Triple => BondOrder::Single,
-                    };
-                    b.stereo = BondStereo::None;
-                    b.double_orient = None;
-                }
+                b.order = next_order;
+                b.stereo = next_stereo;
+                b.double_orient = next_double_orient;
             }
-            Ok(Vec::new())
+            Ok((Vec::new(), next_start_orient))
         }
         HoverMode::Blank | HoverMode::Spiro | HoverMode::Fused | HoverMode::Extend => {
             let anchor_mol = plan
@@ -1047,7 +1168,7 @@ pub fn apply_hover_plan(
             }
 
             reconcile_fragment_ownership(scene);
-            Ok(new_ids)
+            Ok((new_ids, None))
         }
     }
 }

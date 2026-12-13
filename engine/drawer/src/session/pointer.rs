@@ -3,15 +3,22 @@ use super::{
     SelectionDragSession, SelectionMode, TextDragSession,
 };
 use crate::render_cache::RenderCache;
-use snapdraw_core::model::{AtomId, Point, SceneSnapshot};
+use snapdraw_core::model::{AtomId, DoubleOrient, Point, SceneSnapshot};
 use snapdraw_core::scene::{
-    apply_hover_plan, box_select, connected_components, hit_atom, hit_bond, lasso_select,
-    plan_drag_grow_bond, plan_drag_grow_ring, plan_hover, DrawingTool, HoverKind, HoverMode,
-    HoverPlan,
+    apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components, hit_atom,
+    hit_bond, lasso_select, plan_drag_grow_bond, plan_drag_grow_ring, plan_hover_with_cycle_state,
+    DrawingTool, HoverKind, HoverMode, HoverPlan,
 };
 use std::collections::BTreeSet;
 
 impl DrawerSession {
+    fn cycle_start_at(&self, wx: f64, wy: f64) -> Option<DoubleOrient> {
+        if hit_atom(&self.scene, wx, wy).is_some() {
+            return None;
+        }
+        hit_bond(&self.scene, wx, wy).and_then(|b| self.bond_cycle_start.get(&b.id).copied())
+    }
+
     #[must_use]
     pub fn compute_hover_at(&self, wx: f64, wy: f64) -> HoverPlan {
         if self.shift_held && !matches!(self.active_tool.as_str(), "select" | "lasso") {
@@ -37,9 +44,18 @@ impl DrawerSession {
                 new_atoms: Vec::new(),
                 new_bonds: Vec::new(),
                 set_element: None,
+                cycle_preview: None,
             };
         };
-        plan_hover(&self.scene, &tool, wx, wy, self.effective_bond_length())
+        let cycle_start = self.cycle_start_at(wx, wy);
+        plan_hover_with_cycle_state(
+            &self.scene,
+            &tool,
+            wx,
+            wy,
+            self.effective_bond_length(),
+            cycle_start,
+        )
     }
 
     fn lasso_poly_points(pts: &[f64]) -> Option<Vec<Point>> {
@@ -207,12 +223,24 @@ impl DrawerSession {
             let saved_shift = self.shift_held;
             self.shift_held = false;
             let bond_len = self.effective_bond_length();
-            let plan = plan_hover(&self.scene, &tool, wx, wy, bond_len);
+            let cycle_start = self.cycle_start_at(wx, wy);
+            let plan =
+                plan_hover_with_cycle_state(&self.scene, &tool, wx, wy, bond_len, cycle_start);
             self.shift_held = saved_shift;
             if plan.mode != HoverMode::None {
-                self.commit_mutation(|draft| {
-                    let _ = apply_hover_plan(draft, &plan, &tool);
+                let (_, next_start) = self.commit_mutation(|draft| {
+                    apply_hover_plan_with_cycle(draft, &plan, &tool, cycle_start)
+                        .unwrap_or((Vec::new(), None))
                 });
+                if plan.mode == HoverMode::Cycle {
+                    if let Some(bid) = plan.target_bond_id {
+                        if let Some(start) = next_start {
+                            self.bond_cycle_start.insert(bid, start);
+                        } else {
+                            self.bond_cycle_start.remove(&bid);
+                        }
+                    }
+                }
                 return;
             }
             if matches!(tool, DrawingTool::Eraser) {
@@ -530,6 +558,7 @@ impl DrawerSession {
             return;
         }
         self.commit_single_click(wx, wy);
+        self.hover = self.compute_hover_at(wx, wy);
     }
 
     fn try_pointer_down_select(

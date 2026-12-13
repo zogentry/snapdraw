@@ -61,16 +61,17 @@ pub use registries::{
     ThemeDefinition, ThemeRegistry,
 };
 pub use scene::{
-    apply_hover_plan, box_select, compute_component_properties, compute_molecular_properties,
-    compute_molecule_properties, compute_scene_component_properties, connected_components,
+    apply_hover_plan, apply_hover_plan_with_cycle, auto_double_bond_orient, box_select,
+    compute_component_properties, compute_molecular_properties, compute_molecule_properties,
+    compute_next_bond_cycle, compute_scene_component_properties, connected_components,
     delete_atoms, delete_bond, delete_molecule, dist_to_segment, duplicate_atoms, flip_atoms,
     fused_polygon_points, hit_atom, hit_atom_within, hit_bond, hit_bond_within, lasso_select,
     nudge_atoms, optimal_extension_angle, pick_surviving_fragment, place_ring_blank,
     place_ring_fused, place_ring_spiro, plan_drag_grow_bond, plan_drag_grow_ring, plan_hover,
-    reconcile_fragment_ownership, regular_polygon_blank, rotate_atoms, shortest_cycle_centroid,
-    spiro_polygon_points, validate_scene_valences, DrawingTool, FlipAxis, HoverKind, HoverMode,
-    HoverPlan, MolecularProperties, PlannedBond, PlannedEndpoint, UndoHistory, DEFAULT_BOND_LENGTH,
-    HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
+    plan_hover_with_cycle_state, reconcile_fragment_ownership, regular_polygon_blank, rotate_atoms,
+    shortest_cycle_centroid, spiro_polygon_points, validate_scene_valences, DrawingTool, FlipAxis,
+    HoverKind, HoverMode, HoverPlan, MolecularProperties, PlannedBond, PlannedEndpoint,
+    UndoHistory, DEFAULT_BOND_LENGTH, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
 };
 
 pub use import::{parse_cdxml, parse_formula_mw, parse_mol, parse_sdf, parse_smiles};

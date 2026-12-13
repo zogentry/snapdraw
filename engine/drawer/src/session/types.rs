@@ -147,6 +147,17 @@ impl Default for DrawerOptions {
     }
 }
 
+/// Preview of the next bond state when hovering an existing bond in [`snapdraw_core::scene::HoverMode::Cycle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CyclePreviewSummary {
+    pub order: u8,
+    pub stereo: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_orient: Option<u8>,
+    pub shape: u32,
+}
+
 /// Summary of the current hover preview for inspection and test telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +167,8 @@ pub struct HoverSummary {
     pub target_atom_id: Option<u64>,
     pub target_bond_id: Option<u64>,
     pub segment_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_preview: Option<CyclePreviewSummary>,
 }
 
 /// Connected-component chemical telemetry exposed to the host ELN notebook so it

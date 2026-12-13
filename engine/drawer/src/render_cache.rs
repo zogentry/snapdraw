@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use snapdraw_core::elements::implicit_hydrogens;
 use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondOrder, BondStereo, SceneSnapshot};
-use snapdraw_core::scene::{shortest_cycle_centroid, validate_scene_valences};
+use snapdraw_core::scene::{auto_double_bond_orient, validate_scene_valences};
 pub use snapdraw_web_ui::atom_label::estimate_label_width;
 use snapdraw_web_ui::atom_label::{
     bond_endpoint_clip_rect, estimate_anchored_label_box as shared_estimate_anchored_label_box,
@@ -99,11 +99,11 @@ pub struct RenderCache {
     pub invalid_valence_atoms: HashSet<AtomId>,
 }
 
-/// Convert a [`BondEdge`] to its SnapDraw v3 / `snapchem-bond-geometry` shape code:
+/// Convert `(order, stereo)` to its SnapDraw v3 / `snapchem-bond-geometry` shape code:
 /// `0 = Single`, `1 = Double`, `2 = Triple`, `3 = Wedge`, `4 = Hash`, `5 = Wavy/Racemic`, `6 = DoubleEither`.
 #[must_use]
-pub const fn bond_to_v3_shape(bond: &BondEdge) -> u32 {
-    match (bond.order, bond.stereo) {
+pub const fn bond_parts_to_v3_shape(order: BondOrder, stereo: BondStereo) -> u32 {
+    match (order, stereo) {
         (BondOrder::Single, BondStereo::Wedge) => 3,
         (BondOrder::Single, BondStereo::Dash) => 4,
         (BondOrder::Single, BondStereo::Racemic) => 5,
@@ -113,6 +113,13 @@ pub const fn bond_to_v3_shape(bond: &BondEdge) -> u32 {
         (BondOrder::Single, BondStereo::DoubleEither) => 6,
         (BondOrder::Single, BondStereo::None) => 0,
     }
+}
+
+/// Convert a [`BondEdge`] to its SnapDraw v3 / `snapchem-bond-geometry` shape code:
+/// `0 = Single`, `1 = Double`, `2 = Triple`, `3 = Wedge`, `4 = Hash`, `5 = Wavy/Racemic`, `6 = DoubleEither`.
+#[must_use]
+pub const fn bond_to_v3_shape(bond: &BondEdge) -> u32 {
+    bond_parts_to_v3_shape(bond.order, bond.stereo)
 }
 
 /// Compute base chemical label text before orientation/clash placement.
@@ -232,20 +239,12 @@ fn collect_text_boxes(
     text_boxes
 }
 
-fn double_bond_orient(scene: &SceneSnapshot, bond: &BondEdge, a1: &AtomNode, a2: &AtomNode) -> u32 {
-    if let Some(o) = bond.double_orient {
-        return u32::from(o.as_u8());
-    }
-    if let Some(ring_center) = shortest_cycle_centroid(scene, bond.a, bond.b) {
-        let cross = (a2.x - a1.x) * (ring_center.y - a1.y) - (a2.y - a1.y) * (ring_center.x - a1.x);
-        if cross >= 0.0 {
-            1
-        } else {
-            0
-        }
-    } else {
-        2
-    }
+fn double_bond_orient(scene: &SceneSnapshot, bond: &BondEdge) -> u32 {
+    u32::from(
+        bond.double_orient
+            .unwrap_or_else(|| auto_double_bond_orient(scene, bond))
+            .as_u8(),
+    )
 }
 
 fn push_offset_bond_obstacle(
@@ -291,7 +290,7 @@ fn build_bond_obstacles(
         };
         let shape = bond_to_v3_shape(bond);
         let orient = if shape == 1 {
-            double_bond_orient(scene, bond, a1, a2)
+            double_bond_orient(scene, bond)
         } else {
             2
         };

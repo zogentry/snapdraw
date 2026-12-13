@@ -3003,3 +3003,264 @@ fn valence_validation_live_cache_snapshot_charge_fix_and_undo_redo() {
     assert!(cache.invalid_valence_atoms.contains(&o_id));
     assert_eq!(sess.invalid_valence_atom_ids(), vec![o_id.0]);
 }
+
+#[test]
+fn bond_cycle_tracks_all_orientations_hover_preview_wedge_reset_and_undo() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    // 1. Place an acyclic ethane bond (0 -> 1)
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 100.0, 100.0, 100.0, 100.0, 0, false, false);
+    assert_eq!(sess.scene.bonds.len(), 1);
+    let b0 = sess.scene.bonds[0].clone();
+    let a1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.a)
+        .unwrap()
+        .pos();
+    let a2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.b)
+        .unwrap()
+        .pos();
+    let mid = Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y));
+
+    let acyclic_expected = [
+        (
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Center),
+            1u32,
+        ),
+        (
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Left),
+            1u32,
+        ),
+        (
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Right),
+            1u32,
+        ),
+        (BondOrder::Triple, BondStereo::None, None, 2u32),
+        (BondOrder::Single, BondStereo::None, None, 0u32),
+    ];
+
+    for (exp_order, exp_stereo, exp_orient, exp_shape) in acyclic_expected {
+        sess.handle_pointer(
+            PointerKind::Move,
+            mid.x,
+            mid.y,
+            mid.x,
+            mid.y,
+            0,
+            false,
+            false,
+        );
+        let hs = sess.hover_summary();
+        assert_eq!(hs.mode, "cycle");
+        assert_eq!(hs.target_bond_id, Some(b0.id.0));
+        assert_eq!(hs.segment_count, 1);
+        let cp = hs
+            .cycle_preview
+            .expect("cycle_preview must be populated on bond hover");
+        assert_eq!(cp.order, exp_order.as_u8());
+        assert_eq!(cp.double_orient, exp_orient.map(DoubleOrient::as_u8));
+        assert_eq!(cp.shape, exp_shape);
+
+        sess.handle_pointer(
+            PointerKind::Down,
+            mid.x,
+            mid.y,
+            mid.x,
+            mid.y,
+            0,
+            false,
+            false,
+        );
+        sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+        let bond = &sess.scene.bonds[0];
+        assert_eq!(
+            (bond.order, bond.stereo, bond.double_orient),
+            (exp_order, exp_stereo, exp_orient)
+        );
+    }
+    assert!(sess.bond_cycle_start.is_empty());
+
+    // 2. Wedge -> Single reset and Wedge toggle
+    sess.set_tool("wedge").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().cycle_preview.unwrap().shape, 3);
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(sess.scene.bonds[0].stereo, BondStereo::Wedge);
+
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().cycle_preview.unwrap().shape, 0);
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(sess.scene.bonds[0].order, BondOrder::Single);
+    assert_eq!(sess.scene.bonds[0].stereo, BondStereo::None);
+
+    // 3. Undo mid-cycle clears bond_cycle_start and updates hover preview
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(
+        sess.scene.bonds[0].double_orient,
+        Some(DoubleOrient::Center)
+    );
+    assert_eq!(
+        sess.bond_cycle_start.get(&b0.id),
+        Some(&DoubleOrient::Center)
+    );
+    assert!(sess.undo());
+    assert!(sess.bond_cycle_start.is_empty());
+    assert_eq!(sess.hover_summary().cycle_preview.unwrap().order, 2);
+
+    // 4. Ring bond cycles all 3 orientations starting from inward Right/Left before Triple -> Single
+    sess.clear_canvas();
+    sess.set_tool("ring-6").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        260.0,
+        220.0,
+        260.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 260.0, 220.0, 260.0, 220.0, 0, false, false);
+    sess.set_tool("single").unwrap();
+    let rb = sess.scene.bonds[0].clone();
+    let ra1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == rb.a)
+        .unwrap()
+        .pos();
+    let ra2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == rb.b)
+        .unwrap()
+        .pos();
+    let rmid = Point::new(0.5 * (ra1.x + ra2.x), 0.5 * (ra1.y + ra2.y));
+
+    let mut seen_orients = Vec::new();
+    for step in 0..5 {
+        sess.handle_pointer(
+            PointerKind::Move,
+            rmid.x,
+            rmid.y,
+            rmid.x,
+            rmid.y,
+            0,
+            false,
+            false,
+        );
+        let preview = sess.hover_summary().cycle_preview.unwrap();
+        sess.handle_pointer(
+            PointerKind::Down,
+            rmid.x,
+            rmid.y,
+            rmid.x,
+            rmid.y,
+            0,
+            false,
+            false,
+        );
+        sess.handle_pointer(
+            PointerKind::Up,
+            rmid.x,
+            rmid.y,
+            rmid.x,
+            rmid.y,
+            0,
+            false,
+            false,
+        );
+        let updated = sess.scene.bonds.iter().find(|b| b.id == rb.id).unwrap();
+        assert_eq!(preview.order, updated.order.as_u8());
+        assert_eq!(
+            preview.double_orient,
+            updated.double_orient.map(DoubleOrient::as_u8)
+        );
+        if step < 3 {
+            assert_eq!(updated.order, BondOrder::Double);
+            seen_orients.push(updated.double_orient.unwrap());
+        } else if step == 3 {
+            assert_eq!(updated.order, BondOrder::Triple);
+        } else {
+            assert_eq!(updated.order, BondOrder::Single);
+        }
+    }
+    assert_eq!(seen_orients.len(), 3);
+    assert_ne!(seen_orients[0], DoubleOrient::Center);
+    assert_ne!(seen_orients[0], seen_orients[1]);
+    assert_ne!(seen_orients[1], seen_orients[2]);
+    assert_ne!(seen_orients[0], seen_orients[2]);
+}

@@ -140,6 +140,15 @@ try {
   const snapAfterDraw = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(snapAfterDraw.selectedAtomIds.length, 0, 'selection count must remain 0 after draw commit');
   assert.ok(snapAfterDraw.atoms.length > 14, 'bond draw should add atom');
+  const glowParked = await countUnderglowPixels();
+  if (glowParked > 0) {
+    assert.equal(
+      (await page.evaluate(() => window.snapdraw.hover())).mode,
+      'cycle',
+      `unexpected green pixels (${glowParked}) after draw commit outside cycle hover preview`,
+    );
+  }
+  await page.mouse.move(stageBox.x + 50, stageBox.y + stageBox.height - 50);
   assert.equal(await countUnderglowPixels(), 0, 'underglow pixels must stay cleared after draw commit');
 
   // Re-select via sidebar row, move pointer off sidebar, and single-click empty canvas with ring-6 tool
@@ -304,6 +313,145 @@ try {
   await page.keyboard.press(`${mod}+z`);
   const snapNReverted = await page.evaluate(() => window.snapdraw.snapshot());
   assert.deepEqual(snapNReverted.invalidValenceAtomIds, [centerAtom.id], 'Undo from N+ must restore invalidValenceAtomIds');
+
+  // 4c. Bond-type cycle + hover ghost bond preview (all 3 double orientations -> triple -> single)
+  await page.evaluate(() => window.snapdraw.execute('canvas.clear', {}));
+  await page.locator('[data-tool="single"]').click();
+  const bondOriginX = canvasBox.x + 280;
+  const bondOriginY = canvasBox.y + 220;
+  await page.mouse.click(bondOriginX, bondOriginY);
+  const bondGeom = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const b = s.bonds[0];
+    const a1 = s.atoms.find(a => a.id === b.a);
+    const a2 = s.atoms.find(a => a.id === b.b);
+    const dx = a2.screenX - a1.screenX;
+    const dy = a2.screenY - a1.screenY;
+    const len = Math.hypot(dx, dy);
+    return {
+      bondId: b.id,
+      midX: 0.5 * (a1.screenX + a2.screenX),
+      midY: 0.5 * (a1.screenY + a2.screenY),
+      nx: -dy / len,
+      ny: dx / len,
+      a2X: a2.screenX,
+      a2Y: a2.screenY,
+    };
+  });
+
+  const hasPreviewGreenAt = async (x, y, radius = 1) => {
+    return page.evaluate(({ px, py, rad }) => {
+      const c = document.querySelector('canvas[data-rust-viewport="true"]');
+      const rect = c.getBoundingClientRect();
+      const scaleX = c.width / rect.width;
+      const scaleY = c.height / rect.height;
+      const cx = Math.round((px - rect.left) * scaleX);
+      const cy = Math.round((py - rect.top) * scaleY);
+      const r = rad === 0 ? 0 : Math.max(1, Math.round(scaleX * rad));
+      const d = c.getContext('2d').getImageData(cx - r, cy - r, 2 * r + 1, 2 * r + 1).data;
+      for (let i = 0; i < d.length; i += 4) {
+        if ((d[i + 1] - d[i]) >= 55 && (d[i + 1] - d[i + 2]) >= 15) return true;
+      }
+      return false;
+    }, { px: x, py: y, rad: radius });
+  };
+
+  // Before hovering bond, no ghost preview green pixels exist at +/-3px or +/-6px
+  await page.mouse.move(canvasBox.x + 60, canvasBox.y + 60);
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 3, bondGeom.midY + bondGeom.ny * 3), false);
+
+  // Hover single bond -> ghost preview shows Double(Center) (shape=1, doubleOrient=2)
+  await page.mouse.move(bondGeom.midX, bondGeom.midY);
+  const hoverBefore1 = await page.evaluate(() => window.snapdraw.hover());
+  assert.equal(hoverBefore1.mode, 'cycle');
+  assert.equal(hoverBefore1.targetBondId, bondGeom.bondId);
+  assert.equal(hoverBefore1.segmentCount, 1);
+  assert.deepEqual(hoverBefore1.cyclePreview, { order: 2, stereo: 0, doubleOrient: 2, shape: 1 });
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 3, bondGeom.midY - bondGeom.ny * 3), true, 'expected Double(Center) ghost on -3px side');
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 3, bondGeom.midY + bondGeom.ny * 3), true, 'expected Double(Center) ghost on +3px side');
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6, 0), false);
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 7.5, bondGeom.midY - bondGeom.ny * 7.5), false);
+
+  // Click 1 -> Double(Center); hover updates to preview Double(Left) (doubleOrient=0)
+  await page.mouse.click(bondGeom.midX, bondGeom.midY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot().bonds[0])).doubleOrient, 2);
+  const hoverBefore2 = await page.evaluate(() => window.snapdraw.hover());
+  assert.deepEqual(hoverBefore2.cyclePreview, { order: 2, stereo: 0, doubleOrient: 0, shape: 1 });
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6), true, 'expected Double(Left) ghost at -6px');
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 6, bondGeom.midY + bondGeom.ny * 6), false);
+
+  // Click 2 -> Double(Left); hover updates to preview Double(Right) (doubleOrient=1)
+  await page.mouse.click(bondGeom.midX, bondGeom.midY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot().bonds[0])).doubleOrient, 0);
+  const hoverBefore3 = await page.evaluate(() => window.snapdraw.hover());
+  assert.deepEqual(hoverBefore3.cyclePreview, { order: 2, stereo: 0, doubleOrient: 1, shape: 1 });
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 6, bondGeom.midY + bondGeom.ny * 6), true, 'expected Double(Right) ghost at +6px');
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 6, bondGeom.midY - bondGeom.ny * 6), false);
+
+  // Click 3 -> Double(Right); hover updates to preview Triple (order=3, shape=2)
+  await page.mouse.click(bondGeom.midX, bondGeom.midY);
+  const bondAfter3 = await page.evaluate(() => window.snapdraw.snapshot().bonds[0]);
+  assert.equal(bondAfter3.order, 2);
+  assert.equal(bondAfter3.doubleOrient, 1);
+  const hoverBefore4 = await page.evaluate(() => window.snapdraw.hover());
+  assert.deepEqual(hoverBefore4.cyclePreview, { order: 3, stereo: 0, shape: 2 });
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 4.32, bondGeom.midY - bondGeom.ny * 4.32), true, 'expected Triple ghost at -4.32px');
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX + bondGeom.nx * 4.32, bondGeom.midY + bondGeom.ny * 4.32), true, 'expected Triple ghost at +4.32px');
+
+  // Click 4 -> Triple; hover updates to preview Single (order=1, shape=0)
+  await page.mouse.click(bondGeom.midX, bondGeom.midY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot().bonds[0])).order, 3);
+  const hoverBefore5 = await page.evaluate(() => window.snapdraw.hover());
+  assert.deepEqual(hoverBefore5.cyclePreview, { order: 1, stereo: 0, shape: 0 });
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX, bondGeom.midY), true, 'expected Single ghost along centerline');
+  assert.equal(await hasPreviewGreenAt(bondGeom.midX - bondGeom.nx * 4.32, bondGeom.midY - bondGeom.ny * 4.32, 0), false);
+
+  // Click 5 -> Single; hover wraps cleanly back to Double(Center)
+  await page.mouse.click(bondGeom.midX, bondGeom.midY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot().bonds[0])).order, 1);
+  const hoverWrapped = await page.evaluate(() => window.snapdraw.hover());
+  assert.deepEqual(hoverWrapped.cyclePreview, { order: 2, stereo: 0, doubleOrient: 2, shape: 1 });
+
+  // Verify label clearance: set endpoint 2 to Oxygen, hover bond -> ghost bond does not paint over O glyph
+  await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('atom.setElement', { atomId: s.atoms[1].id, element: 'O' });
+  });
+  await page.mouse.move(bondGeom.midX + 0.5, bondGeom.midY);
+  assert.equal(await hasPreviewGreenAt(bondGeom.a2X, bondGeom.a2Y), false, 'ghost preview must clip away from O atom label');
+
+  // Ring bond cycles all 3 double orientations starting inward (Left or Right) -> Triple -> Single
+  await page.evaluate(() => window.snapdraw.execute('canvas.clear', {}));
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.click(canvasBox.x + 280, canvasBox.y + 220);
+  await page.locator('[data-tool="single"]').click();
+  const ringMid = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const b = s.bonds[0];
+    const a1 = s.atoms.find(a => a.id === b.a);
+    const a2 = s.atoms.find(a => a.id === b.b);
+    return { bondId: b.id, x: 0.5 * (a1.screenX + a2.screenX), y: 0.5 * (a1.screenY + a2.screenY) };
+  });
+  await page.mouse.move(ringMid.x, ringMid.y);
+  const ringOrients = [];
+  for (let step = 0; step < 5; step++) {
+    const hv = await page.evaluate(() => window.snapdraw.hover());
+    await page.mouse.click(ringMid.x, ringMid.y);
+    const b = await page.evaluate(id => window.snapdraw.snapshot().bonds.find(e => e.id === id), ringMid.bondId);
+    assert.equal(hv.cyclePreview.order, b.order, `step ${step} preview order mismatch`);
+    if (step < 3) {
+      assert.equal(b.order, 2);
+      assert.equal(hv.cyclePreview.doubleOrient, b.doubleOrient);
+      ringOrients.push(b.doubleOrient);
+    } else if (step === 3) {
+      assert.equal(b.order, 3);
+    } else {
+      assert.equal(b.order, 1);
+    }
+  }
+  assert.equal(new Set(ringOrients).size, 3, `ring bond must visit all 3 orientations before triple, got ${ringOrients}`);
+  assert.notEqual(ringOrients[0], 2, 'ring bond must start on inward Left/Right orientation, not Center');
+
 
   // 5. Examples dropdown switches to Aspirin at 100% zoom, blurs select, and allows external SMILES paste immediately
   await page.getByTestId('snapdraw-examples').selectOption('aspirin');

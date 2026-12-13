@@ -70,6 +70,7 @@ impl DrawerSession {
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
         self.custom_pivot = None;
+        self.bond_cycle_start.clear();
         self.selection_version = self.selection_version.wrapping_add(1);
         self.commit_mutation(|draft| {
             draft.atoms.clear();
@@ -667,6 +668,7 @@ impl DrawerSession {
             return Err(DrawerError::NotFound(format!("Bond {bond_id} not found.")));
         }
         self.clear_selection();
+        self.bond_cycle_start.remove(&bond_id);
         self.commit_mutation(|draft| {
             if let Some(target) = draft.bonds.iter_mut().find(|b| b.id == bond_id) {
                 let (order, stereo, double_orient) = match style {
