@@ -1,11 +1,13 @@
 use super::helpers::css_var;
 use super::DomShell;
-use crate::render_cache::{estimate_text_box_size, RenderCache, ATOM_FONT_FAMILY, BOND_PERIOD};
+use crate::render_cache::{
+    bond_parts_to_v3_shape, estimate_text_box_size, RenderCache, ATOM_FONT_FAMILY, BOND_PERIOD,
+};
 use crate::session::DrawerSession;
 use snapdraw_core::elements::cpk_color;
-use snapdraw_core::model::{AtomId, AtomNode, BondOrder, BondStereo};
+use snapdraw_core::model::{AtomId, AtomNode};
 use snapdraw_core::registries::{CanvasPalette, ThemeDefinition};
-use snapdraw_core::scene::HoverKind;
+use snapdraw_core::scene::{HoverKind, HoverMode};
 use snapdraw_web_ui::atom_label::SUPERSCRIPT_FONT_RATIO;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::{JsCast, JsValue};
@@ -98,7 +100,7 @@ impl DomShell {
         self.render_atom_labels_and_charges(session, &cache, palette, is_dark)?;
         self.render_arrows_and_texts(session, palette, &error_color)?;
         self.render_pivot_indicator(session, &palette.bond_selected)?;
-        self.render_hover_ghost(session, &palette.ghost)?;
+        self.render_hover_ghost(session, &cache, &by_id, palette)?;
         self.render_drag_selection_overlay(session, palette)?;
         self.render_stereo_annotations(session, is_dark)?;
 
@@ -502,8 +504,14 @@ impl DomShell {
     fn render_hover_ghost(
         &self,
         session: &DrawerSession,
-        ghost_color: &str,
+        cache: &RenderCache,
+        by_id: &HashMap<AtomId, &AtomNode>,
+        palette: &CanvasPalette,
     ) -> Result<(), JsValue> {
+        if session.hover.mode == HoverMode::Cycle {
+            return self.render_cycle_hover_ghost(session, cache, by_id, palette);
+        }
+
         let segs = &session.hover.segments;
         if segs.is_empty() {
             return Ok(());
@@ -526,16 +534,11 @@ impl DomShell {
 
         for (idx, seg) in segs.iter().enumerate() {
             coords.extend_from_slice(seg);
-            let planned = session.hover.new_bonds.get(idx);
-            let shape = match planned.map(|pb| (pb.order, pb.stereo)) {
-                Some((BondOrder::Single, BondStereo::Wedge)) => 3,
-                Some((BondOrder::Single, BondStereo::Dash)) => 4,
-                Some((BondOrder::Single, BondStereo::Racemic)) => 5,
-                Some((BondOrder::Double, BondStereo::DoubleEither)) => 6,
-                Some((BondOrder::Double, _)) => 1,
-                Some((BondOrder::Triple, _)) => 2,
-                _ => 0,
-            };
+            let shape = session
+                .hover
+                .new_bonds
+                .get(idx)
+                .map_or(0, |pb| bond_parts_to_v3_shape(pb.order, pb.stereo));
             shapes.push(shape);
             let orient = if shape == 1 && count >= 3 {
                 let cross = (seg[2] - seg[0]) * (rcy - seg[1]) - (seg[3] - seg[1]) * (rcx - seg[0]);
@@ -556,13 +559,102 @@ impl DomShell {
             &labels,
             &ends,
             &[],
-            ghost_color,
+            &palette.ghost,
             session.style.bond_thickness_px,
             session.style.bond_spacing_px,
             session.style.double_bond_shortening,
             session.style.bond_wedge_px,
             BOND_PERIOD,
             0.5,
+        )
+    }
+
+    fn render_cycle_hover_ghost(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        by_id: &HashMap<AtomId, &AtomNode>,
+        palette: &CanvasPalette,
+    ) -> Result<(), JsValue> {
+        let (Some(bid), Some((next_order, next_stereo, next_double_orient))) =
+            (session.hover.target_bond_id, session.hover.cycle_preview)
+        else {
+            return Ok(());
+        };
+        let Some((bond_idx, bond)) = session
+            .scene
+            .bonds
+            .iter()
+            .filter(|b| by_id.contains_key(&b.a) && by_id.contains_key(&b.b))
+            .enumerate()
+            .find(|(_, b)| b.id == bid)
+        else {
+            return Ok(());
+        };
+        let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
+            return Ok(());
+        };
+        if session.hidden_molecules.contains(a1.molecule_id.as_str())
+            || session.hidden_molecules.contains(a2.molecule_id.as_str())
+        {
+            return Ok(());
+        }
+
+        let shape = bond_parts_to_v3_shape(next_order, next_stereo);
+        let orient = if shape == 1 {
+            next_double_orient.map_or(2, |o| u32::from(o.as_u8()))
+        } else {
+            2
+        };
+        let coords = cache
+            .bond_coords
+            .get(bond_idx * 4..(bond_idx + 1) * 4)
+            .map_or_else(|| vec![a1.x, a1.y, a2.x, a2.y], <[f64]>::to_vec);
+        let labels = cache.bond_labels.get(bond_idx).copied().unwrap_or(0);
+        let ends = cache.bond_ends.get(bond_idx).copied().unwrap_or_else(|| {
+            let d1 = cache.adj.get(&bond.a).map_or(0, Vec::len);
+            let d2 = cache.adj.get(&bond.b).map_or(0, Vec::len);
+            u32::from(d1 <= 1) | if d2 <= 1 { 2 } else { 0 }
+        });
+        let mut clips = Vec::with_capacity(8);
+        if let Some(slice) = cache.bond_clips.get(bond_idx * 8..(bond_idx + 1) * 8) {
+            clips.extend_from_slice(slice);
+        } else {
+            clips.extend_from_slice(
+                &cache
+                    .atom_clip_rects
+                    .get(&bond.a)
+                    .copied()
+                    .unwrap_or([0.0; 4]),
+            );
+            clips.extend_from_slice(
+                &cache
+                    .atom_clip_rects
+                    .get(&bond.b)
+                    .copied()
+                    .unwrap_or([0.0; 4]),
+            );
+        }
+        let preview_color = css_var(
+            &self.doc,
+            &self.win,
+            "--accent-primary",
+            &palette.bond_selected,
+        );
+        self.viewport.paint_bonds_styled_batch(
+            &coords,
+            &[shape],
+            &[orient],
+            &[labels],
+            &[ends],
+            &clips,
+            &preview_color,
+            session.style.bond_thickness_px,
+            session.style.bond_spacing_px,
+            session.style.double_bond_shortening,
+            session.style.bond_wedge_px,
+            BOND_PERIOD,
+            0.85,
         )
     }
 

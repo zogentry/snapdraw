@@ -13,21 +13,24 @@ mod smarts;
 mod types;
 
 pub use types::{
-    BondStyleName, CameraState, DragGrowKind, DragGrowState, DrawerError, DrawerOptions,
-    HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
+    BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
+    DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
     SelectionDragSession, SelectionMode, StoichiometricFragmentSummary, TextDragSession,
 };
 
 use crate::export::{component_to_mol_block, register_drawer_codecs};
 use crate::help_tour::TourState;
 use crate::render_cache::{
-    build_render_cache_with_style, estimate_anchored_label_box, estimate_text_box_size,
-    EditorStyleSettings, PlacedAtomLabel, RenderCache,
+    bond_parts_to_v3_shape, build_render_cache_with_style, estimate_anchored_label_box,
+    estimate_text_box_size, EditorStyleSettings, PlacedAtomLabel, RenderCache,
 };
 use serde_json::{json, Value};
 use snapdraw_core::codec::CodecRegistry;
 use snapdraw_core::elements::is_element_symbol;
-use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondId, MoleculeId, Point, SceneSnapshot};
+use snapdraw_core::model::{
+    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId, Point,
+    SceneSnapshot,
+};
 use snapdraw_core::registries::{
     AgentBounds, AgentEvent, AppMode, KeymapRegistry, OverlayId, OverlayRegistry, PanelRegistry,
     ThemeRegistry,
@@ -51,6 +54,7 @@ pub struct DrawerSession {
     pub selected_atom_ids: BTreeSet<AtomId>,
     pub selected_text_ids: BTreeSet<String>,
     pub selection_version: u32,
+    pub bond_cycle_start: HashMap<BondId, DoubleOrient>,
     pub hover: HoverPlan,
     pub hovered_mol_id: Option<MoleculeId>,
     pub hovered_text_id: Option<String>,
@@ -136,6 +140,7 @@ impl DrawerSession {
             selected_atom_ids: BTreeSet::new(),
             selected_text_ids: BTreeSet::new(),
             selection_version: 0,
+            bond_cycle_start: HashMap::new(),
             hover: HoverPlan::empty(),
             hovered_mol_id: None,
             hovered_text_id: None,
@@ -371,10 +376,23 @@ impl DrawerSession {
         }
     }
 
+    fn prune_bond_cycle_start(&mut self) {
+        let double_bonds: HashSet<BondId> = self
+            .scene
+            .bonds
+            .iter()
+            .filter(|b| b.order == BondOrder::Double && b.stereo == BondStereo::None)
+            .map(|b| b.id)
+            .collect();
+        self.bond_cycle_start
+            .retain(|bid, _| double_bonds.contains(bid));
+    }
+
     fn after_scene_change(&mut self, notify: bool) {
         self.scene_revision = self.scene_revision.wrapping_add(1);
         self.render_cache = None;
         self.prune_selection();
+        self.prune_bond_cycle_start();
         self.refresh_compound_names();
         if notify {
             self.pending_scene_notify = true;
@@ -445,6 +463,7 @@ impl DrawerSession {
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
         self.custom_pivot = None;
+        self.bond_cycle_start.clear();
         self.selection_version = self.selection_version.wrapping_add(1);
         self.interaction = InteractionState::Idle;
         self.active_editing_text_id = None;
@@ -460,7 +479,13 @@ impl DrawerSession {
             self.scene = prev;
             self.interaction = InteractionState::Idle;
             self.active_editing_text_id = None;
+            self.bond_cycle_start.clear();
             self.after_scene_change(true);
+            self.hover = if let Some(p) = self.last_pointer_world {
+                self.compute_hover_at(p.x, p.y)
+            } else {
+                HoverPlan::empty()
+            };
             true
         } else {
             false
@@ -473,7 +498,13 @@ impl DrawerSession {
             self.scene = next;
             self.interaction = InteractionState::Idle;
             self.active_editing_text_id = None;
+            self.bond_cycle_start.clear();
             self.after_scene_change(true);
+            self.hover = if let Some(p) = self.last_pointer_world {
+                self.compute_hover_at(p.x, p.y)
+            } else {
+                HoverPlan::empty()
+            };
             true
         } else {
             false
@@ -697,12 +728,27 @@ impl DrawerSession {
             HoverMode::EraseBond => "eraseBond",
             HoverMode::SetElement => "setElement",
         };
+        let cycle_preview =
+            self.hover
+                .cycle_preview
+                .map(|(order, stereo, orient)| CyclePreviewSummary {
+                    order: order.as_u8(),
+                    stereo: match stereo {
+                        BondStereo::None => 0,
+                        BondStereo::Wedge => 1,
+                        BondStereo::Dash => 2,
+                        BondStereo::Racemic | BondStereo::DoubleEither => 3,
+                    },
+                    double_orient: orient.map(DoubleOrient::as_u8),
+                    shape: bond_parts_to_v3_shape(order, stereo),
+                });
         HoverSummary {
             kind,
             mode,
             target_atom_id: self.hover.target_atom_id.map(|id| id.0),
             target_bond_id: self.hover.target_bond_id.map(|id| id.0),
             segment_count: self.hover.segments.len(),
+            cycle_preview,
         }
     }
 

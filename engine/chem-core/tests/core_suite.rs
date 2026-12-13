@@ -2414,3 +2414,189 @@ fn valence_validation_effective_max_and_scene_boundaries() {
         vec![AtomId(12), AtomId(50)]
     );
 }
+
+#[test]
+fn bond_cycle_sequence_ring_orientation_and_hover_preview_match_applied_state() {
+    // (a) Acyclic bond: 5-click cycle Single -> Double(Center) -> Double(Left) -> Double(Right) -> Triple -> Single
+    let mut acyclic = SceneSnapshot::empty();
+    acyclic.atoms = vec![
+        AtomNode::carbon(AtomId(1), 100.0, 100.0, MoleculeId::new("mol-1")),
+        AtomNode::carbon(AtomId(2), 127.0, 100.0, MoleculeId::new("mol-1")),
+    ];
+    acyclic.bonds = vec![BondEdge::single(BondId(1), AtomId(1), AtomId(2))];
+    assert_eq!(
+        auto_double_bond_orient(&acyclic, &acyclic.bonds[0]),
+        DoubleOrient::Center
+    );
+
+    let expected_acyclic = [
+        (
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Center),
+        ),
+        (
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Left),
+        ),
+        (
+            BondOrder::Double,
+            BondStereo::None,
+            Some(DoubleOrient::Right),
+        ),
+        (BondOrder::Triple, BondStereo::None, None),
+        (BondOrder::Single, BondStereo::None, None),
+    ];
+    let mut start_orient = None;
+    for expected in expected_acyclic {
+        let plan = plan_hover_with_cycle_state(
+            &acyclic,
+            &DrawingTool::SingleBond,
+            113.5,
+            100.0,
+            DEFAULT_BOND_LENGTH,
+            start_orient,
+        );
+        assert_eq!(plan.mode, HoverMode::Cycle);
+        assert_eq!(plan.target_bond_id, Some(BondId(1)));
+        assert_eq!(plan.segments, vec![[100.0, 100.0, 127.0, 100.0]]);
+        assert_eq!(plan.cycle_preview, Some(expected));
+
+        let (_, next_start) = apply_hover_plan_with_cycle(
+            &mut acyclic,
+            &plan,
+            &DrawingTool::SingleBond,
+            start_orient,
+        )
+        .unwrap();
+        start_orient = next_start;
+        let b = &acyclic.bonds[0];
+        assert_eq!((b.order, b.stereo, b.double_orient), expected);
+    }
+    assert_eq!(start_orient, None);
+
+    // (b) Ring bonds starting Right and Left cycle all 3 double orientations before Triple -> Single
+    let mut ring = SceneSnapshot::empty();
+    let ring_atoms =
+        place_ring_blank(&mut ring, 200.0, 200.0, 6, false, DEFAULT_BOND_LENGTH).unwrap();
+    // Reverse endpoints on bond 1 so one bond auto-orients Right and one auto-orients Left.
+    let natural_bond = ring.bonds[0].clone();
+    let natural_auto = auto_double_bond_orient(&ring, &natural_bond);
+    assert_ne!(natural_auto, DoubleOrient::Center);
+    let rev_bond = &mut ring.bonds[1];
+    std::mem::swap(&mut rev_bond.a, &mut rev_bond.b);
+    let reversed_auto = auto_double_bond_orient(&ring, &ring.bonds[1]);
+    assert_ne!(reversed_auto, DoubleOrient::Center);
+    assert_ne!(natural_auto, reversed_auto);
+
+    for (bond_idx, first_auto) in [(0usize, natural_auto), (1usize, reversed_auto)] {
+        let bond_id = ring.bonds[bond_idx].id;
+        let a1 = ring
+            .atoms
+            .iter()
+            .find(|a| a.id == ring.bonds[bond_idx].a)
+            .unwrap()
+            .pos();
+        let a2 = ring
+            .atoms
+            .iter()
+            .find(|a| a.id == ring.bonds[bond_idx].b)
+            .unwrap()
+            .pos();
+        let mx = 0.5 * (a1.x + a2.x);
+        let my = 0.5 * (a1.y + a2.y);
+
+        let second = match first_auto {
+            DoubleOrient::Left => DoubleOrient::Right,
+            DoubleOrient::Right => DoubleOrient::Center,
+            DoubleOrient::Center => DoubleOrient::Left,
+        };
+        let third = match second {
+            DoubleOrient::Left => DoubleOrient::Right,
+            DoubleOrient::Right => DoubleOrient::Center,
+            DoubleOrient::Center => DoubleOrient::Left,
+        };
+        let expected_ring = [
+            (BondOrder::Double, BondStereo::None, Some(first_auto)),
+            (BondOrder::Double, BondStereo::None, Some(second)),
+            (BondOrder::Double, BondStereo::None, Some(third)),
+            (BondOrder::Triple, BondStereo::None, None),
+            (BondOrder::Single, BondStereo::None, None),
+        ];
+
+        let mut ring_start = None;
+        for expected in expected_ring {
+            let plan = plan_hover_with_cycle_state(
+                &ring,
+                &DrawingTool::SingleBond,
+                mx,
+                my,
+                DEFAULT_BOND_LENGTH,
+                ring_start,
+            );
+            assert_eq!(plan.target_bond_id, Some(bond_id));
+            assert_eq!(plan.cycle_preview, Some(expected));
+            let (_, next_start) =
+                apply_hover_plan_with_cycle(&mut ring, &plan, &DrawingTool::SingleBond, ring_start)
+                    .unwrap();
+            ring_start = next_start;
+            let b = ring.bonds.iter().find(|b| b.id == bond_id).unwrap();
+            assert_eq!((b.order, b.stereo, b.double_orient), expected);
+        }
+        assert_eq!(ring_start, None);
+    }
+    assert_eq!(ring_atoms.len(), 6);
+
+    // (c) Wedge -> Single reset and stereo toggling + DoubleEither -> Triple
+    let wedge_plan = plan_hover_with_cycle_state(
+        &acyclic,
+        &DrawingTool::WedgeBond,
+        113.5,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(
+        wedge_plan.cycle_preview,
+        Some((BondOrder::Single, BondStereo::Wedge, None))
+    );
+    apply_hover_plan_with_cycle(&mut acyclic, &wedge_plan, &DrawingTool::WedgeBond, None).unwrap();
+    assert_eq!(acyclic.bonds[0].stereo, BondStereo::Wedge);
+
+    // Plain single click on Wedge bond resets to plain Single first (not Double)
+    let reset_plan = plan_hover_with_cycle_state(
+        &acyclic,
+        &DrawingTool::SingleBond,
+        113.5,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(
+        reset_plan.cycle_preview,
+        Some((BondOrder::Single, BondStereo::None, None))
+    );
+    apply_hover_plan_with_cycle(&mut acyclic, &reset_plan, &DrawingTool::SingleBond, None).unwrap();
+    assert_eq!(acyclic.bonds[0].order, BondOrder::Single);
+    assert_eq!(acyclic.bonds[0].stereo, BondStereo::None);
+
+    // DoubleEither -> Triple
+    acyclic.bonds[0].order = BondOrder::Double;
+    acyclic.bonds[0].stereo = BondStereo::DoubleEither;
+    let de_plan = plan_hover_with_cycle_state(
+        &acyclic,
+        &DrawingTool::SingleBond,
+        113.5,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(
+        de_plan.cycle_preview,
+        Some((BondOrder::Triple, BondStereo::None, None))
+    );
+    apply_hover_plan_with_cycle(&mut acyclic, &de_plan, &DrawingTool::SingleBond, None).unwrap();
+    assert_eq!(acyclic.bonds[0].order, BondOrder::Triple);
+    assert_eq!(acyclic.bonds[0].stereo, BondStereo::None);
+}
