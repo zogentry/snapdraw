@@ -5,7 +5,9 @@ use crate::render_cache::{
     ATOM_FONT_SIZE, BOND_LENGTH, BOND_SPACING, BOND_THICKNESS, BOND_WEDGE, DOUBLE_BOND_SHORTENING,
 };
 use snapdraw_core::elements::{cpk_color, element_by_symbol, is_element_symbol};
-use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondOrder, BondStereo, SceneSnapshot};
+use snapdraw_core::model::{
+    AtomId, AtomNode, BondEdge, BondOrder, BondStereo, SceneSnapshot, TextNode,
+};
 use snapdraw_core::scene::{compute_component_properties, connected_components};
 use snapdraw_web_ui::atom_label::{
     compute_styled_bond_strokes, compute_wedge_or_hash_endpoints, estimate_anchored_label_layout,
@@ -169,10 +171,59 @@ pub fn export_scene_smiles(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> 
     parts.join(".")
 }
 
+/// Standard publication dark-zinc stroke hex used for light-mode PNG exports.
+pub const PNG_EXPORT_STROKE_HEX: &str = "#18181b";
+
+/// Scope restricting which scene objects are rendered into an exported SVG.
+#[derive(Debug, Clone, Copy)]
+pub enum ExportScope<'a> {
+    All,
+    Molecule(&'a str),
+    Selection {
+        atom_ids: &'a HashSet<AtomId>,
+        text_ids: &'a HashSet<String>,
+    },
+}
+
+/// Resolve the export scope for UI/clipboard export: explicit molecule first, then non-empty selection, else full scene.
+#[must_use]
+pub fn resolve_svg_export_scope<'a>(
+    only_mol_id: Option<&'a str>,
+    selected_atoms: &'a HashSet<AtomId>,
+    selected_texts: &'a HashSet<String>,
+) -> ExportScope<'a> {
+    if let Some(mid) = only_mol_id {
+        ExportScope::Molecule(mid)
+    } else if !selected_atoms.is_empty() || !selected_texts.is_empty() {
+        ExportScope::Selection {
+            atom_ids: selected_atoms,
+            text_ids: selected_texts,
+        }
+    } else {
+        ExportScope::All
+    }
+}
+
+fn scope_includes_atom(scope: ExportScope<'_>, atom: &AtomNode) -> bool {
+    match scope {
+        ExportScope::All => true,
+        ExportScope::Molecule(id) => atom.molecule_id.as_str() == id,
+        ExportScope::Selection { atom_ids, .. } => atom_ids.contains(&atom.id),
+    }
+}
+
+fn scope_includes_text(scope: ExportScope<'_>, text: &TextNode) -> bool {
+    match scope {
+        ExportScope::All => true,
+        ExportScope::Molecule(_) => false,
+        ExportScope::Selection { text_ids, .. } => text_ids.contains(&text.id),
+    }
+}
+
 fn compute_svg_bounds(
     scene: &SceneSnapshot,
     cache: &RenderCache,
-    only_mol_id: Option<&str>,
+    scope: ExportScope<'_>,
 ) -> ([f64; 4], HashSet<AtomId>) {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -181,7 +232,7 @@ fn compute_svg_bounds(
 
     let mut atom_ids = HashSet::new();
     for a in &scene.atoms {
-        if only_mol_id.is_some_and(|id| a.molecule_id.as_str() != id) {
+        if !scope_includes_atom(scope, a) {
             continue;
         }
         atom_ids.insert(a.id);
@@ -201,23 +252,26 @@ fn compute_svg_bounds(
             max_y = max_y.max(chg.bbox[3] + 1.0);
         }
     }
-    if only_mol_id.is_none() {
+    if matches!(scope, ExportScope::All) {
         for r in &scene.arrows {
             min_x = min_x.min(r.x1.min(r.x2) - 8.0);
             min_y = min_y.min(r.y1.min(r.y2) - 8.0);
             max_x = max_x.max(r.x1.max(r.x2) + 8.0);
             max_y = max_y.max(r.y1.max(r.y2) + 8.0);
         }
-        for t in &scene.texts {
-            let (tw, th) = cache.text_boxes.get(&t.id).map_or_else(
-                || estimate_text_box_size(&t.content, t.font_size.unwrap_or(16.0)),
-                |tb| (tb.width, tb.height),
-            );
-            min_x = min_x.min(t.x);
-            min_y = min_y.min(t.y);
-            max_x = max_x.max(t.x + tw);
-            max_y = max_y.max(t.y + th);
+    }
+    for t in &scene.texts {
+        if !scope_includes_text(scope, t) {
+            continue;
         }
+        let (tw, th) = cache.text_boxes.get(&t.id).map_or_else(
+            || estimate_text_box_size(&t.content, t.font_size.unwrap_or(16.0)),
+            |tb| (tb.width, tb.height),
+        );
+        min_x = min_x.min(t.x);
+        min_y = min_y.min(t.y);
+        max_x = max_x.max(t.x + tw);
+        max_y = max_y.max(t.y + th);
     }
     if !min_x.is_finite() {
         return ([0.0, 0.0, 120.0, 80.0], atom_ids);
@@ -517,8 +571,16 @@ fn write_svg_placed_charge(
     }
 }
 
-fn write_svg_texts(svg: &mut String, scene: &SceneSnapshot, bond_color: &str) {
+fn write_svg_texts(
+    svg: &mut String,
+    scene: &SceneSnapshot,
+    bond_color: &str,
+    scope: ExportScope<'_>,
+) {
     for t in &scene.texts {
+        if !scope_includes_text(scope, t) {
+            continue;
+        }
         let size = t
             .font_size
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -560,17 +622,18 @@ fn write_svg_texts(svg: &mut String, scene: &SceneSnapshot, bond_color: &str) {
     }
 }
 
-/// Export the scene (or one molecule) as a crisp, self-contained vector SVG string.
+/// Export the scene restricted to `scope` as a crisp, self-contained vector SVG string.
+/// Omits the background `<rect>` when `bg_color` is empty or `"transparent"`.
 #[must_use]
-pub fn export_scene_svg(
+pub fn export_scene_svg_scoped(
     scene: &SceneSnapshot,
     cache: &RenderCache,
     is_dark: bool,
     bond_color: &str,
     bg_color: &str,
-    only_mol_id: Option<&str>,
+    scope: ExportScope<'_>,
 ) -> String {
-    let ([min_x, min_y, max_x, max_y], atom_ids) = compute_svg_bounds(scene, cache, only_mol_id);
+    let ([min_x, min_y, max_x, max_y], atom_ids) = compute_svg_bounds(scene, cache, scope);
     let pad = 20.0;
     let vx = min_x - pad;
     let vy = min_y - pad;
@@ -580,7 +643,7 @@ pub fn export_scene_svg(
     let mut svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vx:.2} {vy:.2} {vw:.2} {vh:.2}" width="{vw:.0}" height="{vh:.0}">"#,
     );
-    if !bg_color.is_empty() {
+    if !bg_color.is_empty() && !bg_color.eq_ignore_ascii_case("transparent") {
         let _ = write!(
             svg,
             r#"<rect x="{vx:.2}" y="{vy:.2}" width="{vw:.2}" height="{vh:.2}" fill="{}"/>"#,
@@ -601,7 +664,7 @@ pub fn export_scene_svg(
             }
         }
     }
-    if only_mol_id.is_none() {
+    if matches!(scope, ExportScope::All) {
         write_svg_arrows(&mut svg, scene, &esc_bond);
     }
     svg.push_str("</g>");
@@ -616,11 +679,37 @@ pub fn export_scene_svg(
             }
         }
     }
-    if only_mol_id.is_none() {
-        write_svg_texts(&mut svg, scene, bond_color);
-    }
+    write_svg_texts(&mut svg, scene, bond_color, scope);
     svg.push_str("</svg>");
     svg
+}
+
+/// Export the scoped SVG using standard light-mode strokes (`#18181b`) and light-mode
+/// CPK element colors on a transparent background for PNG rasterization.
+#[must_use]
+pub fn export_scene_png_svg(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    scope: ExportScope<'_>,
+) -> String {
+    export_scene_svg_scoped(scene, cache, false, PNG_EXPORT_STROKE_HEX, "", scope)
+}
+
+/// Export the scene (or one molecule) as a crisp, self-contained vector SVG string.
+#[must_use]
+pub fn export_scene_svg(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    only_mol_id: Option<&str>,
+) -> String {
+    let scope = match only_mol_id {
+        Some(id) => ExportScope::Molecule(id),
+        None => ExportScope::All,
+    };
+    export_scene_svg_scoped(scene, cache, is_dark, bond_color, bg_color, scope)
 }
 
 /// Export all connected components (or a single `only_mol_id`) as a `$$$$`-delimited
@@ -1157,7 +1246,7 @@ pub fn register_drawer_codecs(registry: &mut snapdraw_core::CodecRegistry) {
 mod tests {
     use super::*;
     use crate::render_cache::{build_render_cache, estimate_anchored_label_box};
-    use snapdraw_core::model::{BondId, MoleculeId};
+    use snapdraw_core::model::{ArrowNode, BondId, MoleculeId};
 
     fn atom(
         id: u64,
@@ -1337,5 +1426,210 @@ mod tests {
             );
         }
         assert_eq!(line_count, 3);
+    }
+
+    fn parse_svg_wh(svg: &str) -> (f64, f64) {
+        let tag = svg.split('>').next().unwrap();
+        let attr = |name: &str| -> f64 {
+            let pat = format!(r#" {name}=""#);
+            let rest = tag.split(&pat).nth(1).unwrap();
+            rest.split('"').next().unwrap().parse().unwrap()
+        };
+        (attr("width"), attr("height"))
+    }
+
+    #[test]
+    fn svg_selection_scope_exports_only_selected_atoms_bonds_and_texts() {
+        let mut scene = SceneSnapshot::empty();
+        // Molecule: C1(100,100) - O2(127,100) - N3(260,100) - O4(287,100), plus arrow + 2 texts.
+        scene.atoms = vec![
+            atom(1, 100.0, 100.0, "C", None, 0, None),
+            atom(2, 127.0, 100.0, "O", None, 0, None),
+            atom(3, 260.0, 100.0, "N", None, 0, None),
+            atom(4, 287.0, 100.0, "O", None, 0, None),
+        ];
+        scene.bonds = vec![
+            BondEdge::single(BondId(1), AtomId(1), AtomId(2)),
+            BondEdge::single(BondId(2), AtomId(2), AtomId(3)),
+            BondEdge::single(BondId(3), AtomId(3), AtomId(4)),
+        ];
+        scene
+            .arrows
+            .push(ArrowNode::reaction("arr-1", 400.0, 100.0, 480.0, 100.0));
+        scene.texts.push(TextNode {
+            id: "txt-sel".to_owned(),
+            x: 100.0,
+            y: 130.0,
+            content: "SELECTED_NOTE".to_owned(),
+            font_size: None,
+            font_family: None,
+            fill: None,
+        });
+        scene.texts.push(TextNode {
+            id: "txt-other".to_owned(),
+            x: 520.0,
+            y: 360.0,
+            content: "EXCLUDED_NOTE".to_owned(),
+            font_size: None,
+            font_family: None,
+            fill: None,
+        });
+
+        let cache = build_render_cache(&scene, 1, |el, txt, chg, ar| {
+            estimate_anchored_label_box(el, txt, chg, ar, ATOM_FONT_SIZE)
+        });
+
+        let full_svg = export_scene_svg_scoped(
+            &scene,
+            &cache,
+            false,
+            PNG_EXPORT_STROKE_HEX,
+            "",
+            ExportScope::All,
+        );
+        let (full_w, full_h) = parse_svg_wh(&full_svg);
+
+        // Select ONLY atoms 1 & 2 (C-O) and exclude atoms 3 & 4, the arrow, and both texts.
+        let sel_atoms: HashSet<AtomId> = [AtomId(1), AtomId(2)].into_iter().collect();
+        let no_texts: HashSet<String> = HashSet::new();
+        let sel_svg = export_scene_svg_scoped(
+            &scene,
+            &cache,
+            false,
+            PNG_EXPORT_STROKE_HEX,
+            "",
+            ExportScope::Selection {
+                atom_ids: &sel_atoms,
+                text_ids: &no_texts,
+            },
+        );
+        let (sel_w, sel_h) = parse_svg_wh(&sel_svg);
+
+        assert_eq!(
+            sel_svg.matches("<line ").count(),
+            1,
+            "Only bond between selected atoms 1 and 2 must be drawn: {sel_svg}"
+        );
+        assert!(
+            !sel_svg.contains("<polygon"),
+            "Unselected reaction arrow must be omitted: {sel_svg}"
+        );
+        assert!(
+            !sel_svg.contains("SELECTED_NOTE") && !sel_svg.contains("EXCLUDED_NOTE"),
+            "Unselected texts must be omitted: {sel_svg}"
+        );
+        assert!(
+            !sel_svg.contains(cpk_color("N", false)),
+            "Unselected N atom label must be omitted: {sel_svg}"
+        );
+        assert!(
+            sel_svg.contains(cpk_color("O", false)),
+            "Selected O atom label must remain rendered: {sel_svg}"
+        );
+        assert!(
+            sel_w < full_w * 0.4 && sel_h < full_h * 0.4,
+            "Cropped selection ({sel_w}x{sel_h}) must be much tighter than full scene ({full_w}x{full_h})"
+        );
+
+        // Include selected text alongside the 2 atoms: selected text appears, excluded text stays absent.
+        let sel_texts: HashSet<String> = ["txt-sel".to_owned()].into_iter().collect();
+        let with_text_svg = export_scene_svg_scoped(
+            &scene,
+            &cache,
+            false,
+            PNG_EXPORT_STROKE_HEX,
+            "",
+            ExportScope::Selection {
+                atom_ids: &sel_atoms,
+                text_ids: &sel_texts,
+            },
+        );
+        assert!(with_text_svg.contains("SELECTED_NOTE"));
+        assert!(!with_text_svg.contains("EXCLUDED_NOTE"));
+        assert!(!with_text_svg.contains("<polygon"));
+
+        // Text-only selection omits all atoms, bonds, and arrows.
+        let empty_atoms: HashSet<AtomId> = HashSet::new();
+        let text_only_svg = export_scene_svg_scoped(
+            &scene,
+            &cache,
+            false,
+            PNG_EXPORT_STROKE_HEX,
+            "",
+            ExportScope::Selection {
+                atom_ids: &empty_atoms,
+                text_ids: &sel_texts,
+            },
+        );
+        assert_eq!(text_only_svg.matches("<line ").count(), 0);
+        assert!(text_only_svg.contains("SELECTED_NOTE"));
+        assert!(!text_only_svg.contains("EXCLUDED_NOTE"));
+    }
+
+    #[test]
+    fn png_svg_export_forces_light_strokes_and_transparent_background() {
+        let mut scene = SceneSnapshot::empty();
+        scene.atoms = vec![
+            atom(1, 160.0, 140.0, "C", None, 0, None),
+            atom(2, 187.0, 140.0, "O", None, 0, None),
+            atom(3, 133.0, 140.0, "N", None, 1, None),
+        ];
+        scene.bonds = vec![
+            BondEdge::new(
+                BondId(1),
+                AtomId(1),
+                AtomId(2),
+                BondOrder::Double,
+                BondStereo::None,
+                None,
+            ),
+            BondEdge::single(BondId(2), AtomId(1), AtomId(3)),
+        ];
+        scene.texts.push(TextNode {
+            id: "txt-1".to_owned(),
+            x: 150.0,
+            y: 180.0,
+            content: "light note".to_owned(),
+            font_size: None,
+            font_family: None,
+            fill: None,
+        });
+
+        let cache = build_render_cache(&scene, 1, |el, txt, chg, ar| {
+            estimate_anchored_label_box(el, txt, chg, ar, ATOM_FONT_SIZE)
+        });
+
+        // Verify dark/Mocha full SVG uses opaque Mocha bg + light lavender stroke + dark-mode CPK.
+        let mocha_svg = export_scene_svg(&scene, &cache, true, "#cdd6f4", "#1e1e2e", None);
+        assert!(mocha_svg.contains(r##"<rect "##));
+        assert!(mocha_svg.contains("#1e1e2e"));
+        assert!(mocha_svg.contains("#cdd6f4"));
+        assert!(mocha_svg.contains(cpk_color("O", true)));
+
+        // PNG SVG must have NO background <rect>, dark #18181b strokes/text, and light CPK colors.
+        let png_svg = export_scene_png_svg(&scene, &cache, ExportScope::All);
+        assert!(
+            !png_svg.contains("<rect"),
+            "Transparent PNG SVG must omit background <rect>: {png_svg}"
+        );
+        assert!(
+            png_svg.contains(r##"stroke="#18181b""##),
+            "PNG SVG must use #18181b strokes: {png_svg}"
+        );
+        assert!(
+            png_svg.contains(r##"fill="#18181b""##),
+            "PNG SVG text must use #18181b fill: {png_svg}"
+        );
+        assert!(
+            png_svg.contains(cpk_color("O", false)) && png_svg.contains(cpk_color("N", false)),
+            "PNG SVG must use light-mode CPK colors: {png_svg}"
+        );
+        assert!(
+            !png_svg.contains(cpk_color("O", true))
+                && !png_svg.contains(cpk_color("N", true))
+                && !png_svg.contains("#cdd6f4")
+                && !png_svg.contains("#1e1e2e"),
+            "PNG SVG must not leak dark/Mocha colors: {png_svg}"
+        );
     }
 }

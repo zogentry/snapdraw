@@ -549,6 +549,206 @@ try {
   const helpText = await page.getByTestId('drawer-help-modal').innerText();
   assert.ok(helpText.includes('SnapDraw Help'), 'help modal should title SnapDraw Help');
   assert.ok(!/notebook|cloud sync|contact support/i.test(helpText), `help text must stay standalone: ${helpText}`);
+  await page.keyboard.press('Escape');
+  await page.getByTestId('drawer-help-modal').waitFor({ state: 'hidden', timeout: 5000 });
+
+  // 10. Copy -> PNG in Mocha theme writes a real synchronous Promise-backed image/png
+  //     of ONLY the selected subset in light-mode strokes on a transparent background.
+  await selectTheme('mocha');
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), 'mocha');
+  await page.getByTestId('snapdraw-examples').selectOption('caffeine');
+  const cafSetup = await page.evaluate(() => {
+    window.snapdraw.execute('draw.text', { content: 'EXCLUDED_NOTE', x: 560, y: 390 });
+    window.snapdraw.execute('selection.set', { clear: true });
+    const snap = window.snapdraw.snapshot();
+    const oAtom = snap.atoms.find(a => a.element === 'O');
+    const oBond = snap.bonds.find(b => b.a === oAtom.id || b.b === oAtom.id);
+    const neighborId = oBond.a === oAtom.id ? oBond.b : oBond.a;
+    return { atomCount: snap.atoms.length, pair: [oAtom.id, neighborId] };
+  });
+  assert.ok(cafSetup.atomCount >= 14, `expected caffeine >= 14 atoms, got ${cafSetup.atomCount}`);
+
+  await page.evaluate(() => {
+    const NativeClipboardItem = window.ClipboardItem;
+    window.__pngClipboardWrites = [];
+    window.__unexpectedWriteTexts = [];
+    window.__rejectNextClipboardWrite = false;
+    window.__syncClickActive = false;
+    document.addEventListener(
+      'click',
+      () => {
+        window.__syncClickActive = true;
+        setTimeout(() => {
+          window.__syncClickActive = false;
+        }, 0);
+      },
+      true,
+    );
+    window.ClipboardItem = class TrackedClipboardItem extends NativeClipboardItem {
+      constructor(items, options) {
+        super(items, options);
+        this.__rawItems = items;
+      }
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        write: async items => {
+          window.__pngClipboardWrites.push({
+            syncInClick: window.__syncClickActive,
+            items,
+          });
+          if (window.__rejectNextClipboardWrite) {
+            throw new DOMException('Clipboard write denied', 'NotAllowedError');
+          }
+          // Await Promise-backed ClipboardItem entries just as the browser clipboard does.
+          for (const it of items) {
+            for (const t of it.types) {
+              await it.getType(t);
+            }
+          }
+        },
+        writeText: async txt => {
+          window.__unexpectedWriteTexts.push(String(txt));
+        },
+      },
+    });
+  });
+
+  const decodeLatestClipboardPng = () =>
+    page.evaluate(async () => {
+      const entry = window.__pngClipboardWrites[window.__pngClipboardWrites.length - 1];
+      const item = entry.items[0];
+      const types = Array.from(item.types);
+      const rawValue = item.__rawItems?.['image/png'];
+      const isPromiseBacked = rawValue instanceof Promise;
+      const blob = await item.getType('image/png');
+      const magic = Array.from(new Uint8Array(await blob.slice(0, 8).arrayBuffer()));
+      const bmp = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(bmp, 0, 0);
+      const data = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+      const pxAt = (x, y) => {
+        const idx = (y * bmp.width + x) * 4;
+        return [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+      };
+      const corners = [
+        pxAt(0, 0),
+        pxAt(bmp.width - 1, 0),
+        pxAt(0, bmp.height - 1),
+        pxAt(bmp.width - 1, bmp.height - 1),
+      ];
+      let transparentCount = 0;
+      let opaqueCount = 0;
+      let darkStrokePixels = 0;
+      let lightCpkRedPixels = 0;
+      let mochaLavenderPixels = 0;
+      let mochaBgPixels = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const [r, g, b, a] = [data[i], data[i + 1], data[i + 2], data[i + 3]];
+        if (a === 0) {
+          transparentCount++;
+          continue;
+        }
+        if (a >= 180) {
+          opaqueCount++;
+          if (r < 60 && g < 60 && b < 60) darkStrokePixels++;
+          if (r > 180 && g < 80 && b < 80) lightCpkRedPixels++;
+          if (r > 180 && g > 180 && b > 210) mochaLavenderPixels++;
+          if (Math.abs(r - 30) <= 2 && Math.abs(g - 30) <= 2 && Math.abs(b - 46) <= 2) mochaBgPixels++;
+        }
+      }
+      return {
+        syncInClick: entry.syncInClick,
+        itemCount: entry.items.length,
+        isNativeClipboardItem: item instanceof window.ClipboardItem,
+        types,
+        isPromiseBacked,
+        blobType: blob.type,
+        blobSize: blob.size,
+        magic,
+        width: bmp.width,
+        height: bmp.height,
+        corners,
+        transparentCount,
+        opaqueCount,
+        darkStrokePixels,
+        lightCpkRedPixels,
+        mochaLavenderPixels,
+        mochaBgPixels,
+      };
+    });
+
+  // 10a. Full scene baseline PNG size (unselected)
+  await page.getByTestId('drawer-copy-btn').click();
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-copy-fmt-png').click();
+  await page.waitForFunction(() => window.__pngClipboardWrites.length === 1, { timeout: 5000 });
+  const fullPng = await decodeLatestClipboardPng();
+  assert.ok(fullPng.width > 300 && fullPng.height > 250, `expected full scene PNG dimensions > 300x250, got ${fullPng.width}x${fullPng.height}`);
+
+  // 10b. Select ONLY 2 bonded atoms (C=O) in Caffeine, excluding the rest of caffeine & EXCLUDED_NOTE
+  await page.evaluate(pair => {
+    window.__pngClipboardWrites = [];
+    window.snapdraw.execute('selection.set', { atomIds: pair });
+  }, cafSetup.pair);
+  if (!(await page.getByTestId('drawer-copy-menu').isVisible())) {
+    await page.getByTestId('drawer-copy-btn').click();
+    await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  }
+  await page.getByTestId('drawer-copy-fmt-png').click();
+  await page.waitForFunction(() => window.__pngClipboardWrites.length === 1, { timeout: 5000 });
+  await page.waitForFunction(
+    () => /Copied PNG image/i.test(document.getElementById('snapdraw-toast')?.textContent || ''),
+    { timeout: 5000 },
+  );
+
+  const selPng = await decodeLatestClipboardPng();
+  assert.equal(selPng.syncInClick, true, 'navigator.clipboard.write must run synchronously inside the click gesture');
+  assert.equal(selPng.itemCount, 1);
+  assert.equal(selPng.isNativeClipboardItem, true);
+  assert.equal(selPng.isPromiseBacked, true, 'ClipboardItem must receive a Promise<Blob> for image/png');
+  assert.ok(selPng.types.includes('image/png'), `expected image/png type, got ${JSON.stringify(selPng.types)}`);
+  assert.equal(selPng.blobType, 'image/png');
+  assert.ok(selPng.blobSize > 200, `expected non-empty PNG blob, got ${selPng.blobSize}`);
+  assert.deepEqual(selPng.magic.slice(0, 4), [0x89, 0x50, 0x4e, 0x47], `expected PNG magic bytes, got ${selPng.magic}`);
+  for (const corner of selPng.corners) {
+    assert.equal(corner[3], 0, `expected transparent corner pixel alpha=0, got ${JSON.stringify(corner)}`);
+  }
+  assert.ok(selPng.transparentCount > selPng.opaqueCount, 'transparent background must dominate cropped PNG');
+  assert.ok(selPng.darkStrokePixels > 20, `expected dark light-mode #18181b stroke pixels, got ${selPng.darkStrokePixels}`);
+  assert.ok(selPng.lightCpkRedPixels > 10, `expected light-mode CPK red oxygen pixels, got ${selPng.lightCpkRedPixels}`);
+  assert.equal(selPng.mochaLavenderPixels, 0, 'Mocha #cdd6f4 stroke must NOT leak into light-mode PNG');
+  assert.equal(selPng.mochaBgPixels, 0, 'Mocha #1e1e2e background must NOT leak into transparent PNG');
+  assert.ok(
+    selPng.width < fullPng.width * 0.5 && selPng.height < fullPng.height * 0.5,
+    `selected 2-atom PNG (${selPng.width}x${selPng.height}) must crop far tighter than full scene (${fullPng.width}x${fullPng.height})`,
+  );
+  assert.equal(await page.evaluate(() => window.__unexpectedWriteTexts.length), 0, 'Copy -> PNG must never write base64/text to clipboard');
+
+  // 10c. Rejected clipboard write must show an error toast without base64 or download fallback
+  let fallbackDownloadTriggered = false;
+  const onUnexpectedDownload = () => {
+    fallbackDownloadTriggered = true;
+  };
+  page.on('download', onUnexpectedDownload);
+  await page.evaluate(() => {
+    window.__pngClipboardWrites = [];
+    window.__rejectNextClipboardWrite = true;
+  });
+  await page.getByTestId('drawer-copy-fmt-png').click();
+  await page.waitForFunction(
+    () => /Copy PNG failed/i.test(document.getElementById('snapdraw-toast')?.textContent || ''),
+    { timeout: 5000 },
+  );
+  await page.waitForTimeout(150);
+  page.off('download', onUnexpectedDownload);
+  assert.equal(fallbackDownloadTriggered, false, 'Copy -> PNG rejection must NOT trigger silent download fallback');
+  assert.equal(await page.evaluate(() => window.__unexpectedWriteTexts.length), 0, 'Copy -> PNG rejection must NOT fall back to text/base64 clipboard write');
+  await page.mouse.click(400, 120);
 
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
