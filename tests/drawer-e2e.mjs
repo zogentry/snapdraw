@@ -299,6 +299,118 @@ try {
   await page.keyboard.press('Escape');
   await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
 
+  // 6b. Mocha selection underglow keeps crisp WCAG contrast against both #cdd6f4 bond strokes and #1e1e2e background
+  const selectTheme = async themeId => {
+    await themeBtn.click();
+    await themeMenu.waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByTestId(`snapdraw-theme-option-${themeId}`).click();
+    await themeMenu.waitFor({ state: 'hidden', timeout: 5000 });
+  };
+  await selectTheme('mocha');
+  const mochaCssUnderglow = await page.evaluate(() =>
+    getComputedStyle(document.documentElement).getPropertyValue('--accent-underglow').trim().toLowerCase(),
+  );
+  assert.equal(mochaCssUnderglow, '#4c518d', `expected Mocha --accent-underglow=#4c518d, got ${mochaCssUnderglow}`);
+  await themeBtn.evaluate(el => el.blur());
+  await page.mouse.move(canvasBox.x + 16, canvasBox.y + 16);
+  await page.keyboard.press(`${mod}+a`);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  const mochaPixelCheck = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const c = document.querySelector('canvas[data-rust-viewport="true"]');
+    const ctx = c.getContext('2d');
+    const rect = c.getBoundingClientRect();
+    const dpr = c.width / rect.width;
+    const scale = snap.viewport.scale || 1;
+    const atomById = new Map(snap.atoms.map(a => [a.id, a]));
+    const ccSingle = snap.bonds.find(b => {
+      if (b.order !== 1) return false;
+      const a1 = atomById.get(b.a);
+      const a2 = atomById.get(b.b);
+      return a1 && a2 && a1.element === 'C' && a2.element === 'C' && !a1.label && !a2.label;
+    });
+    if (!ccSingle) return { error: 'no C-C single bond found' };
+    const a1 = atomById.get(ccSingle.a);
+    const a2 = atomById.get(ccSingle.b);
+    const mx = 0.5 * (a1.screenX + a2.screenX);
+    const my = 0.5 * (a1.screenY + a2.screenY);
+    const dx = a2.screenX - a1.screenX;
+    const dy = a2.screenY - a1.screenY;
+    const len = Math.hypot(dx, dy);
+    const nx = -dy / len;
+    const ny = dx / len;
+    const readPx = (sx, sy) => {
+      const px = Math.round((sx - rect.left) * dpr);
+      const py = Math.round((sy - rect.top) * dpr);
+      const d = ctx.getImageData(px, py, 1, 1).data;
+      return [d[0], d[1], d[2]];
+    };
+    const relLum = rgb => {
+      const lin = v => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+    };
+    const contrast = (c1, c2) => {
+      const l1 = relLum(c1);
+      const l2 = relLum(c2);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const bgRaw = ctx.getImageData(12, 12, 1, 1).data;
+    const bgRgb = [bgRaw[0], bgRaw[1], bgRaw[2]];
+
+    let bondRgb = readPx(mx, my);
+    for (const off of [-1.0, -0.5, 0.0, 0.5, 1.0]) {
+      const cand = readPx(mx + nx * off * scale, my + ny * off * scale);
+      if (relLum(cand) > relLum(bondRgb)) bondRgb = cand;
+    }
+
+    const haloPlus = readPx(mx + nx * 3.0 * scale, my + ny * 3.0 * scale);
+    const haloMinus = readPx(mx - nx * 3.0 * scale, my - ny * 3.0 * scale);
+
+    return {
+      selectedCount: snap.selectedAtomIds.length,
+      bgRgb,
+      bondRgb,
+      haloPlus,
+      haloMinus,
+      bondVsHaloPlus: contrast(bondRgb, haloPlus),
+      bondVsHaloMinus: contrast(bondRgb, haloMinus),
+      haloPlusVsBg: contrast(haloPlus, bgRgb),
+      haloMinusVsBg: contrast(haloMinus, bgRgb),
+    };
+  });
+
+  assert.ok(!mochaPixelCheck.error, mochaPixelCheck.error);
+  assert.ok(mochaPixelCheck.selectedCount >= 10, `expected Aspirin selected, got ${mochaPixelCheck.selectedCount}`);
+  assert.deepEqual(mochaPixelCheck.bgRgb, [30, 30, 46], `expected Mocha #1e1e2e background, got ${mochaPixelCheck.bgRgb}`);
+  assert.ok(
+    mochaPixelCheck.bondRgb[0] >= 190 && mochaPixelCheck.bondRgb[1] >= 200 && mochaPixelCheck.bondRgb[2] >= 230,
+    `expected bright #cdd6f4 Mocha bond stroke pixel, got ${mochaPixelCheck.bondRgb}`,
+  );
+  for (const [side, rgb, vsBond, vsBg] of [
+    ['+3px', mochaPixelCheck.haloPlus, mochaPixelCheck.bondVsHaloPlus, mochaPixelCheck.haloPlusVsBg],
+    ['-3px', mochaPixelCheck.haloMinus, mochaPixelCheck.bondVsHaloMinus, mochaPixelCheck.haloMinusVsBg],
+  ]) {
+    assert.ok(
+      Math.abs(rgb[0] - 76) <= 4 && Math.abs(rgb[1] - 81) <= 4 && Math.abs(rgb[2] - 141) <= 4,
+      `expected Mocha #4c518d selection halo at ${side}, got ${rgb}`,
+    );
+    assert.ok(
+      vsBond >= 4.5,
+      `expected Mocha bond-vs-underglow contrast >= 4.5:1 at ${side}, got ${vsBond.toFixed(2)}:1`,
+    );
+    assert.ok(
+      vsBg >= 2.0,
+      `expected Mocha underglow-vs-bg contrast >= 2.0:1 at ${side}, got ${vsBg.toFixed(2)}:1`,
+    );
+  }
+  await page.keyboard.press('Escape');
+
+
   // 7. Export API & Save `.snapdraw` download
   const [svg, mol, v3] = await page.evaluate(() => [
     window.snapdraw.exportSvg(),
