@@ -26,6 +26,7 @@ impl DrawerSession {
         wx: Option<f64>,
         wy: Option<f64>,
     ) -> Result<Option<String>, DrawerError> {
+        self.clear_selection();
         if self
             .scene
             .arrows
@@ -48,6 +49,7 @@ impl DrawerSession {
         wx: Option<f64>,
         wy: Option<f64>,
     ) -> Result<String, DrawerError> {
+        self.clear_selection();
         let node = self.build_arrow_node(ArrowKind::Visual, wx, wy)?;
         let id = node.id.clone();
         self.commit_mutation(|draft| {
@@ -343,6 +345,7 @@ impl DrawerSession {
                 "Text annotation content cannot be empty.".to_owned(),
             ));
         }
+        self.clear_selection();
         let id = self.alloc_text_id();
         let node = TextNode {
             id: id.clone(),
@@ -364,12 +367,19 @@ impl DrawerSession {
     pub fn commit_edit_text(&mut self, id: &str, content: &str) -> Result<bool, DrawerError> {
         let trimmed = content.trim();
         self.active_editing_text_id = None;
-        let Some(existing) = self.scene.texts.iter().find(|t| t.id == id) else {
+        let Some(unchanged) = self
+            .scene
+            .texts
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.content == trimmed)
+        else {
             return Err(DrawerError::NotFound(format!(
                 "Text annotation \"{id}\" not found."
             )));
         };
-        if trimmed.is_empty() || existing.content == trimmed {
+        self.clear_selection();
+        if trimmed.is_empty() || unchanged {
             return Ok(false);
         }
         let target_id = id.to_owned();
@@ -388,14 +398,13 @@ impl DrawerSession {
             return false;
         }
         let target = id.to_owned();
-        self.selected_text_ids.remove(id);
+        self.clear_selection();
         if self.hovered_text_id.as_deref() == Some(id) {
             self.hovered_text_id = None;
         }
         if self.active_editing_text_id.as_deref() == Some(id) {
             self.active_editing_text_id = None;
         }
-        self.selection_version = self.selection_version.wrapping_add(1);
         self.commit_mutation(|draft| {
             draft.texts.retain(|t| t.id != target);
         });
@@ -407,6 +416,7 @@ impl DrawerSession {
         let Some(txt) = self.scene.texts.iter().find(|t| t.id == id).cloned() else {
             return false;
         };
+        self.clear_selection();
         self.active_editing_text_id = Some(txt.id.clone());
         self.pending_overlay = OverlayRequest::TextEditor {
             text_id: Some(txt.id),
@@ -418,6 +428,7 @@ impl DrawerSession {
 
     /// Request opening the inline text editor to create a new annotation at `(wx, wy)`.
     pub fn open_text_editor_at(&mut self, wx: f64, wy: f64) {
+        self.clear_selection();
         self.active_editing_text_id = None;
         self.pending_overlay = OverlayRequest::TextEditor {
             text_id: None,

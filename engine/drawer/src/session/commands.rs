@@ -162,6 +162,7 @@ impl DrawerSession {
             if !self.scene.atoms.iter().any(|a| a.id == atom_id) {
                 return Err(DrawerError::NotFound(format!("Atom {aid} not found")));
             }
+            self.clear_selection();
             self.commit_mutation(|draft| {
                 place_ring_spiro(draft, atom_id, usize::from(sides), aromatic, None, bond_len)
             })?;
@@ -170,6 +171,7 @@ impl DrawerSession {
         } else {
             let x = args.get("x").and_then(Value::as_f64).unwrap_or(260.0);
             let y = args.get("y").and_then(Value::as_f64).unwrap_or(200.0);
+            self.clear_selection();
             self.commit_mutation(|draft| {
                 place_ring_blank(draft, x, y, usize::from(sides), aromatic, bond_len)
             })?;
@@ -228,6 +230,7 @@ impl DrawerSession {
             hy,
             bond_len,
         );
+        self.clear_selection();
         self.commit_mutation(|draft| apply_hover_plan(draft, &plan, tool))?;
         Ok(())
     }
@@ -258,6 +261,7 @@ impl DrawerSession {
         let start_y = args.get("y").and_then(Value::as_f64).unwrap_or(200.0);
         let bond_len = self.effective_bond_length();
 
+        self.clear_selection();
         let created = self.commit_mutation(|draft| {
             let mut created_ids = Vec::new();
             let (mut prev_id, mut px, mut py, mol_id) = if let Some(aid) = from_atom {
@@ -353,6 +357,7 @@ impl DrawerSession {
                     font_family: patch.font_family,
                     fill: patch.fill,
                 };
+                self.clear_selection();
                 self.commit_mutation(|draft| draft.texts.push(node));
                 cid
             }
@@ -386,6 +391,7 @@ impl DrawerSession {
                 ));
             }
         }
+        self.clear_selection();
         let target = existing_id.to_owned();
         self.commit_mutation(|draft| {
             if let Some(t) = draft.texts.iter_mut().find(|t| t.id == target) {
@@ -428,6 +434,7 @@ impl DrawerSession {
                 ));
             }
         }
+        self.clear_selection();
         let target = id.to_owned();
         self.commit_mutation(|draft| {
             if let Some(t) = draft.texts.iter_mut().find(|t| t.id == target) {
@@ -572,6 +579,7 @@ impl DrawerSession {
         if !self.scene.atoms.iter().any(|a| a.id == atom_id) {
             return Err(DrawerError::NotFound(format!("Atom {aid} not found")));
         }
+        self.clear_selection();
         self.commit_mutation(|draft| {
             if let Some(a) = draft.atoms.iter_mut().find(|a| a.id == atom_id) {
                 a.element = el.to_owned();
@@ -873,6 +881,7 @@ impl DrawerSession {
                     .and_then(Value::as_str)
                     .ok_or_else(|| DrawerError::InvalidInput("Missing 'json' string.".into()))?;
                 let parsed = v3_json_to_scene(raw)?;
+                self.clear_selection();
                 self.commit_mutation(|draft| {
                     *draft = parsed;
                 });

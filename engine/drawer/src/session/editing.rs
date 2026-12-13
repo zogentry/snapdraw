@@ -41,9 +41,14 @@ impl DrawerSession {
     }
 
     pub fn clear_selection(&mut self) {
-        if !self.selected_atom_ids.is_empty() || !self.selected_text_ids.is_empty() {
+        self.hovered_mol_id = None;
+        if !self.selected_atom_ids.is_empty()
+            || !self.selected_text_ids.is_empty()
+            || self.custom_pivot.is_some()
+        {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.custom_pivot = None;
             self.selection_version = self.selection_version.wrapping_add(1);
         }
     }
@@ -64,6 +69,7 @@ impl DrawerSession {
         }
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
+        self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         self.commit_mutation(|draft| {
             draft.atoms.clear();
@@ -96,9 +102,7 @@ impl DrawerSession {
         }
         let remove_atoms: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
         let remove_texts: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
-        self.selected_atom_ids.clear();
-        self.selected_text_ids.clear();
-        self.selection_version = self.selection_version.wrapping_add(1);
+        self.clear_selection();
         self.commit_mutation(|draft| {
             if !remove_atoms.is_empty() {
                 delete_atoms(draft, &remove_atoms);
@@ -190,6 +194,7 @@ impl DrawerSession {
         });
         self.selected_atom_ids = new_ids.iter().copied().collect();
         self.selected_text_ids = next_texts.into_iter().map(|(_, nid)| nid).collect();
+        self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         new_ids
     }
@@ -395,6 +400,7 @@ impl DrawerSession {
         self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_atoms.iter().copied().collect();
         self.selected_text_ids = new_texts.into_iter().collect();
+        self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         Ok(new_atoms)
     }
@@ -423,6 +429,7 @@ impl DrawerSession {
             });
             self.selected_atom_ids = ids.iter().copied().collect();
             self.selected_text_ids = tids;
+            self.custom_pivot = None;
             self.selection_version = self.selection_version.wrapping_add(1);
             return Ok(ids);
         }
@@ -454,6 +461,7 @@ impl DrawerSession {
         self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_atoms.iter().copied().collect();
         self.selected_text_ids = new_texts.into_iter().collect();
+        self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         Ok(new_atoms)
     }
@@ -512,6 +520,7 @@ impl DrawerSession {
         let Some(parent) = self.scene.atoms.iter().find(|a| a.id == atom_id).cloned() else {
             return Err(DrawerError::NotFound(format!("Atom {atom_id} not found.")));
         };
+        self.clear_selection();
 
         let existing_id = self.find_nearby_counterion(atom_id, &parent);
         let (prev_key, mode) = if let Some(cid) = existing_id {
@@ -611,6 +620,7 @@ impl DrawerSession {
         if !self.scene.atoms.iter().any(|a| a.id == atom_id) {
             return Err(DrawerError::NotFound(format!("Atom {atom_id} not found.")));
         }
+        self.clear_selection();
         let is_el = is_element_symbol(trimmed);
         self.commit_mutation(|draft| {
             if let Some(target) = draft.atoms.iter_mut().find(|a| a.id == atom_id) {
@@ -635,6 +645,7 @@ impl DrawerSession {
         if !self.scene.atoms.iter().any(|a| a.id == atom_id) {
             return Err(DrawerError::NotFound(format!("Atom {atom_id} not found.")));
         }
+        self.clear_selection();
         let next = self.commit_mutation(|draft| {
             let target = draft
                 .atoms
@@ -655,6 +666,7 @@ impl DrawerSession {
         if !self.scene.bonds.iter().any(|b| b.id == bond_id) {
             return Err(DrawerError::NotFound(format!("Bond {bond_id} not found.")));
         }
+        self.clear_selection();
         self.commit_mutation(|draft| {
             if let Some(target) = draft.bonds.iter_mut().find(|b| b.id == bond_id) {
                 let (order, stereo, double_orient) = match style {
@@ -702,6 +714,7 @@ impl DrawerSession {
                 "Unknown ring template: {name}"
             )));
         };
+        self.clear_selection();
 
         let (cx, cy) = match (target_x, target_y) {
             (Some(x), Some(y)) if x.is_finite() && y.is_finite() => (x, y),
@@ -762,6 +775,7 @@ impl DrawerSession {
     }
 
     pub fn load_benchmark_grid(&mut self, count: usize) {
+        self.clear_selection();
         let bond_len = self.effective_bond_length();
         self.commit_mutation(|draft| {
             draft.atoms.clear();

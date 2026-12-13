@@ -335,6 +335,13 @@ impl DrawerSession {
             self.hovered_text_id = None;
         }
         if self
+            .hovered_mol_id
+            .as_ref()
+            .is_some_and(|mid| !self.scene.atoms.iter().any(|a| &a.molecule_id == mid))
+        {
+            self.hovered_mol_id = None;
+        }
+        if self
             .active_editing_text_id
             .as_deref()
             .is_some_and(|id| !valid_texts.contains(id))
@@ -343,6 +350,9 @@ impl DrawerSession {
         }
 
         if self.selected_atom_ids.len() != before || self.selected_text_ids.len() != before_texts {
+            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+                self.custom_pivot = None;
+            }
             self.selection_version = self.selection_version.wrapping_add(1);
         }
     }
@@ -420,10 +430,12 @@ impl DrawerSession {
         }
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
+        self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         self.interaction = InteractionState::Idle;
         self.active_editing_text_id = None;
         self.hovered_text_id = None;
+        self.hovered_mol_id = None;
         self.hover = HoverPlan::empty();
         self.after_scene_change(notify);
     }

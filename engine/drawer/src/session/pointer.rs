@@ -95,6 +95,7 @@ impl DrawerSession {
         if !shift {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.custom_pivot = None;
         }
         for id in enclosed_atoms {
             self.selected_atom_ids.insert(id);
@@ -140,6 +141,9 @@ impl DrawerSession {
             if !self.selected_atom_ids.remove(&atom_id) {
                 self.selected_atom_ids.insert(atom_id);
             }
+            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+                self.custom_pivot = None;
+            }
             self.selection_version = self.selection_version.wrapping_add(1);
             return;
         }
@@ -148,6 +152,9 @@ impl DrawerSession {
             let comp_set: BTreeSet<AtomId> = comp.iter().copied().collect();
             if self.selected_atom_ids == comp_set {
                 self.selected_atom_ids.clear();
+                if self.selected_text_ids.is_empty() {
+                    self.custom_pivot = None;
+                }
             } else {
                 self.selected_atom_ids = comp_set;
             }
@@ -159,6 +166,9 @@ impl DrawerSession {
         if ctrl_or_meta || shift {
             if !self.selected_text_ids.remove(text_id) {
                 self.selected_text_ids.insert(text_id.to_owned());
+            }
+            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+                self.custom_pivot = None;
             }
             self.selection_version = self.selection_version.wrapping_add(1);
         }
@@ -189,6 +199,7 @@ impl DrawerSession {
     }
 
     fn commit_single_click(&mut self, wx: f64, wy: f64) {
+        self.clear_selection();
         if self.try_commit_special_click(wx, wy) {
             return;
         }
@@ -270,6 +281,7 @@ impl DrawerSession {
     ) {
         self.shift_held = shift;
         self.last_pointer_world = Some(Point::new(wx, wy));
+        self.hovered_mol_id = None;
 
         match kind {
             super::PointerKind::Move => self.handle_pointer_move(sx, sy, wx, wy, shift),
@@ -572,6 +584,7 @@ impl DrawerSession {
         if !self.selected_atom_ids.contains(&atom_id) {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.custom_pivot = None;
             self.selected_atom_ids.insert(atom_id);
             self.selection_version = self.selection_version.wrapping_add(1);
         }
@@ -596,6 +609,7 @@ impl DrawerSession {
         if !self.selected_text_ids.contains(&text_id) {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.custom_pivot = None;
             self.selected_text_ids.insert(text_id);
             self.selection_version = self.selection_version.wrapping_add(1);
         }
@@ -607,18 +621,26 @@ impl DrawerSession {
             return false;
         }
         if let Some(tid) = self.hit_text(wx, wy) {
-            if let Some(txt) = self.scene.texts.iter().find(|t| t.id == tid) {
+            if let Some(origin) = self
+                .scene
+                .texts
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| Point::new(t.x, t.y))
+            {
+                self.clear_selection();
                 self.interaction = InteractionState::TextDrag(TextDragSession {
                     text_id: tid,
                     start_x: wx,
                     start_y: wy,
-                    origin: Point::new(txt.x, txt.y),
+                    origin,
                     moved: false,
                 });
                 return true;
             }
         }
         if self.has_dom_text_editor {
+            self.clear_selection();
             self.interaction = InteractionState::PendingTextCreate {
                 at: Point::new(wx, wy),
             };
@@ -661,6 +683,7 @@ impl DrawerSession {
         } else {
             return false;
         };
+        self.clear_selection();
         self.interaction = InteractionState::DragGrow(DragGrowState {
             kind,
             start_x: wx,
