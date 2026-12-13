@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use snapdraw_core::codec::ChemicalFormat;
+use snapdraw_core::elements::cpk_color;
 use snapdraw_core::experiment::{ExperimentRole, ExperimentState};
 use snapdraw_core::ghs::GhsSafetyData;
 use snapdraw_core::model::{
@@ -12,10 +13,13 @@ use snapdraw_core::model::{
 use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::FlipAxis;
 use snapdraw_drawer::session::DrawerSession;
-use snapdraw_drawer::{BondStyleName, DrawerOptions, PointerKind, SnapChemDrawer, BOND_LENGTH};
+use snapdraw_drawer::{
+    export_scene_png_svg, export_scene_svg_scoped, resolve_svg_export_scope, BondStyleName,
+    DrawerOptions, ExportScope, PointerKind, SnapChemDrawer, BOND_LENGTH, PNG_EXPORT_STROKE_HEX,
+};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 #[test]
@@ -2136,4 +2140,102 @@ fn v3_save_load_roundtrip_preserves_every_scene_field_and_snapshot() {
     assert_eq!(empty_fmt, ChemicalFormat::SnapDrawV3);
     assert!(empty_ids.is_empty());
     assert!(loaded_auto.scene().atoms.is_empty());
+}
+
+#[test]
+fn mocha_session_selection_png_svg_uses_light_transparent_crop() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.theme_registry
+        .set_active("mocha")
+        .expect("mocha theme");
+    assert!(sess.theme_registry.active().is_dark);
+
+    // Import caffeine + add an arrow and an unselected text note far away.
+    sess.execute_drawer_command(
+        "io.importSmiles",
+        &json!({ "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "replace": true }),
+    );
+    sess.execute_drawer_command("arrow.insertDefault", &json!({ "x": 520.0, "y": 220.0 }));
+    sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "UNSELECTED NOTE", "x": 540.0, "y": 380.0 }),
+    );
+    assert!(sess.scene.atoms.len() >= 14);
+
+    // Pick one C=O bond (2 atoms) so both bond stroke and light-mode Oxygen CPK color appear.
+    let o_atom = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.element == "O")
+        .expect("caffeine carbonyl oxygen")
+        .clone();
+    let bond = sess
+        .scene
+        .bonds
+        .iter()
+        .find(|b| b.a == o_atom.id || b.b == o_atom.id)
+        .expect("bond attached to oxygen")
+        .clone();
+    let neighbor_id = if bond.a == o_atom.id { bond.b } else { bond.a };
+    sess.select_atoms(&[o_atom.id, neighbor_id]);
+
+    let cache = sess.ensure_render_cache_headless().clone();
+    let sel_atoms: HashSet<AtomId> = sess.selected_atom_ids.iter().copied().collect();
+    let sel_texts: HashSet<String> = sess.selected_text_ids.iter().cloned().collect();
+
+    // Caller fallback test: empty selection -> ExportScope::All; non-empty -> Selection.
+    let empty_atoms: HashSet<AtomId> = HashSet::new();
+    let empty_texts: HashSet<String> = HashSet::new();
+    assert!(matches!(
+        resolve_svg_export_scope(None, &empty_atoms, &empty_texts),
+        ExportScope::All
+    ));
+    let scope = resolve_svg_export_scope(None, &sel_atoms, &sel_texts);
+    assert!(matches!(scope, ExportScope::Selection { .. }));
+
+    let full_svg = export_scene_png_svg(&sess.scene, &cache, ExportScope::All);
+    let sel_svg = export_scene_png_svg(&sess.scene, &cache, scope);
+
+    assert!(
+        !sel_svg.contains("<rect"),
+        "PNG SVG must have transparent background (no <rect>): {sel_svg}"
+    );
+    assert!(sel_svg.contains(PNG_EXPORT_STROKE_HEX));
+    assert!(sel_svg.contains(cpk_color("O", false)));
+    assert!(!sel_svg.contains(cpk_color("O", true)));
+    assert!(!sel_svg.contains("#cdd6f4"));
+    assert!(!sel_svg.contains("#1e1e2e"));
+    assert!(!sel_svg.contains("UNSELECTED NOTE"));
+    assert!(!sel_svg.contains("<polygon"));
+    assert!(
+        sel_svg.matches("<line ").count() <= 2,
+        "Expected only selected C=O strokes, got {sel_svg}"
+    );
+
+    let svg_width = |s: &str| -> f64 {
+        let tag = s.split('>').next().unwrap();
+        tag.split(r#" width=""#)
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert!(
+        svg_width(&sel_svg) < svg_width(&full_svg) * 0.4,
+        "Selected PNG SVG width {} should be far narrower than full scene {}",
+        svg_width(&sel_svg),
+        svg_width(&full_svg)
+    );
+
+    // Explicit molecule scope overrides selection when exporting a molecule row.
+    let mol_id = o_atom.molecule_id.as_str();
+    let mol_scope = resolve_svg_export_scope(Some(mol_id), &sel_atoms, &sel_texts);
+    assert!(matches!(mol_scope, ExportScope::Molecule(id) if id == mol_id));
+    let mol_svg = export_scene_svg_scoped(&sess.scene, &cache, false, "#18181b", "", mol_scope);
+    assert!(mol_svg.contains(cpk_color("N", false)));
+    assert!(!mol_svg.contains("UNSELECTED NOTE"));
 }

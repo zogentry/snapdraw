@@ -3,8 +3,8 @@ use super::helpers::{
 };
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
-    export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf, export_scene_smiles,
-    export_scene_svg,
+    export_scene_cdxml, export_scene_mol_v2000, export_scene_png_svg, export_scene_sdf,
+    export_scene_smiles, export_scene_svg_scoped, resolve_svg_export_scope,
 };
 use crate::session::{BondStyleName, DrawerSession, OverlayRequest};
 use js_sys::{Array, Function, Object, Reflect};
@@ -23,6 +23,7 @@ use snapdraw_web_ui::label_editor::{LabelEditor, LabelEffect};
 use snapdraw_web_ui::ring_template_picker::RingTemplatePickerDialog;
 use snapdraw_web_ui::ring_templates::{build_template_svg, RING_TEMPLATES};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use wasm_bindgen::{prelude::*, JsCast};
 use web_sys::{Document, Element, Event, HtmlElement, HtmlInputElement, KeyboardEvent, Window};
@@ -991,15 +992,19 @@ impl DomShell {
         let cache = self.ensure_cache_browser(session);
         let only = mol_id.as_deref();
 
+        let sel_atoms: HashSet<AtomId> = session.selected_atom_ids.iter().copied().collect();
+        let sel_texts: HashSet<String> = session.selected_text_ids.iter().cloned().collect();
+        let scope = resolve_svg_export_scope(only, &sel_atoms, &sel_texts);
+
         match fmt {
             "svg" => {
-                let svg = export_scene_svg(
+                let svg = export_scene_svg_scoped(
                     &session.scene,
                     &cache,
                     is_dark,
                     &bond_color,
                     &bg_color,
-                    only,
+                    scope,
                 );
                 self.deliver_text_export(
                     act,
@@ -1010,14 +1015,7 @@ impl DomShell {
                 );
             }
             "png" => {
-                let svg = export_scene_svg(
-                    &session.scene,
-                    &cache,
-                    is_dark,
-                    &bond_color,
-                    &bg_color,
-                    only,
-                );
+                let svg = export_scene_png_svg(&session.scene, &cache, scope);
                 export_svg_as_png(
                     &self.win,
                     &self.doc,

@@ -1,11 +1,11 @@
 use crate::session::DrawerSession;
-use js_sys::{Array, Object, Reflect};
+use js_sys::{Array, Function, Object, Promise, Reflect};
 use snapdraw_ui_primitives::ui::components::navbar_icon_btn_classes;
 use snapdraw_ui_primitives::ui::icons::{
     render_svg_class, render_svg_em, ICON_CLOUD_ARROW_UP, ICON_FILE_TEXT, ICON_FLASK,
     ICON_FOLDER_OPEN, ICON_KEYBOARD, ICON_LIGHTBULB, ICON_PENCIL_SIMPLE, ICON_WRENCH,
 };
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::{prelude::Closure, JsCast, JsValue};
 use web_sys::{
     Blob, BlobPropertyBag, Document, Element, HtmlAnchorElement, HtmlButtonElement, HtmlElement,
     Url, Window,
@@ -158,7 +158,7 @@ fn copy_text_via_textarea(doc: &Document, text: &str) {
         ta.focus().ok();
         ta.select();
         if let Ok(exec_fn) = Reflect::get(doc.as_ref(), &JsValue::from_str("execCommand"))
-            .and_then(JsCast::dyn_into::<js_sys::Function>)
+            .and_then(JsCast::dyn_into::<Function>)
         {
             let _ = exec_fn.call1(doc.as_ref(), &JsValue::from_str("copy"));
         }
@@ -166,20 +166,8 @@ fn copy_text_via_textarea(doc: &Document, text: &str) {
     }
 }
 
-pub(super) fn download_text_file(
-    win: &Window,
-    doc: &Document,
-    filename: &str,
-    mime: &str,
-    content: &str,
-) {
-    let parts = Array::of1(&JsValue::from_str(content));
-    let props = BlobPropertyBag::new();
-    props.set_type(mime);
-    let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &props) else {
-        return;
-    };
-    let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+fn trigger_blob_download(win: &Window, doc: &Document, filename: &str, blob: &Blob) {
+    let Ok(url) = Url::create_object_url_with_blob(blob) else {
         return;
     };
     if let Ok(el) = doc.create_element("a") {
@@ -196,8 +184,24 @@ pub(super) fn download_text_file(
     defer_revoke_object_url(win, url);
 }
 
+pub(super) fn download_text_file(
+    win: &Window,
+    doc: &Document,
+    filename: &str,
+    mime: &str,
+    content: &str,
+) {
+    let parts = Array::of1(&JsValue::from_str(content));
+    let props = BlobPropertyBag::new();
+    props.set_type(mime);
+    let Ok(blob) = Blob::new_with_str_sequence_and_options(&parts, &props) else {
+        return;
+    };
+    trigger_blob_download(win, doc, filename, &blob);
+}
+
 fn defer_revoke_object_url(win: &Window, url: String) {
-    let revoke = wasm_bindgen::closure::Closure::once(move || {
+    let revoke = Closure::once(move || {
         let _ = Url::revoke_object_url(&url);
     });
     let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -207,24 +211,11 @@ fn defer_revoke_object_url(win: &Window, url: String) {
     revoke.forget();
 }
 
-pub(super) fn download_data_url(doc: &Document, filename: &str, data_url: &str) {
-    if let Ok(el) = doc.create_element("a") {
-        if let Ok(anchor) = el.dyn_into::<HtmlAnchorElement>() {
-            anchor.set_href(data_url);
-            anchor.set_download(filename);
-            if let Some(body) = doc.body() {
-                let _ = body.append_child(&anchor);
-                anchor.click();
-                anchor.remove();
-            }
-        }
-    }
-}
-
 fn parse_svg_dimensions(svg: &str) -> (f64, f64) {
+    let tag = svg.split('>').next().unwrap_or(svg);
     let extract = |attr: &str| -> Option<f64> {
-        let needle = format!(r#"{attr}=""#);
-        let rest = svg.split(&needle).nth(1)?;
+        let needle = format!(r#" {attr}=""#);
+        let rest = tag.split(&needle).nth(1)?;
         rest.split('"').next()?.parse::<f64>().ok()
     };
     let w = extract("width").unwrap_or(240.0).clamp(40.0, 2400.0);
@@ -232,8 +223,176 @@ fn parse_svg_dimensions(svg: &str) -> (f64, f64) {
     (w, h)
 }
 
-/// Rasterize a tightly-cropped SVG onto a 3x HiDPI offscreen canvas and either
-/// copy a real `image/png` `ClipboardItem` or download a crisp PNG file.
+#[derive(Clone, Copy)]
+struct PngRasterSize {
+    px_w: u32,
+    px_h: u32,
+    scale: f64,
+    svg_w: f64,
+    svg_h: f64,
+}
+
+fn compute_png_raster_size(svg: &str) -> PngRasterSize {
+    let (svg_w, svg_h) = parse_svg_dimensions(svg);
+    let scale = (3.0_f64)
+        .min(4096.0 / svg_w.max(1.0))
+        .min(4096.0 / svg_h.max(1.0))
+        .max(1.0);
+    PngRasterSize {
+        px_w: (svg_w * scale).round().max(1.0) as u32,
+        px_h: (svg_h * scale).round().max(1.0) as u32,
+        scale,
+        svg_w,
+        svg_h,
+    }
+}
+
+fn reject_with_message(reject: &Function, msg: &str) {
+    let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str(msg));
+}
+
+fn rasterize_loaded_svg_to_blob(
+    doc: &Document,
+    img: &web_sys::HtmlImageElement,
+    size: PngRasterSize,
+    resolve: Function,
+    reject: Function,
+) {
+    let Ok(el) = doc.create_element("canvas") else {
+        reject_with_message(&reject, "Failed to create offscreen canvas");
+        return;
+    };
+    let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
+        reject_with_message(&reject, "Offscreen element is not a canvas");
+        return;
+    };
+    canvas.set_width(size.px_w);
+    canvas.set_height(size.px_h);
+    let Ok(Some(ctx_obj)) = canvas.get_context("2d") else {
+        reject_with_message(&reject, "Failed to acquire 2D canvas context");
+        return;
+    };
+    let Ok(ctx) = ctx_obj.dyn_into::<web_sys::CanvasRenderingContext2d>() else {
+        reject_with_message(&reject, "Invalid 2D canvas context");
+        return;
+    };
+    ctx.clear_rect(0.0, 0.0, f64::from(size.px_w), f64::from(size.px_h));
+    if ctx.scale(size.scale, size.scale).is_err()
+        || ctx
+            .draw_image_with_html_image_element_and_dw_and_dh(img, 0.0, 0.0, size.svg_w, size.svg_h)
+            .is_err()
+    {
+        reject_with_message(&reject, "Failed to draw SVG onto offscreen canvas");
+        return;
+    }
+    let rej_blob = reject.clone();
+    let blob_cb = Closure::once(move |blob_opt: Option<Blob>| {
+        if let Some(png_blob) = blob_opt {
+            let _ = resolve.call1(&JsValue::UNDEFINED, png_blob.as_ref());
+        } else {
+            reject_with_message(&rej_blob, "Canvas PNG encoding returned empty blob");
+        }
+    });
+    if let Err(err) = canvas.to_blob_with_type(blob_cb.as_ref().unchecked_ref(), "image/png") {
+        let _ = reject.call1(&JsValue::UNDEFINED, &err);
+    }
+    blob_cb.forget();
+}
+
+fn svg_to_png_blob_promise(doc: &Document, svg: &str) -> Promise {
+    let size = compute_png_raster_size(svg);
+    let doc_c = doc.clone();
+    let svg_owned = svg.to_owned();
+    Promise::new(&mut move |resolve, reject| {
+        let parts = Array::of1(&JsValue::from_str(&svg_owned));
+        let props = BlobPropertyBag::new();
+        props.set_type("image/svg+xml;charset=utf-8");
+        let Ok(svg_blob) = Blob::new_with_str_sequence_and_options(&parts, &props) else {
+            reject_with_message(&reject, "Failed to allocate SVG blob");
+            return;
+        };
+        let Ok(svg_url) = Url::create_object_url_with_blob(&svg_blob) else {
+            reject_with_message(&reject, "Failed to create SVG object URL");
+            return;
+        };
+        let Ok(img) = web_sys::HtmlImageElement::new() else {
+            let _ = Url::revoke_object_url(&svg_url);
+            reject_with_message(&reject, "Failed to create SVG image decoder");
+            return;
+        };
+
+        let img_c = img.clone();
+        let doc_ok = doc_c.clone();
+        let url_ok = svg_url.clone();
+        let res_ok = resolve.clone();
+        let rej_ok = reject.clone();
+        let on_load = Closure::once(move || {
+            img_c.set_onload(None);
+            img_c.set_onerror(None);
+            let _ = Url::revoke_object_url(&url_ok);
+            rasterize_loaded_svg_to_blob(&doc_ok, &img_c, size, res_ok, rej_ok);
+        });
+
+        let img_err = img.clone();
+        let url_err = svg_url.clone();
+        let rej_err = reject;
+        let on_err = Closure::once(move || {
+            img_err.set_onload(None);
+            img_err.set_onerror(None);
+            let _ = Url::revoke_object_url(&url_err);
+            reject_with_message(&rej_err, "Failed to decode SVG for PNG export");
+        });
+        img.set_onload(Some(on_load.as_ref().unchecked_ref()));
+        img.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+        on_load.forget();
+        on_err.forget();
+        img.set_src(&svg_url);
+    })
+}
+
+fn format_js_error(val: &JsValue, fallback: &str) -> String {
+    if let Some(s) = val.as_string().filter(|s| !s.trim().is_empty()) {
+        return s;
+    }
+    if let Some(msg) = Reflect::get(val, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return msg;
+    }
+    fallback.to_owned()
+}
+
+fn start_clipboard_png_write(win: &Window, blob_promise: &Promise) -> Result<Promise, String> {
+    let ci_ctor = Reflect::get(win.as_ref(), &JsValue::from_str("ClipboardItem"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Function>().ok())
+        .ok_or_else(|| "ClipboardItem API is unavailable".to_owned())?;
+    let map = Object::new();
+    Reflect::set(&map, &JsValue::from_str("image/png"), blob_promise.as_ref())
+        .map_err(|_| "Failed to prepare image/png clipboard payload".to_owned())?;
+    let item = Reflect::construct(&ci_ctor, &Array::of1(&map))
+        .map_err(|err| format_js_error(&err, "Failed to construct image/png ClipboardItem"))?;
+    let clip = win.navigator().clipboard();
+    if clip.is_undefined() || clip.is_null() {
+        return Err("Clipboard API is unavailable in this context".to_owned());
+    }
+    let write_fn = Reflect::get(clip.as_ref(), &JsValue::from_str("write"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Function>().ok())
+        .ok_or_else(|| "navigator.clipboard.write is unavailable".to_owned())?;
+    let promise_val = write_fn
+        .call1(clip.as_ref(), &Array::of1(&item))
+        .map_err(|err| format_js_error(&err, "Clipboard image write failed"))?;
+    promise_val
+        .dyn_into::<Promise>()
+        .map_err(|_| "navigator.clipboard.write did not return a Promise".to_owned())
+}
+
+/// Rasterize a tightly-cropped SVG onto a 3x HiDPI transparent offscreen canvas and either
+/// copy a real `image/png` `ClipboardItem` (using a Promise-backed `ClipboardItem` inside
+/// the synchronous user activation) or download a crisp PNG file.
 pub(super) fn export_svg_as_png(
     win: &Window,
     doc: &Document,
@@ -241,112 +400,50 @@ pub(super) fn export_svg_as_png(
     filename: &str,
     copy_to_clipboard: bool,
 ) {
-    let (svg_w, svg_h) = parse_svg_dimensions(svg);
-    let scale = (3.0_f64)
-        .min(4096.0 / svg_w.max(1.0))
-        .min(4096.0 / svg_h.max(1.0))
-        .max(1.0);
-    let px_w = (svg_w * scale).round().max(1.0) as u32;
-    let px_h = (svg_h * scale).round().max(1.0) as u32;
-
-    let parts = Array::of1(&JsValue::from_str(svg));
-    let props = BlobPropertyBag::new();
-    props.set_type("image/svg+xml;charset=utf-8");
-    let Ok(svg_blob) = Blob::new_with_str_sequence_and_options(&parts, &props) else {
-        return;
-    };
-    let Ok(svg_url) = Url::create_object_url_with_blob(&svg_blob) else {
-        return;
-    };
-    let Ok(img) = web_sys::HtmlImageElement::new() else {
-        let _ = Url::revoke_object_url(&svg_url);
-        return;
-    };
-
-    let img_c = img.clone();
-    let doc_c = doc.clone();
-    let win_c = win.clone();
-    let url_ok = svg_url.clone();
-    let fname = filename.to_owned();
-    let on_load = wasm_bindgen::closure::Closure::once(move || {
-        let _ = Url::revoke_object_url(&url_ok);
-        let Ok(el) = doc_c.create_element("canvas") else {
-            return;
-        };
-        let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-            return;
-        };
-        canvas.set_width(px_w);
-        canvas.set_height(px_h);
-        let Ok(Some(ctx_obj)) = canvas.get_context("2d") else {
-            return;
-        };
-        let Ok(ctx) = ctx_obj.dyn_into::<web_sys::CanvasRenderingContext2d>() else {
-            return;
-        };
-        let _ = ctx.scale(scale, scale);
-        if ctx
-            .draw_image_with_html_image_element_and_dw_and_dh(&img_c, 0.0, 0.0, svg_w, svg_h)
-            .is_err()
-        {
-            return;
-        }
-        if !copy_to_clipboard {
-            if let Ok(data_url) = canvas.to_data_url_with_type("image/png") {
-                download_data_url(&doc_c, &fname, &data_url);
-                show_toast(&doc_c, &win_c, &format!("Saved {fname}"));
+    let blob_promise = svg_to_png_blob_promise(doc, svg);
+    if copy_to_clipboard {
+        match start_clipboard_png_write(win, &blob_promise) {
+            Ok(write_promise) => {
+                let doc_ok = doc.clone();
+                let win_ok = win.clone();
+                let on_ok = Closure::once(move |_: JsValue| {
+                    show_toast(&doc_ok, &win_ok, "Copied PNG image to clipboard");
+                });
+                let doc_err = doc.clone();
+                let win_err = win.clone();
+                let on_err = Closure::once(move |err: JsValue| {
+                    let msg = format_js_error(&err, "Clipboard image write was rejected");
+                    show_toast(&doc_err, &win_err, &format!("Copy PNG failed: {msg}"));
+                });
+                let _ = write_promise.then2(&on_ok, &on_err);
+                on_ok.forget();
+                on_err.forget();
             }
-            return;
-        }
-
-        let win_blob = win_c.clone();
-        let doc_blob = doc_c.clone();
-        let fname_fallback = fname.clone();
-        let canvas_fallback = canvas.clone();
-        let blob_cb = wasm_bindgen::closure::Closure::once(move |blob_opt: Option<Blob>| {
-            let Some(png_blob) = blob_opt else { return };
-            if write_png_blob_to_clipboard(&win_blob, &png_blob) {
-                show_toast(&doc_blob, &win_blob, "Copied PNG image to clipboard");
-            } else if let Ok(data_url) = canvas_fallback.to_data_url_with_type("image/png") {
-                download_data_url(&doc_blob, &fname_fallback, &data_url);
-                show_toast(&doc_blob, &win_blob, &format!("Saved {fname_fallback}"));
+            Err(msg) => {
+                show_toast(doc, win, &format!("Copy PNG failed: {msg}"));
             }
-        });
-        let _ = canvas.to_blob_with_type(blob_cb.as_ref().unchecked_ref(), "image/png");
-        blob_cb.forget();
-    });
-
-    let url_err = svg_url.clone();
-    let on_err = wasm_bindgen::closure::Closure::once(move || {
-        let _ = Url::revoke_object_url(&url_err);
-    });
-    img.set_onload(Some(on_load.as_ref().unchecked_ref()));
-    img.set_onerror(Some(on_err.as_ref().unchecked_ref()));
-    on_load.forget();
-    on_err.forget();
-    img.set_src(&svg_url);
-}
-
-fn write_png_blob_to_clipboard(win: &Window, blob: &Blob) -> bool {
-    let Ok(ci_ctor) = Reflect::get(win.as_ref(), &JsValue::from_str("ClipboardItem"))
-        .and_then(JsCast::dyn_into::<js_sys::Function>)
-    else {
-        return false;
-    };
-    let map = Object::new();
-    if Reflect::set(&map, &JsValue::from_str("image/png"), blob.as_ref()).is_err() {
-        return false;
+        }
+        return;
     }
-    let Ok(item) = Reflect::construct(&ci_ctor, &Array::of1(&map)) else {
-        return false;
-    };
-    let clip = win.navigator().clipboard();
-    let Ok(write_fn) = Reflect::get(clip.as_ref(), &JsValue::from_str("write"))
-        .and_then(JsCast::dyn_into::<js_sys::Function>)
-    else {
-        return false;
-    };
-    write_fn.call1(clip.as_ref(), &Array::of1(&item)).is_ok()
+
+    let win_ok = win.clone();
+    let doc_ok = doc.clone();
+    let fname = filename.to_owned();
+    let on_ok = Closure::once(move |blob_val: JsValue| {
+        if let Ok(blob) = blob_val.dyn_into::<Blob>() {
+            trigger_blob_download(&win_ok, &doc_ok, &fname, &blob);
+            show_toast(&doc_ok, &win_ok, &format!("Saved {fname}"));
+        }
+    });
+    let win_err = win.clone();
+    let doc_err = doc.clone();
+    let on_err = Closure::once(move |err: JsValue| {
+        let msg = format_js_error(&err, "Failed to render PNG image");
+        show_toast(&doc_err, &win_err, &format!("Save PNG failed: {msg}"));
+    });
+    let _ = blob_promise.then2(&on_ok, &on_err);
+    on_ok.forget();
+    on_err.forget();
 }
 
 /// Show a transient, non-blocking bottom-center toast confirmation pill (`1.8 s`).
