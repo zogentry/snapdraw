@@ -4760,4 +4760,32 @@ fn text_tuning_updates_styles_clamps_skips_noops_and_handles_mixed_selection() {
         .selected_shape_tuning_state("#10b981", "#111827")
         .is_some());
     assert!(sess.selected_text_tuning_state("#111827").is_some());
+
+    // text.insertStyled with bold/italic/underline records exactly 1 undo step.
+    let count_before_ins = sess.scene.texts.len();
+    let ins = sess.execute_drawer_command(
+        "text.insertStyled",
+        &json!({
+            "content": "1-step atomic styled text",
+            "x": 140.0,
+            "y": 300.0,
+            "bold": true,
+            "italic": true,
+            "underline": true,
+        }),
+    );
+    assert!(ins.ok);
+    assert_eq!(sess.scene.texts.len(), count_before_ins + 1);
+    let inserted = sess.scene.texts.last().unwrap();
+    assert!(inserted.bold && inserted.italic && inserted.underline);
+    assert!(sess.undo(), "1 undo step must remove text.insertStyled");
+    assert_eq!(
+        sess.scene.texts.len(),
+        count_before_ins,
+        "text.insertStyled with bold/italic/underline must undo in 1 step"
+    );
+    assert!(sess.redo());
+    assert_eq!(sess.scene.texts.len(), count_before_ins + 1);
+    let redone = sess.scene.texts.last().unwrap();
+    assert!(redone.bold && redone.italic && redone.underline);
 }

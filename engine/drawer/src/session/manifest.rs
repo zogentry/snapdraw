@@ -685,6 +685,9 @@ fn view_settings_tour_commands() -> Vec<CommandDescriptor> {
                 ("content".to_owned(), param(ParamType::String, "Text content", true, None)),
                 ("x".to_owned(), param(ParamType::Number, "Optional world X", false, None)),
                 ("y".to_owned(), param(ParamType::Number, "Optional world Y", false, None)),
+                ("bold".to_owned(), param(ParamType::Boolean, "Bold text style override", false, None)),
+                ("italic".to_owned(), param(ParamType::Boolean, "Italic text style override", false, None)),
+                ("underline".to_owned(), param(ParamType::Boolean, "Underline text style override", false, None)),
             ])),
         ),
         cmd(

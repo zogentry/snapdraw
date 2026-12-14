@@ -271,6 +271,20 @@ impl DrawerSession {
         wy: Option<f64>,
         content: &str,
     ) -> Result<String, DrawerError> {
+        self.insert_styled_text_with_decorations(wx, wy, content, None, None, None)
+    }
+
+    /// Insert a styled text annotation with optional explicit `bold`/`italic`/`underline` overrides
+    /// as one atomic undoable edit.
+    pub fn insert_styled_text_with_decorations(
+        &mut self,
+        wx: Option<f64>,
+        wy: Option<f64>,
+        content: &str,
+        bold: Option<bool>,
+        italic: Option<bool>,
+        underline: Option<bool>,
+    ) -> Result<String, DrawerError> {
         let (x, y) = match (wx, wy) {
             (Some(px), Some(py)) => (px, py),
             _ => {
@@ -291,9 +305,9 @@ impl DrawerSession {
             size,
             family,
             fill,
-            self.style.text_bold,
-            self.style.text_italic,
-            false,
+            bold.unwrap_or(self.style.text_bold),
+            italic.unwrap_or(self.style.text_italic),
+            underline.unwrap_or(false),
         )
     }
 

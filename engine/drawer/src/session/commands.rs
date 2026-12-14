@@ -486,26 +486,11 @@ impl DrawerSession {
             .ok_or_else(|| DrawerError::InvalidInput("Missing 'content' parameter.".into()))?;
         let wx = args.get("x").and_then(Value::as_f64);
         let wy = args.get("y").and_then(Value::as_f64);
-        let id = self.insert_styled_text(wx, wy, content)?;
         let bold = args.get("bold").and_then(Value::as_bool);
         let italic = args.get("italic").and_then(Value::as_bool);
         let underline = args.get("underline").and_then(Value::as_bool);
-        if bold.is_some() || italic.is_some() || underline.is_some() {
-            let tid = id.clone();
-            self.commit_mutation(|draft| {
-                if let Some(t) = draft.texts.iter_mut().find(|t| t.id == tid) {
-                    if let Some(b) = bold {
-                        t.bold = b;
-                    }
-                    if let Some(it) = italic {
-                        t.italic = it;
-                    }
-                    if let Some(ul) = underline {
-                        t.underline = ul;
-                    }
-                }
-            });
-        }
+        let id =
+            self.insert_styled_text_with_decorations(wx, wy, content, bold, italic, underline)?;
         Ok(json!({
             "textId": id,
             "textCount": self.scene.texts.len(),
