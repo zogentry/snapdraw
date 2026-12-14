@@ -129,20 +129,49 @@ try {
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 14);
   await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
 
-  // Pointer-down on a caffeine atom to grow a bond clears selection, hides transform toolbar, and clears underglow immediately
+  // Hovering an already-selected caffeine atom in `single` tool shows `grab` (no ghost); dragging moves caffeine & preserves selection
   const targetAtom = selCaf.atoms[0];
   await page.mouse.move(targetAtom.screenX, targetAtom.screenY);
+  assert.equal(await page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor), 'grab');
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).mode, 'none');
+  await page.mouse.down();
+  assert.equal(await page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor), 'grabbing');
+  await page.mouse.move(targetAtom.screenX + 40, targetAtom.screenY + 20, { steps: 4 });
+  await page.mouse.up();
+  const snapAfterMove = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(snapAfterMove.selectedAtomIds.length, 14, 'dragging selected caffeine in single mode must keep selection');
+  assert.ok(snapAfterMove.atoms[0].x > selCaf.atoms[0].x + 20, 'caffeine must translate on drag');
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+  assert.ok((await countUnderglowPixels()) > 50, 'underglow must stay visible after selected-item drag');
+  await page.keyboard.press(`${mod}+z`);
+
+  // Place a second ring at top-left, re-select ONLY caffeine via sidebar row, and verify pressing an UNSELECTED atom clears selection on pointer-down
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.click(stageBox.x + 90, stageBox.y + 90);
+  const afterRingPlace = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterRingPlace.selectedAtomIds.length, 0, 'ring click on empty canvas must clear selection');
+  assert.equal(afterRingPlace.atoms.length, 20, 'caffeine + cyclohexane = 20 atoms');
+
+  await page.locator('[data-testid^="canvas-item-row-"]').first().click();
+  await page.locator('[data-tool="single"]').click();
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+  assert.ok((await countUnderglowPixels()) > 50, 'expected underglow pixels after re-selecting caffeine');
+  const mixedSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  const unselTarget = mixedSnap.atoms.find(a => !mixedSnap.selectedAtomIds.includes(a.id));
+  assert.ok(unselTarget, 'expected an unselected atom on second ring');
+  await page.mouse.move(unselTarget.screenX, unselTarget.screenY);
+  assert.equal(await page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor), 'crosshair');
   await page.mouse.down();
   const snapOnDown = await page.evaluate(() => window.snapdraw.snapshot());
-  assert.equal(snapOnDown.selectedAtomIds.length, 0, 'selection count must become 0 immediately on draw pointer-down');
+  assert.equal(snapOnDown.selectedAtomIds.length, 0, 'selection must clear immediately on unselected draw pointer-down');
   await page.getByTestId('transform-rotate').waitFor({ state: 'hidden', timeout: 5000 });
   const glowOnDown = await countUnderglowPixels();
-  assert.equal(glowOnDown, 0, `expected selection underglow pixels to clear on draw pointer-down, got ${glowOnDown}`);
-  await page.mouse.move(targetAtom.screenX - 40, targetAtom.screenY, { steps: 4 });
+  assert.equal(glowOnDown, 0, `expected selection underglow pixels to clear on unselected draw pointer-down, got ${glowOnDown}`);
+  await page.mouse.move(unselTarget.screenX - 40, unselTarget.screenY, { steps: 4 });
   await page.mouse.up();
   const snapAfterDraw = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(snapAfterDraw.selectedAtomIds.length, 0, 'selection count must remain 0 after draw commit');
-  assert.ok(snapAfterDraw.atoms.length > 14, 'bond draw should add atom');
+  assert.ok(snapAfterDraw.atoms.length > 20, 'bond draw should add atom');
   const glowParked = await countUnderglowPixels();
   if (glowParked > 0) {
     assert.equal(
@@ -151,20 +180,8 @@ try {
       `unexpected green pixels (${glowParked}) after draw commit outside cycle hover preview`,
     );
   }
-  await page.mouse.move(stageBox.x + 50, stageBox.y + stageBox.height - 50);
+  await page.mouse.move(stageBox.x + stageBox.width - 40, stageBox.y + stageBox.height - 40);
   assert.equal(await countUnderglowPixels(), 0, 'underglow pixels must stay cleared after draw commit');
-
-  // Re-select via sidebar row, move pointer off sidebar, and single-click empty canvas with ring-6 tool
-  await page.locator('[data-testid^="canvas-item-row-"]').first().click();
-  await page.mouse.move(stageBox.x + 80, stageBox.y + 80);
-  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
-  assert.ok((await countUnderglowPixels()) > 50, 'expected underglow pixels after re-selecting caffeine');
-  await page.locator('[data-tool="ring-6"]').click();
-  await page.mouse.click(stageBox.x + 90, stageBox.y + 90);
-  const snapAfterRing = await page.evaluate(() => window.snapdraw.snapshot());
-  assert.equal(snapAfterRing.selectedAtomIds.length, 0, 'selection count must become 0 after ring click');
-  await page.getByTestId('transform-rotate').waitFor({ state: 'hidden', timeout: 5000 });
-  assert.equal(await countUnderglowPixels(), 0, 'underglow pixels must clear after ring click');
 
   // 2. `?blank=1` starts completely empty
   await page.goto(`${origin}/index.html?blank=1`, { waitUntil: 'domcontentloaded' });
@@ -3353,11 +3370,143 @@ try {
   assert.equal(await page.getByTestId(`canvas-item-row-${hidSetup.rectId}`).getAttribute('data-visible'), 'true', 'clicking hidden rect row must unhide rect');
   assert.deepEqual((await page.evaluate(() => window.snapdraw.snapshot())).selectedRectIds, [hidSetup.rectId]);
 
+  // === 22. Drag selected objects from any tool, full cursor matrix, label Enter autocomplete & chain hysteresis (PR #26) ===
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, x: 200, y: 200 });
+    window.snapdraw.execute('arrow.addVisual', { x: 340, y: 180 });
+    window.snapdraw.execute('draw.addRect', { x: 340, y: 230, width: 100, height: 60 });
+  });
+  await page.keyboard.press(`${mod}+a`);
+  const s22 = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(s22.selectedAtomIds.length, 6, 'Ctrl+A must select all 6 ring atoms');
+  const readCursor = () => page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor);
+
+  // 22a. Hover & drag selected molecule while in `ring-6` tool
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.move(s22.atoms[0].screenX, s22.atoms[0].screenY);
+  assert.equal(await readCursor(), 'grab', 'hovering selected atom in ring-6 must show grab cursor');
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).segmentCount, 0, 'ghost must suppress over selected atom');
+  await page.keyboard.down('Alt');
+  await page.mouse.move(s22.atoms[0].screenX, s22.atoms[0].screenY);
+  assert.equal(await readCursor(), 'copy', 'Alt over selected atom must show copy cursor');
+  await page.keyboard.up('Alt');
+
+  await page.mouse.down();
+  assert.equal(await readCursor(), 'grabbing');
+  await page.mouse.move(s22.atoms[0].screenX + 28, s22.atoms[0].screenY + 14, { steps: 4 });
+  await page.mouse.up();
+  const s22Moved = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(s22Moved.atoms[0].x > s22.atoms[0].x + 20, 'selected ring must drag in ring-6 tool');
+  assert.equal(s22Moved.selectedAtomIds.length, 6);
+  await page.keyboard.press(`${mod}+z`);
+
+  // 22b. Cursor matrix: rect resize handles, eraser, select mode pointer vs default
+  await page.keyboard.press('Escape');
+  const s22Rect = (await page.evaluate(() => window.snapdraw.snapshot())).rects[0];
+  const nwScr = await toScreen(s22Rect.x, s22Rect.y);
+  const neScr = await toScreen(s22Rect.x + s22Rect.width, s22Rect.y);
+  // Click/drag unselected arrow from single tool directly (Priority 2.95)
+  const s22Arr = (await page.evaluate(() => window.snapdraw.snapshot())).arrows[0];
+  const arrMid = await toScreen(0.5 * (s22Arr.x1 + s22Arr.x2), 0.5 * (s22Arr.y1 + s22Arr.y2));
+  await page.locator('[data-tool="single"]').click();
+  await page.mouse.move(arrMid.x, arrMid.y);
+  assert.equal(await readCursor(), 'grab');
+  await page.mouse.down();
+  assert.equal(await readCursor(), 'grabbing');
+  await page.mouse.move(arrMid.x + 20, arrMid.y + 10, { steps: 3 });
+  await page.mouse.up();
+  assert.ok((await page.evaluate(() => window.snapdraw.snapshot())).arrows[0].x1 > s22Arr.x1 + 12);
+
+  // Select rect via border click -> NW / NE corners show diagonal resize cursors
+  await page.mouse.click(nwScr.x + 20, nwScr.y);
+  await page.mouse.move(nwScr.x, nwScr.y);
+  assert.equal(await readCursor(), 'nwse-resize');
+  await page.mouse.move(neScr.x, neScr.y);
+  assert.equal(await readCursor(), 'nesw-resize');
+
+  await page.keyboard.press('Escape');
+  await page.locator('[data-tool="eraser"]').click();
+  assert.equal(await readCursor(), 'not-allowed');
+
+  const selModeBtn = page.locator('[data-action="selection"]');
+  await selModeBtn.click();
+  const s22RingAtom = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[0];
+  const emptyScr = await toScreen(60, 60);
+  await page.mouse.move(emptyScr.x, emptyScr.y);
+  assert.equal(await readCursor(), 'default');
+  await page.mouse.move(s22RingAtom.screenX, s22RingAtom.screenY);
+  assert.equal(await readCursor(), 'pointer');
+
+  // 22c. Right-click atom label autocomplete: Enter picks top highlighted suggestion (Boc, OMe), Escape+Enter keeps raw
+  await page.locator('[data-tool="single"]').click();
+  const ctxAtoms = (await page.evaluate(() => window.snapdraw.snapshot())).atoms;
+  const ctxMenuPanel = page.getByTestId('context-menu-panel');
+  const lblInput = page.getByTestId('context-label-input');
+  const lblSugg = page.getByTestId('context-label-suggestions');
+
+  await page.mouse.click(ctxAtoms[0].screenX, ctxAtoms[0].screenY, { button: 'right' });
+  await ctxMenuPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await lblInput.fill('');
+  await lblInput.pressSequentially('bo');
+  await lblSugg.waitFor({ state: 'visible', timeout: 5000 });
+  assert.ok((await lblSugg.innerText()).includes('Boc'));
+  await lblInput.press('Enter');
+  await ctxMenuPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].label, 'Boc');
+
+  await page.mouse.click(ctxAtoms[2].screenX, ctxAtoms[2].screenY, { button: 'right' });
+  await ctxMenuPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await lblInput.fill('');
+  await lblInput.pressSequentially('om');
+  await lblSugg.waitFor({ state: 'visible', timeout: 5000 });
+  await lblInput.press('Enter');
+  await ctxMenuPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[2].label, 'OMe');
+
+  // Escape dismisses suggestions, next Enter commits raw 'om'
+  await page.mouse.click(ctxAtoms[4].screenX, ctxAtoms[4].screenY, { button: 'right' });
+  await ctxMenuPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await lblInput.fill('');
+  await lblInput.pressSequentially('om');
+  await lblSugg.waitFor({ state: 'visible', timeout: 5000 });
+  await lblInput.press('Escape');
+  await lblSugg.waitFor({ state: 'hidden', timeout: 5000 });
+  await lblInput.press('Enter');
+  await ctxMenuPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[4].label, 'om');
+
+  // 22d. Chain extension stability & bucket hysteresis in Chromium
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('tool.select', { tool: 'single' });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 180, y: 220, angleDeg: 0 });
+  });
+  const tip22 = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[1];
+  const angRad = -25 * Math.PI / 180;
+  const ptAt = (r) => toScreen(207 + r * Math.cos(angRad), 220 + r * Math.sin(angRad));
+  await page.mouse.move(tip22.screenX, tip22.screenY);
+  await page.mouse.down();
+  const p50 = await ptAt(50);
+  await page.mouse.move(p50.x, p50.y, { steps: 3 });
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).segmentCount, 2);
+  const p70 = await ptAt(70);
+  await page.mouse.move(p70.x, p70.y, { steps: 3 });
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).segmentCount, 3);
+  // Tremor back to r=56 inside hysteresis band retains 3 segments smoothly
+  const p56 = await ptAt(56);
+  await page.mouse.move(p56.x, p56.y, { steps: 2 });
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).segmentCount, 3);
+  await page.mouse.up();
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 5);
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

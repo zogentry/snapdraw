@@ -10,7 +10,9 @@ use std::collections::HashMap;
 impl DrawerSession {
     fn refresh_hover_at_key(&mut self) {
         if let Some(p) = self.last_pointer_world {
-            self.hover = self.compute_hover_at(p.x, p.y);
+            if self.interaction.is_idle() {
+                self.refresh_idle_hover_targets(p.x, p.y);
+            }
         }
     }
 
@@ -23,6 +25,7 @@ impl DrawerSession {
         alt: bool,
     ) -> bool {
         self.shift_held = shift;
+        self.alt_held = alt || key == "Alt";
         if key == " " {
             if ctrl_or_meta
                 || alt
@@ -53,7 +56,7 @@ impl DrawerSession {
             self.space_pan_used = false;
             return true;
         }
-        if key == "Shift" {
+        if key == "Shift" || key == "Alt" {
             self.refresh_hover_at_key();
             return false;
         }
@@ -284,6 +287,7 @@ impl DrawerSession {
             }
             "a" => {
                 self.select_all();
+                self.refresh_hover_at_key();
                 true
             }
             "d" => {
@@ -328,17 +332,17 @@ impl DrawerSession {
             return true;
         }
         if self.cancel_interaction() {
+            self.refresh_hover_at_key();
             return true;
         }
         if self.has_any_selection() {
             self.clear_selection();
+            self.refresh_hover_at_key();
             return true;
         }
         if self.active_tool != "single" {
             let _ = self.set_tool("single");
-            if let Some(p) = self.last_pointer_world {
-                self.hover = self.compute_hover_at(p.x, p.y);
-            }
+            self.refresh_hover_at_key();
             return true;
         }
         true
@@ -406,6 +410,11 @@ impl DrawerSession {
 
     pub fn handle_key_up(&mut self, key: &str, shift: bool) {
         self.shift_held = shift;
+        if key == "Alt" {
+            self.alt_held = false;
+            self.refresh_hover_at_key();
+            return;
+        }
         if key == " " {
             let was_held = self.space_held;
             let was_pan = self.space_pan_used;
@@ -426,9 +435,7 @@ impl DrawerSession {
             }
         }
         if key == "Shift" {
-            if let Some(p) = self.last_pointer_world {
-                self.hover = self.compute_hover_at(p.x, p.y);
-            }
+            self.refresh_hover_at_key();
         }
     }
 

@@ -14,11 +14,11 @@ mod types;
 
 pub use types::{
     BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
-    DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PendingDuplicateDragSession,
-    PendingDuplicateTarget, PointerKind, RotateSession, SavedSelection, SelectionDragSession,
-    SelectionMode, ShapeFieldValue, ShapeHandleDragSession, ShapeHandleTarget, ShapeStylePatch,
-    ShapeTuningState, StoichiometricFragmentSummary, TextDragSession, TextStylePatch,
-    TextTuningState,
+    DrawerOptions, HoverSummary, HoveredShapeHandle, InteractionState, OverlayRequest,
+    PendingDuplicateDragSession, PendingDuplicateTarget, PointerKind, RotateSession,
+    SavedSelection, SelectionDragSession, SelectionMode, ShapeFieldValue, ShapeHandleDragSession,
+    ShapeHandleTarget, ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary,
+    TextDragSession, TextStylePatch, TextTuningState,
 };
 
 use crate::export::{
@@ -44,7 +44,7 @@ use snapdraw_core::registries::{
 use snapdraw_core::scene::{
     compute_component_properties, connected_components, dist_to_segment,
     reconcile_fragment_ownership, validate_scene_valences, DrawingTool, HoverKind, HoverMode,
-    HoverPlan, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS,
+    HoverPlan, RectCorner, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS,
     HIT_BOND_DISTANCE, HIT_RECT_BORDER_DISTANCE,
 };
 use snapdraw_web_ui::chem_naming::{analyze_molecule, MoleculeAnalysis};
@@ -72,9 +72,11 @@ pub struct DrawerSession {
     pub hovered_text_id: Option<String>,
     pub hovered_arrow_id: Option<String>,
     pub hovered_rect_id: Option<String>,
+    pub hovered_shape_handle: Option<HoveredShapeHandle>,
     pub hidden_molecules: HashSet<String>,
     pub last_pointer_world: Option<Point>,
     pub shift_held: bool,
+    pub alt_held: bool,
     pub space_held: bool,
     pub space_pan_used: bool,
     pub interaction: InteractionState,
@@ -165,9 +167,11 @@ impl DrawerSession {
             hovered_text_id: None,
             hovered_arrow_id: None,
             hovered_rect_id: None,
+            hovered_shape_handle: None,
             hidden_molecules: HashSet::new(),
             last_pointer_world: None,
             shift_held: false,
+            alt_held: false,
             space_held: false,
             space_pan_used: false,
             interaction: InteractionState::Idle,
@@ -636,6 +640,7 @@ impl DrawerSession {
         self.hovered_text_id = None;
         self.hovered_arrow_id = None;
         self.hovered_rect_id = None;
+        self.hovered_shape_handle = None;
         self.hovered_mol_id = None;
         self.hover = HoverPlan::empty();
         self.after_scene_change(notify);
@@ -737,6 +742,11 @@ impl DrawerSession {
         self.active_tool = canonical_template.unwrap_or_else(|| trimmed.to_owned());
         self.text_editor_open = false;
         self.hover = HoverPlan::empty();
+        self.hovered_text_id = None;
+        self.hovered_arrow_id = None;
+        self.hovered_rect_id = None;
+        self.hovered_shape_handle = None;
+        self.hovered_mol_id = None;
         self.cancel_interaction();
         Ok(())
     }
@@ -861,7 +871,7 @@ impl DrawerSession {
         let world = self.camera.screen_to_world(sx, sy);
         self.last_pointer_world = Some(world);
         if self.interaction.is_idle() {
-            self.hover = self.compute_hover_at(world.x, world.y);
+            self.refresh_idle_hover_targets(world.x, world.y);
         }
     }
 
@@ -877,61 +887,83 @@ impl DrawerSession {
     /// Resolve CSS cursor name for the current interaction, tool, modifier, and hover state.
     #[must_use]
     pub fn canvas_cursor(&self) -> &'static str {
-        if matches!(
-            self.interaction,
+        match &self.interaction {
             InteractionState::Panning { .. }
-                | InteractionState::SelectionDrag(_)
-                | InteractionState::TextDrag(_)
-                | InteractionState::ShapeHandleDrag(_)
-        ) {
-            return "grabbing";
-        }
-        if !self.interaction.is_idle() {
-            return "crosshair";
+            | InteractionState::SelectionDrag(_)
+            | InteractionState::TextDrag(_) => return "grabbing",
+            InteractionState::ShapeHandleDrag(shd) => {
+                return match &shd.target {
+                    ShapeHandleTarget::RectCorner { corner, .. } => match corner {
+                        RectCorner::Nw | RectCorner::Se => "nwse-resize",
+                        RectCorner::Ne | RectCorner::Sw => "nesw-resize",
+                    },
+                    ShapeHandleTarget::ArrowEndpoint { .. } => "grabbing",
+                };
+            }
+            InteractionState::PendingDuplicateDrag(_) => return "copy",
+            _ if !self.interaction.is_idle() => return "crosshair",
+            _ => {}
         }
         if self.space_held || self.active_tool == "pan" {
             return "grab";
         }
+        if self.active_tool == "eraser" {
+            return "not-allowed";
+        }
+        match self.hovered_shape_handle {
+            Some(HoveredShapeHandle::RectCorner(RectCorner::Nw | RectCorner::Se)) => {
+                return "nwse-resize";
+            }
+            Some(HoveredShapeHandle::RectCorner(RectCorner::Ne | RectCorner::Sw)) => {
+                return "nesw-resize";
+            }
+            Some(HoveredShapeHandle::ArrowEndpoint(_)) => return "grab",
+            None => {}
+        }
+        let hovering_selected_atom = self
+            .hover
+            .target_atom_id
+            .is_some_and(|aid| self.selected_atom_ids.contains(&aid));
+        let hovering_selected_bond = self.hover.target_bond_id.is_some_and(|bid| {
+            self.scene.bonds.iter().any(|b| {
+                b.id == bid
+                    && self.selected_atom_ids.contains(&b.a)
+                    && self.selected_atom_ids.contains(&b.b)
+            })
+        });
+        let hovering_selected_text = self
+            .hovered_text_id
+            .as_ref()
+            .is_some_and(|id| self.selected_text_ids.contains(id));
+        let hovering_selected_arrow = self
+            .hovered_arrow_id
+            .as_ref()
+            .is_some_and(|id| self.selected_arrow_ids.contains(id));
+        let hovering_selected_rect = self
+            .hovered_rect_id
+            .as_ref()
+            .is_some_and(|id| self.selected_rect_ids.contains(id));
+        if hovering_selected_atom
+            || hovering_selected_bond
+            || hovering_selected_text
+            || hovering_selected_arrow
+            || hovering_selected_rect
+        {
+            return if self.alt_held { "copy" } else { "grab" };
+        }
+        if self.hovered_text_id.is_some()
+            || self.hovered_arrow_id.is_some()
+            || self.hovered_rect_id.is_some()
+        {
+            return "grab";
+        }
         if matches!(self.active_tool.as_str(), "select" | "lasso") {
-            let hovering_selected_atom = self
-                .hover
-                .target_atom_id
-                .is_some_and(|aid| self.selected_atom_ids.contains(&aid));
-            let hovering_selected_bond = self.hover.target_bond_id.is_some_and(|bid| {
-                self.scene.bonds.iter().any(|b| {
-                    b.id == bid
-                        && self.selected_atom_ids.contains(&b.a)
-                        && self.selected_atom_ids.contains(&b.b)
-                })
-            });
-            let hovering_selected_text = self
-                .hovered_text_id
-                .as_ref()
-                .is_some_and(|id| self.selected_text_ids.contains(id));
-            let hovering_selected_arrow = self
-                .hovered_arrow_id
-                .as_ref()
-                .is_some_and(|id| self.selected_arrow_ids.contains(id));
-            let hovering_selected_rect = self
-                .hovered_rect_id
-                .as_ref()
-                .is_some_and(|id| self.selected_rect_ids.contains(id));
-            if hovering_selected_atom
-                || hovering_selected_bond
-                || hovering_selected_text
-                || hovering_selected_arrow
-                || hovering_selected_rect
-                || self.hovered_text_id.is_some()
-                || self.hovered_arrow_id.is_some()
-            {
-                return "grab";
+            if self.hover.target_atom_id.is_some() || self.hover.target_bond_id.is_some() {
+                return "pointer";
             }
             return "default";
         }
         if self.active_tool == "text" {
-            if self.hovered_text_id.is_some() {
-                return "grab";
-            }
             return "text";
         }
         "crosshair"

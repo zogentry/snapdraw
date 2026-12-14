@@ -4093,3 +4093,140 @@ fn bond_tool_cycles_double_triple_mixed_double_wedge_flip_and_linear_triple_exte
     assert!((p_tri_ext.new_atoms[0].x - (100.0 - DEFAULT_BOND_LENGTH)).abs() < 1e-6);
     assert!((p_tri_ext.new_atoms[0].y - 200.0).abs() < 1e-6);
 }
+
+#[test]
+fn chain_drag_sticky_buckets_hysteresis_and_terminal_stability() {
+    let mut scene = SceneSnapshot::empty();
+    let m1 = MoleculeId::new("mol-1");
+    let a1 = AtomId(1);
+    let a2 = AtomId(2);
+    scene.atoms.extend([
+        AtomNode::carbon(a1, 100.0, 200.0, m1.clone()),
+        AtomNode::carbon(a2, 127.0, 200.0, m1),
+    ]);
+    scene.bonds.push(BondEdge::single(BondId(1), a1, a2));
+    scene.next_atom_id = 3;
+    scene.next_bond_id = 2;
+
+    // 1. Multi-bond blank drag quantizes to consistent 30° sectors (no wobble across ±4°)
+    let dist3 = 3.0 * DEFAULT_BOND_LENGTH * (std::f64::consts::PI / 6.0).cos();
+    let a_plus = 4.0_f64.to_radians();
+    let a_minus = (-4.0_f64).to_radians();
+    let blank_p = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        300.0,
+        200.0,
+        None,
+        300.0 + dist3 * a_plus.cos(),
+        200.0 + dist3 * a_plus.sin(),
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+    );
+    let blank_m = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        300.0,
+        200.0,
+        None,
+        300.0 + dist3 * a_minus.cos(),
+        200.0 + dist3 * a_minus.sin(),
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+    );
+    assert_eq!(blank_p.segments.len(), 3);
+    assert_eq!(blank_m.segments.len(), 3);
+    for (p, q) in blank_p.new_atoms.iter().zip(blank_m.new_atoms.iter()) {
+        assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6);
+    }
+
+    // 2. Terminal bond direction uses eff_axis (never flips when cursor sits near penultimate vertex)
+    let ang25 = (-25.0_f64).to_radians();
+    let plan_near_penult = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        127.0 + 50.0 * ang25.cos(),
+        200.0 + 50.0 * ang25.sin(),
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+    );
+    let plan_far_penult = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        127.0 + 58.0 * ang25.cos(),
+        200.0 + 58.0 * ang25.sin(),
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+    );
+    assert_eq!(plan_near_penult.segments.len(), 2);
+    assert_eq!(plan_far_penult.segments.len(), 2);
+    for (s1, s2) in plan_near_penult
+        .segments
+        .iter()
+        .zip(plan_far_penult.segments.iter())
+    {
+        assert!((s1[2] - s2[2]).abs() < 1e-6 && (s1[3] - s2[3]).abs() < 1e-6);
+    }
+
+    // 3. Distance hysteresis holds count steady across bucket boundary tremors
+    let mut sticky = ChainDragSticky::default();
+    let call_at = |r: f64, deg: f64, st: &mut ChainDragSticky| {
+        let th = deg.to_radians();
+        plan_drag_grow_bond_stateful(
+            &scene,
+            &DrawingTool::SingleBond,
+            127.0,
+            200.0,
+            Some(a2),
+            127.0 + r * th.cos(),
+            200.0 + r * th.sin(),
+            DEFAULT_BOND_LENGTH,
+            true,
+            false,
+            Some(st),
+        )
+    };
+    assert_eq!(call_at(32.0, -5.0, &mut sticky).segments.len(), 1);
+    assert_eq!(
+        call_at(38.0, -5.0, &mut sticky).segments.len(),
+        1,
+        "1->2 hysteresis deadband must hold 1 bond at r=38"
+    );
+    assert_eq!(call_at(45.0, -5.0, &mut sticky).segments.len(), 2);
+    assert_eq!(
+        call_at(35.0, -5.0, &mut sticky).segments.len(),
+        2,
+        "2->1 hysteresis deadband must hold 2 bonds at r=35"
+    );
+    assert_eq!(call_at(66.0, -5.0, &mut sticky).segments.len(), 3);
+    assert_eq!(
+        call_at(56.0, -5.0, &mut sticky).segments.len(),
+        3,
+        "3->2 hysteresis deadband must hold 3 bonds at r=56"
+    );
+
+    // 4. 1-neighbor bisector hysteresis prevents -120° <-> +120° flip on small midline tremor
+    let p_up = call_at(70.0, -4.0, &mut sticky);
+    let dy_up = p_up.new_atoms[0].y - 200.0;
+    assert!(dy_up < -10.0);
+    let p_tremor = call_at(70.0, 4.0, &mut sticky);
+    assert!(
+        p_tremor.new_atoms[0].y < 190.0,
+        "midline tremor +4 deg (0.14 rad diff < 0.17 rad hysteresis) must retain upward branch"
+    );
+    let p_down = call_at(70.0, 25.0, &mut sticky);
+    assert!(
+        p_down.new_atoms[0].y > 210.0,
+        "decisive downward drag +25 deg must switch to downward branch"
+    );
+}
