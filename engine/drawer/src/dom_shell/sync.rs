@@ -101,7 +101,8 @@ impl DomShell {
         self.redo_btn.set_disabled(!session.history.can_redo());
         let has_copyable = !session.scene.atoms.is_empty()
             || !session.scene.arrows.is_empty()
-            || !session.scene.texts.is_empty();
+            || !session.scene.texts.is_empty()
+            || !session.scene.rects.is_empty();
         self.copy_btn.set_disabled(!has_copyable);
         self.copy_btn
             .set_class_name(&copy_dropdown_btn_classes(!has_copyable));
@@ -456,7 +457,7 @@ impl DomShell {
                 "arrow",
                 "Reaction Arrow",
                 "none",
-                true,
+                !session.hidden_molecules.contains(&arrow.id),
                 "",
             )?);
         }
@@ -466,7 +467,23 @@ impl DomShell {
                 "text",
                 &txt.content,
                 "none",
-                true,
+                !session.hidden_molecules.contains(&txt.id),
+                "",
+            )?);
+        }
+        for rect in &session.scene.rects {
+            let lbl = rect
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Highlight Box");
+            items.push(&project_item_obj(
+                &rect.id,
+                "rect",
+                lbl,
+                "none",
+                !session.hidden_molecules.contains(&rect.id),
                 "",
             )?);
         }
@@ -477,11 +494,19 @@ impl DomShell {
         for tid in &session.selected_text_ids {
             sel_mols_js.push(&JsValue::from_str(tid));
         }
+        for aid in &session.selected_arrow_ids {
+            sel_mols_js.push(&JsValue::from_str(aid));
+        }
+        for rid in &session.selected_rect_ids {
+            sel_mols_js.push(&JsValue::from_str(rid));
+        }
         let hovered_sidebar_id = session
             .hovered_mol_id
             .as_ref()
             .map(|m| m.0.clone())
-            .or_else(|| session.hovered_text_id.clone());
+            .or_else(|| session.hovered_text_id.clone())
+            .or_else(|| session.hovered_arrow_id.clone())
+            .or_else(|| session.hovered_rect_id.clone());
         self.project_list
             .borrow_mut()
             .update(items, sel_mols_js, hovered_sidebar_id)?;
@@ -560,7 +585,7 @@ impl DomShell {
         let show_transform = session
             .overlay_registry
             .is_enabled(OverlayId::TransformToolbar)
-            && (!selected_atoms.is_empty() || !selected_texts.is_empty());
+            && session.has_any_selection();
         let offset_js = js_point(
             -session.camera.tx / session.camera.scale,
             -session.camera.ty / session.camera.scale,
@@ -586,15 +611,28 @@ impl DomShell {
             &"center".into(),
             &js_point((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)?,
         )?;
-        let plan = session.active_transform_plan();
-        if let Some(ref p) = plan {
-            Reflect::set(
-                &bounds_obj,
-                &"pivot".into(),
-                &js_point(p.pivot.x, p.pivot.y)?,
-            )?;
-        }
-        let can_transform = plan.is_some();
+        let has_non_atom = !selected_texts.is_empty()
+            || !session.selected_arrow_ids.is_empty()
+            || !session.selected_rect_ids.is_empty();
+        let can_transform = if !has_non_atom {
+            let plan = session.active_transform_plan();
+            if let Some(ref p) = plan {
+                Reflect::set(
+                    &bounds_obj,
+                    &"pivot".into(),
+                    &js_point(p.pivot.x, p.pivot.y)?,
+                )?;
+            }
+            plan.is_some()
+        } else {
+            let total_selected = selected_atoms.len()
+                + selected_texts.len()
+                + session.selected_arrow_ids.len()
+                + session.selected_rect_ids.len();
+            total_selected >= 2
+                || !session.selected_arrow_ids.is_empty()
+                || session.custom_pivot.is_some()
+        };
         let bounds: SelectionBounds = JsValue::from(bounds_obj).unchecked_into();
         self.transform_toolbar.update(
             session.selection_version,
@@ -793,6 +831,26 @@ fn compute_selection_bounds(
         max_x = max_x.max(tx + tw);
         min_y = min_y.min(ty);
         max_y = max_y.max(ty + th);
+    }
+    for arr in &session.scene.arrows {
+        if session.selected_arrow_ids.contains(&arr.id) {
+            min_x = min_x.min(arr.x1.min(arr.x2));
+            max_x = max_x.max(arr.x1.max(arr.x2));
+            min_y = min_y.min(arr.y1.min(arr.y2));
+            max_y = max_y.max(arr.y1.max(arr.y2));
+        }
+    }
+    for r in &session.scene.rects {
+        if session.selected_rect_ids.contains(&r.id) {
+            let rx0 = r.x.min(r.x + r.width);
+            let rx1 = r.x.max(r.x + r.width);
+            let ry0 = r.y.min(r.y + r.height);
+            let ry1 = r.y.max(r.y + r.height);
+            min_x = min_x.min(rx0);
+            max_x = max_x.max(rx1);
+            min_y = min_y.min(ry0);
+            max_y = max_y.max(ry1);
+        }
     }
     (min_x, max_x, min_y, max_y)
 }

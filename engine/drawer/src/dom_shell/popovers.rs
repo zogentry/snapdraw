@@ -3,9 +3,9 @@ use super::helpers::{
 };
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
-    count_scene_scope, export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf,
-    export_scene_smiles, export_scene_svg_with_stereo, format_copy_toast, resolve_svg_export_scope,
-    PNG_EXPORT_STROKE_HEX,
+    count_scene_scope, export_scene_cdxml, export_scene_mol_v2000,
+    export_scene_png_svg_with_shapes_and_stereo, export_scene_sdf, export_scene_smiles,
+    export_scene_svg_with_shapes_and_stereo, format_copy_toast, ExportScope,
 };
 use crate::session::{BondStyleName, DrawerSession, OverlayRequest};
 use js_sys::{Array, Function, Object, Reflect};
@@ -995,19 +995,39 @@ impl DomShell {
 
         let sel_atoms: HashSet<AtomId> = session.selected_atom_ids.iter().copied().collect();
         let sel_texts: HashSet<String> = session.selected_text_ids.iter().cloned().collect();
-        let scope = resolve_svg_export_scope(only, &sel_atoms, &sel_texts);
+        let sel_arrows: HashSet<String> = session.selected_arrow_ids.iter().cloned().collect();
+        let sel_rects: HashSet<String> = session.selected_rect_ids.iter().cloned().collect();
+        let scope = if let Some(mid) = only {
+            ExportScope::Molecule(mid)
+        } else if !sel_atoms.is_empty()
+            || !sel_texts.is_empty()
+            || !sel_arrows.is_empty()
+            || !sel_rects.is_empty()
+        {
+            ExportScope::Selection {
+                atom_ids: &sel_atoms,
+                text_ids: &sel_texts,
+            }
+        } else {
+            ExportScope::All
+        };
 
-        let (atoms, mols, annots) = count_scene_scope(&session.scene, scope);
+        let (atoms, mols, mut annots) = count_scene_scope(&session.scene, scope);
+        if matches!(scope, ExportScope::Selection { .. }) {
+            annots += sel_arrows.len() + sel_rects.len();
+        }
 
         match fmt {
             "svg" => {
-                let svg = crate::export::export_scene_svg_with_stereo(
+                let svg = export_scene_svg_with_shapes_and_stereo(
                     &session.scene,
                     &cache,
                     is_dark,
                     &bond_color,
                     &bg_color,
                     scope,
+                    &sel_arrows,
+                    &sel_rects,
                     session.show_stereo_labels,
                 );
                 let toast = format_copy_toast("Copied", atoms, mols, annots, "SVG");
@@ -1020,13 +1040,12 @@ impl DomShell {
                 );
             }
             "png" => {
-                let svg = export_scene_svg_with_stereo(
+                let svg = export_scene_png_svg_with_shapes_and_stereo(
                     &session.scene,
                     &cache,
-                    false,
-                    PNG_EXPORT_STROKE_HEX,
-                    "",
                     scope,
+                    &sel_arrows,
+                    &sel_rects,
                     session.show_stereo_labels,
                 );
                 let toast = format_copy_toast("Copied", atoms, mols, annots, "PNG");

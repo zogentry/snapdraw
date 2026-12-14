@@ -1476,6 +1476,39 @@ impl CanvasViewport {
         ctx.restore();
         Ok(())
     }
+
+    pub fn paint_rect_selection_highlight(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        color: &str,
+        show_handles: bool,
+    ) {
+        let rx = x.min(x + w);
+        let ry = y.min(y + h);
+        let rw = w.abs();
+        let rh = h.abs();
+        let ctx = &self.ctx;
+        ctx.save();
+        ctx.set_stroke_style_str(color);
+        ctx.set_line_join("round");
+        ctx.set_global_alpha(0.32);
+        ctx.set_line_width(7.0);
+        ctx.stroke_rect(rx, ry, rw, rh);
+        ctx.set_global_alpha(0.92);
+        ctx.set_line_width(1.6);
+        ctx.stroke_rect(rx, ry, rw, rh);
+        if show_handles {
+            ctx.set_global_alpha(1.0);
+            ctx.set_fill_style_str(color);
+            for (hx, hy) in [(rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh)] {
+                ctx.fill_rect(hx - 3.0, hy - 3.0, 6.0, 6.0);
+            }
+        }
+        ctx.restore();
+    }
 }
 
 struct LocalBondParams {

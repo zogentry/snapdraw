@@ -1,4 +1,5 @@
 use super::{BondStyleName, DrawerError, DrawerSession};
+use crate::render_cache::estimate_text_box_size;
 use serde_json::{json, Value};
 use snapdraw_core::abbreviations::derive_element_from_label;
 use snapdraw_core::codec::ChemicalFormat;
@@ -9,8 +10,8 @@ use snapdraw_core::ionic::{
 };
 use snapdraw_core::layout::clean_scene_2d;
 use snapdraw_core::model::{
-    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId,
-    SceneSnapshot, TextNode,
+    ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId,
+    Point, SceneSnapshot, TextNode, VisualRectNode,
 };
 use snapdraw_core::scene::{
     delete_atoms, delete_bond, delete_molecule, duplicate_atoms, flip_atoms, hit_atom, hit_bond,
@@ -25,6 +26,8 @@ impl DrawerSession {
     pub fn select_atoms(&mut self, ids: &[AtomId]) {
         self.selected_atom_ids = ids.iter().copied().collect();
         self.selected_text_ids.clear();
+        self.selected_arrow_ids.clear();
+        self.selected_rect_ids.clear();
         self.prune_selection();
         self.selection_version = self.selection_version.wrapping_add(1);
     }
@@ -32,6 +35,26 @@ impl DrawerSession {
     pub fn select_texts(&mut self, ids: &[String]) {
         self.selected_atom_ids.clear();
         self.selected_text_ids = ids.iter().cloned().collect();
+        self.selected_arrow_ids.clear();
+        self.selected_rect_ids.clear();
+        self.prune_selection();
+        self.selection_version = self.selection_version.wrapping_add(1);
+    }
+
+    pub fn select_arrows(&mut self, ids: &[String]) {
+        self.selected_atom_ids.clear();
+        self.selected_text_ids.clear();
+        self.selected_arrow_ids = ids.iter().cloned().collect();
+        self.selected_rect_ids.clear();
+        self.prune_selection();
+        self.selection_version = self.selection_version.wrapping_add(1);
+    }
+
+    pub fn select_rects(&mut self, ids: &[String]) {
+        self.selected_atom_ids.clear();
+        self.selected_text_ids.clear();
+        self.selected_arrow_ids.clear();
+        self.selected_rect_ids = ids.iter().cloned().collect();
         self.prune_selection();
         self.selection_version = self.selection_version.wrapping_add(1);
     }
@@ -43,12 +66,14 @@ impl DrawerSession {
 
     pub fn clear_selection(&mut self) {
         self.hovered_mol_id = None;
-        if !self.selected_atom_ids.is_empty()
-            || !self.selected_text_ids.is_empty()
-            || self.custom_pivot.is_some()
-        {
+        self.hovered_text_id = None;
+        self.hovered_arrow_id = None;
+        self.hovered_rect_id = None;
+        if self.has_any_selection() || self.custom_pivot.is_some() {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
             self.custom_pivot = None;
             self.selection_version = self.selection_version.wrapping_add(1);
         }
@@ -57,6 +82,8 @@ impl DrawerSession {
     pub fn select_all(&mut self) {
         self.selected_atom_ids = self.scene.atoms.iter().map(|a| a.id).collect();
         self.selected_text_ids = self.scene.texts.iter().map(|t| t.id.clone()).collect();
+        self.selected_arrow_ids = self.scene.arrows.iter().map(|a| a.id.clone()).collect();
+        self.selected_rect_ids = self.scene.rects.iter().map(|r| r.id.clone()).collect();
         self.selection_version = self.selection_version.wrapping_add(1);
     }
 
@@ -70,6 +97,8 @@ impl DrawerSession {
         }
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
+        self.selected_arrow_ids.clear();
+        self.selected_rect_ids.clear();
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
         self.paste_count = 0;
@@ -100,11 +129,13 @@ impl DrawerSession {
     }
 
     pub fn delete_selected_atoms(&mut self) {
-        if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+        if !self.has_any_selection() {
             return;
         }
         let remove_atoms: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
         let remove_texts: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
+        let remove_arrows: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
+        let remove_rects: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
         self.clear_selection();
         self.commit_mutation(|draft| {
             if !remove_atoms.is_empty() {
@@ -112,6 +143,12 @@ impl DrawerSession {
             }
             if !remove_texts.is_empty() {
                 draft.texts.retain(|t| !remove_texts.contains(&t.id));
+            }
+            if !remove_arrows.is_empty() {
+                draft.arrows.retain(|a| !remove_arrows.contains(&a.id));
+            }
+            if !remove_rects.is_empty() {
+                draft.rects.retain(|r| !remove_rects.contains(&r.id));
             }
         });
     }
@@ -161,21 +198,65 @@ impl DrawerSession {
                 return true;
             }
         }
+
+        let hovered_arrow = self
+            .hovered_arrow_id
+            .clone()
+            .filter(|aid| self.scene.arrows.iter().any(|a| a.id == *aid))
+            .or_else(|| {
+                self.last_pointer_world
+                    .and_then(|p| self.hit_arrow_visible(p.x, p.y))
+            });
+        if let Some(aid) = hovered_arrow {
+            self.commit_mutation(|draft| draft.arrows.retain(|a| a.id != aid));
+            self.refresh_hover_at_last_pointer();
+            return true;
+        }
+
+        let hovered_rect = self
+            .hovered_rect_id
+            .clone()
+            .filter(|rid| self.scene.rects.iter().any(|r| r.id == *rid))
+            .or_else(|| {
+                self.last_pointer_world
+                    .and_then(|p| self.hit_rect_border_visible(p.x, p.y))
+            });
+        if let Some(rid) = hovered_rect {
+            self.commit_mutation(|draft| draft.rects.retain(|r| r.id != rid));
+            self.refresh_hover_at_last_pointer();
+            return true;
+        }
         false
     }
 
     fn refresh_hover_at_last_pointer(&mut self) {
         if let Some(p) = self.last_pointer_world {
             self.hover = self.compute_hover_at(p.x, p.y);
-            self.hovered_text_id =
-                if self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none() {
-                    self.hit_text(p.x, p.y)
-                } else {
-                    None
-                };
+            let clear_bond_atom =
+                self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none();
+            self.hovered_text_id = if clear_bond_atom {
+                self.hit_text(p.x, p.y)
+            } else {
+                None
+            };
+            self.hovered_arrow_id = if clear_bond_atom && self.hovered_text_id.is_none() {
+                self.hit_arrow_visible(p.x, p.y)
+            } else {
+                None
+            };
+            self.hovered_rect_id = if clear_bond_atom
+                && self.hovered_text_id.is_none()
+                && self.hovered_arrow_id.is_none()
+            {
+                self.hit_rect_border_visible(p.x, p.y)
+            } else {
+                None
+            };
         } else {
             self.hover = HoverPlan::empty();
             self.hovered_text_id = None;
+            self.hovered_arrow_id = None;
+            self.hovered_rect_id = None;
         }
     }
 
@@ -185,22 +266,169 @@ impl DrawerSession {
         resolve_transform_plan(&self.scene, &ids, self.custom_pivot)
     }
 
+    fn selected_transform_pivot(&self) -> Option<Point> {
+        if let Some(p) = self.custom_pivot {
+            return Some(p);
+        }
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        let mut count = 0usize;
+        for a in &self.scene.atoms {
+            if self.selected_atom_ids.contains(&a.id) {
+                sx += a.x;
+                sy += a.y;
+                count += 1;
+            }
+        }
+        for t in &self.scene.texts {
+            if self.selected_text_ids.contains(&t.id) {
+                let [tx, ty, tw, th] = self.text_bounds(t);
+                sx += tx + tw * 0.5;
+                sy += ty + th * 0.5;
+                count += 1;
+            }
+        }
+        for arr in &self.scene.arrows {
+            if self.selected_arrow_ids.contains(&arr.id) {
+                sx += (arr.x1 + arr.x2) * 0.5;
+                sy += (arr.y1 + arr.y2) * 0.5;
+                count += 1;
+            }
+        }
+        for r in &self.scene.rects {
+            if self.selected_rect_ids.contains(&r.id) {
+                sx += r.x + r.width * 0.5;
+                sy += r.y + r.height * 0.5;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| Point::new(sx / count as f64, sy / count as f64))
+    }
+
     pub fn rotate_selected(&mut self, degrees: f64) -> bool {
-        if self.active_transform_plan().is_none() {
+        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
+        let text_ids: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
+        let arrow_ids: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
+        let rect_ids: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
+        if text_ids.is_empty() && arrow_ids.is_empty() && rect_ids.is_empty() {
+            if self.active_transform_plan().is_none() {
+                return false;
+            }
+            let pivot = self.custom_pivot;
+            return self.commit_mutation(|draft| rotate_atoms(draft, &ids, degrees, pivot));
+        }
+        let total = ids.len() + text_ids.len() + arrow_ids.len() + rect_ids.len();
+        if total == 0 || (total < 2 && arrow_ids.is_empty() && self.custom_pivot.is_none()) {
             return false;
         }
-        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        let pivot = self.custom_pivot;
-        self.commit_mutation(|draft| rotate_atoms(draft, &ids, degrees, pivot))
+        let Some(pivot) = self.selected_transform_pivot() else {
+            return false;
+        };
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let rot = |x: f64, y: f64| -> (f64, f64) {
+            let dx = x - pivot.x;
+            let dy = y - pivot.y;
+            (pivot.x + dx * cos - dy * sin, pivot.y + dx * sin + dy * cos)
+        };
+        self.commit_mutation(|draft| {
+            let mut changed = false;
+            if !ids.is_empty() {
+                changed |= rotate_atoms(draft, &ids, degrees, Some(pivot));
+            }
+            for txt in &mut draft.texts {
+                if text_ids.contains(&txt.id) {
+                    let (w, h) =
+                        estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+                    let (nx, ny) = rot(txt.x + w * 0.5, txt.y + h * 0.5);
+                    txt.x = nx - w * 0.5;
+                    txt.y = ny - h * 0.5;
+                    changed = true;
+                }
+            }
+            for arr in &mut draft.arrows {
+                if arrow_ids.contains(&arr.id) {
+                    let (nx1, ny1) = rot(arr.x1, arr.y1);
+                    let (nx2, ny2) = rot(arr.x2, arr.y2);
+                    arr.x1 = nx1;
+                    arr.y1 = ny1;
+                    arr.x2 = nx2;
+                    arr.y2 = ny2;
+                    changed = true;
+                }
+            }
+            for rect in &mut draft.rects {
+                if rect_ids.contains(&rect.id) {
+                    let (nx, ny) = rot(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+                    rect.x = nx - rect.width * 0.5;
+                    rect.y = ny - rect.height * 0.5;
+                    changed = true;
+                }
+            }
+            changed
+        })
     }
 
     pub fn flip_selected(&mut self, axis: FlipAxis) -> bool {
-        if self.active_transform_plan().is_none() {
+        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
+        let text_ids: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
+        let arrow_ids: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
+        let rect_ids: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
+        if text_ids.is_empty() && arrow_ids.is_empty() && rect_ids.is_empty() {
+            if self.active_transform_plan().is_none() {
+                return false;
+            }
+            let pivot = self.custom_pivot;
+            return self.commit_mutation(|draft| flip_atoms(draft, &ids, axis, pivot));
+        }
+        let total = ids.len() + text_ids.len() + arrow_ids.len() + rect_ids.len();
+        if total == 0 || (total < 2 && arrow_ids.is_empty() && self.custom_pivot.is_none()) {
             return false;
         }
-        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        let pivot = self.custom_pivot;
-        self.commit_mutation(|draft| flip_atoms(draft, &ids, axis, pivot))
+        let Some(pivot) = self.selected_transform_pivot() else {
+            return false;
+        };
+        self.commit_mutation(|draft| {
+            let mut changed = false;
+            if !ids.is_empty() {
+                changed |= flip_atoms(draft, &ids, axis, Some(pivot));
+            }
+            for txt in &mut draft.texts {
+                if text_ids.contains(&txt.id) {
+                    let (w, h) =
+                        estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+                    match axis {
+                        FlipAxis::Horizontal => txt.x = 2.0 * pivot.x - (txt.x + w),
+                        FlipAxis::Vertical => txt.y = 2.0 * pivot.y - (txt.y + h),
+                    }
+                    changed = true;
+                }
+            }
+            for arr in &mut draft.arrows {
+                if arrow_ids.contains(&arr.id) {
+                    match axis {
+                        FlipAxis::Horizontal => {
+                            arr.x1 = 2.0 * pivot.x - arr.x1;
+                            arr.x2 = 2.0 * pivot.x - arr.x2;
+                        }
+                        FlipAxis::Vertical => {
+                            arr.y1 = 2.0 * pivot.y - arr.y1;
+                            arr.y2 = 2.0 * pivot.y - arr.y2;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            for rect in &mut draft.rects {
+                if rect_ids.contains(&rect.id) {
+                    match axis {
+                        FlipAxis::Horizontal => rect.x = 2.0 * pivot.x - (rect.x + rect.width),
+                        FlipAxis::Vertical => rect.y = 2.0 * pivot.y - (rect.y + rect.height),
+                    }
+                    changed = true;
+                }
+            }
+            changed
+        })
     }
 
     pub fn nudge_selected(&mut self, dx: f64, dy: f64) -> bool {
@@ -209,7 +437,9 @@ impl DrawerSession {
         }
         let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
         let text_ids: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
-        if ids.is_empty() && text_ids.is_empty() {
+        let arrow_ids: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
+        let rect_ids: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
+        if ids.is_empty() && text_ids.is_empty() && arrow_ids.is_empty() && rect_ids.is_empty() {
             return false;
         }
         self.commit_mutation(|draft| {
@@ -217,13 +447,27 @@ impl DrawerSession {
             if !ids.is_empty() {
                 moved |= nudge_atoms(draft, &ids, dx, dy);
             }
-            if !text_ids.is_empty() {
-                for txt in &mut draft.texts {
-                    if text_ids.contains(&txt.id) {
-                        txt.x += dx;
-                        txt.y += dy;
-                        moved = true;
-                    }
+            for txt in &mut draft.texts {
+                if text_ids.contains(&txt.id) {
+                    txt.x += dx;
+                    txt.y += dy;
+                    moved = true;
+                }
+            }
+            for arr in &mut draft.arrows {
+                if arrow_ids.contains(&arr.id) {
+                    arr.x1 += dx;
+                    arr.y1 += dy;
+                    arr.x2 += dx;
+                    arr.y2 += dy;
+                    moved = true;
+                }
+            }
+            for rect in &mut draft.rects {
+                if rect_ids.contains(&rect.id) {
+                    rect.x += dx;
+                    rect.y += dy;
+                    moved = true;
                 }
             }
             moved
@@ -231,16 +475,32 @@ impl DrawerSession {
     }
 
     pub fn duplicate_selected(&mut self) -> Vec<AtomId> {
-        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        let text_ids: Vec<String> = self.selected_text_ids.iter().cloned().collect();
-        if ids.is_empty() && text_ids.is_empty() {
+        if !self.has_any_selection() {
             return Vec::new();
         }
+        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
+        let text_ids: Vec<String> = self.selected_text_ids.iter().cloned().collect();
+        let arrow_ids: Vec<String> = self.selected_arrow_ids.iter().cloned().collect();
+        let rect_ids: Vec<String> = self.selected_rect_ids.iter().cloned().collect();
         let mut next_texts = Vec::new();
         for tid in &text_ids {
             if self.scene.texts.iter().any(|t| &t.id == tid) {
                 self.next_aux_seq = self.next_aux_seq.saturating_add(1);
                 next_texts.push((tid.clone(), format!("text-{}", self.next_aux_seq)));
+            }
+        }
+        let mut next_arrows = Vec::new();
+        for aid in &arrow_ids {
+            if self.scene.arrows.iter().any(|a| &a.id == aid) {
+                self.next_aux_seq = self.next_aux_seq.saturating_add(1);
+                next_arrows.push((aid.clone(), format!("arrow-{}", self.next_aux_seq)));
+            }
+        }
+        let mut next_rects = Vec::new();
+        for rid in &rect_ids {
+            if self.scene.rects.iter().any(|r| &r.id == rid) {
+                self.next_aux_seq = self.next_aux_seq.saturating_add(1);
+                next_rects.push((rid.clone(), format!("rect-{}", self.next_aux_seq)));
             }
         }
         let new_ids = self.commit_mutation(|draft| {
@@ -262,10 +522,34 @@ impl DrawerSession {
                     });
                 }
             }
+            for (src_id, new_id) in &next_arrows {
+                if let Some(src) = draft.arrows.iter().find(|a| &a.id == src_id).cloned() {
+                    draft.arrows.push(ArrowNode {
+                        id: new_id.clone(),
+                        x1: src.x1 + 24.0,
+                        y1: src.y1 + 24.0,
+                        x2: src.x2 + 24.0,
+                        y2: src.y2 + 24.0,
+                        ..src
+                    });
+                }
+            }
+            for (src_id, new_id) in &next_rects {
+                if let Some(src) = draft.rects.iter().find(|r| &r.id == src_id).cloned() {
+                    draft.rects.push(VisualRectNode {
+                        id: new_id.clone(),
+                        x: src.x + 24.0,
+                        y: src.y + 24.0,
+                        ..src
+                    });
+                }
+            }
             duplicated_atoms
         });
         self.selected_atom_ids = new_ids.iter().copied().collect();
         self.selected_text_ids = next_texts.into_iter().map(|(_, nid)| nid).collect();
+        self.selected_arrow_ids = next_arrows.into_iter().map(|(_, nid)| nid).collect();
+        self.selected_rect_ids = next_rects.into_iter().map(|(_, nid)| nid).collect();
         self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         new_ids
@@ -310,7 +594,7 @@ impl DrawerSession {
         dx: f64,
         dy: f64,
         aux_seq: &mut u64,
-    ) -> (Vec<AtomId>, Vec<String>) {
+    ) -> (Vec<AtomId>, Vec<String>, Vec<String>, Vec<String>) {
         let mut next_aid = draft
             .next_atom_id
             .max(draft.atoms.iter().map(|a| a.id.0 + 1).max().unwrap_or(1));
@@ -353,13 +637,16 @@ impl DrawerSession {
             }
         }
 
+        let mut new_arrow_ids = Vec::with_capacity(fragment.arrows.len());
         for mut arr in fragment.arrows {
             *aux_seq = aux_seq.saturating_add(1);
-            arr.id = format!("arrow-{}", *aux_seq);
+            let nid = format!("arrow-{}", *aux_seq);
+            arr.id = nid.clone();
             arr.x1 += dx;
             arr.y1 += dy;
             arr.x2 += dx;
             arr.y2 += dy;
+            new_arrow_ids.push(nid);
             draft.arrows.push(arr);
         }
 
@@ -374,11 +661,14 @@ impl DrawerSession {
             draft.texts.push(txt);
         }
 
+        let mut new_rect_ids = Vec::with_capacity(fragment.rects.len());
         for mut rect in fragment.rects {
             *aux_seq = aux_seq.saturating_add(1);
-            rect.id = format!("rect-{}", *aux_seq);
+            let nid = format!("rect-{}", *aux_seq);
+            rect.id = nid.clone();
             rect.x += dx;
             rect.y += dy;
+            new_rect_ids.push(nid);
             draft.rects.push(rect);
         }
 
@@ -391,12 +681,12 @@ impl DrawerSession {
         draft.next_atom_id = next_aid;
         draft.next_bond_id = next_bid;
         draft.next_molecule_seq = next_mseq;
-        (new_atom_ids, new_text_ids)
+        (new_atom_ids, new_text_ids, new_arrow_ids, new_rect_ids)
     }
 
-    /// Copy selected atoms, internal bonds, and selected text annotations to the internal clipboard.
+    /// Copy selected atoms, internal bonds, text annotations, arrows, and rectangles to the internal clipboard.
     pub fn copy_selection(&mut self) -> bool {
-        if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+        if !self.has_any_selection() {
             return false;
         }
         let atoms: Vec<AtomNode> = self
@@ -422,7 +712,21 @@ impl DrawerSession {
             .filter(|t| self.selected_text_ids.contains(&t.id))
             .cloned()
             .collect();
-        if atoms.is_empty() && texts.is_empty() {
+        let arrows: Vec<ArrowNode> = self
+            .scene
+            .arrows
+            .iter()
+            .filter(|a| self.selected_arrow_ids.contains(&a.id))
+            .cloned()
+            .collect();
+        let rects: Vec<VisualRectNode> = self
+            .scene
+            .rects
+            .iter()
+            .filter(|r| self.selected_rect_ids.contains(&r.id))
+            .cloned()
+            .collect();
+        if atoms.is_empty() && texts.is_empty() && arrows.is_empty() && rects.is_empty() {
             return false;
         }
         let copied_mols: HashSet<String> = atoms.iter().map(|a| a.molecule_id.0.clone()).collect();
@@ -436,9 +740,9 @@ impl DrawerSession {
         self.clipboard = Some(SceneSnapshot {
             atoms,
             bonds,
-            arrows: Vec::new(),
+            arrows,
             texts,
-            rects: Vec::new(),
+            rects,
             molecule_safety,
             ..SceneSnapshot::empty()
         });
@@ -489,12 +793,14 @@ impl DrawerSession {
             (0.0, 0.0)
         };
         let mut aux_seq = self.next_aux_seq;
-        let (new_atoms, new_texts) = self.commit_mutation(|draft| {
+        let (new_atoms, new_texts, new_arrows, new_rects) = self.commit_mutation(|draft| {
             Self::remap_and_merge_fragment(draft, fragment, dx, dy, &mut aux_seq)
         });
         self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_atoms.iter().copied().collect();
         self.selected_text_ids = new_texts.into_iter().collect();
+        self.selected_arrow_ids = new_arrows.into_iter().collect();
+        self.selected_rect_ids = new_rects.into_iter().collect();
         self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         Ok(new_atoms)
@@ -544,6 +850,8 @@ impl DrawerSession {
             });
             self.selected_atom_ids = ids.iter().copied().collect();
             self.selected_text_ids = tids;
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
             self.custom_pivot = None;
             self.selection_version = self.selection_version.wrapping_add(1);
             return Ok(ids);
@@ -570,12 +878,14 @@ impl DrawerSession {
         };
 
         let mut aux_seq = self.next_aux_seq;
-        let (new_atoms, new_texts) = self.commit_mutation(|draft| {
+        let (new_atoms, new_texts, new_arrows, new_rects) = self.commit_mutation(|draft| {
             Self::remap_and_merge_fragment(draft, fragment, dx, dy, &mut aux_seq)
         });
         self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_atoms.iter().copied().collect();
         self.selected_text_ids = new_texts.into_iter().collect();
+        self.selected_arrow_ids = new_arrows.into_iter().collect();
+        self.selected_rect_ids = new_rects.into_iter().collect();
         self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         Ok(new_atoms)

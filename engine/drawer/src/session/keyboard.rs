@@ -27,7 +27,7 @@ impl DrawerSession {
             return self.handle_ctrl_shortcut(&lower, shift);
         }
         if key == "Delete" || key == "Backspace" {
-            if !self.selected_atom_ids.is_empty() || !self.selected_text_ids.is_empty() {
+            if self.has_any_selection() {
                 self.delete_selected_atoms();
                 return true;
             }
@@ -46,7 +46,7 @@ impl DrawerSession {
         if self.handle_selection_key(key, &lower, shift) {
             return true;
         }
-        if let Some(tool) = tool_shortcut_for(&lower, self.selected_atom_ids.is_empty()) {
+        if let Some(tool) = tool_shortcut_for(&lower, !self.has_any_selection()) {
             let _ = self.set_tool(tool);
             if let Some(p) = self.last_pointer_world {
                 self.hover = self.compute_hover_at(p.x, p.y);
@@ -109,7 +109,7 @@ impl DrawerSession {
         if self.cancel_interaction() {
             return true;
         }
-        if !self.selected_atom_ids.is_empty() || !self.selected_text_ids.is_empty() {
+        if self.has_any_selection() {
             self.clear_selection();
             return true;
         }
@@ -121,7 +121,7 @@ impl DrawerSession {
     }
 
     fn handle_selection_key(&mut self, key: &str, lower: &str, shift: bool) -> bool {
-        if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+        if !self.has_any_selection() {
             return false;
         }
         let step = if shift { 2.0 } else { 10.0 };
@@ -143,9 +143,6 @@ impl DrawerSession {
                 return true;
             }
             _ => {}
-        }
-        if self.selected_atom_ids.is_empty() {
-            return false;
         }
         match key {
             "," => {

@@ -7,8 +7,8 @@ use crate::elements::{
     effective_max_valence, element_by_symbol, implicit_hydrogens, ELECTRON_MASS,
 };
 use crate::model::{
-    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, DoubleOrient, MoleculeId,
-    Point, SceneSnapshot,
+    ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, DoubleOrient,
+    MoleculeId, Point, SceneSnapshot, VisualRectNode,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -21,6 +21,10 @@ pub const DEFAULT_BOND_LENGTH: f64 = 27.0;
 pub const HIT_ATOM_RADIUS: f64 = 10.0;
 /// Bond hit distance threshold in world pixels.
 pub const HIT_BOND_DISTANCE: f64 = 8.0;
+/// Arrow hit distance threshold in world pixels.
+pub const HIT_ARROW_DISTANCE: f64 = 8.0;
+/// Visual rectangle border-only hit threshold in world pixels.
+pub const HIT_RECT_BORDER_DISTANCE: f64 = 7.0;
 
 // ---------- Hit Testing & Geometry ----------
 
@@ -35,6 +39,66 @@ pub fn dist_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> 
     }
     let t = (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0);
     (px - (x1 + t * dx)).hypot(py - (y1 + t * dy))
+}
+
+/// Find the closest arrow within [`HIT_ARROW_DISTANCE`] of world coordinates `(wx, wy)`.
+#[must_use]
+pub fn hit_arrow(scene: &SceneSnapshot, wx: f64, wy: f64) -> Option<&ArrowNode> {
+    hit_arrow_within(scene, wx, wy, HIT_ARROW_DISTANCE)
+}
+
+/// Find the closest arrow within `max_dist` world pixels of `(wx, wy)`.
+#[must_use]
+pub fn hit_arrow_within(
+    scene: &SceneSnapshot,
+    wx: f64,
+    wy: f64,
+    max_dist: f64,
+) -> Option<&ArrowNode> {
+    let mut best: Option<&ArrowNode> = None;
+    let mut best_dist = max_dist;
+    for arrow in scene.arrows.iter().rev() {
+        let d = dist_to_segment(wx, wy, arrow.x1, arrow.y1, arrow.x2, arrow.y2);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(arrow);
+        }
+    }
+    best
+}
+
+/// Find the closest visual rectangle whose perimeter border is within [`HIT_RECT_BORDER_DISTANCE`] of `(wx, wy)`.
+#[must_use]
+pub fn hit_rect_border(scene: &SceneSnapshot, wx: f64, wy: f64) -> Option<&VisualRectNode> {
+    hit_rect_border_within(scene, wx, wy, HIT_RECT_BORDER_DISTANCE)
+}
+
+/// Find the closest visual rectangle whose perimeter edges (excluding interior) are within `max_dist` of `(wx, wy)`.
+#[must_use]
+pub fn hit_rect_border_within(
+    scene: &SceneSnapshot,
+    wx: f64,
+    wy: f64,
+    max_dist: f64,
+) -> Option<&VisualRectNode> {
+    let mut best: Option<&VisualRectNode> = None;
+    let mut best_dist = max_dist;
+    for rect in scene.rects.iter().rev() {
+        let rx0 = rect.x.min(rect.x + rect.width);
+        let rx1 = rect.x.max(rect.x + rect.width);
+        let ry0 = rect.y.min(rect.y + rect.height);
+        let ry1 = rect.y.max(rect.y + rect.height);
+        let d_top = dist_to_segment(wx, wy, rx0, ry0, rx1, ry0);
+        let d_bottom = dist_to_segment(wx, wy, rx0, ry1, rx1, ry1);
+        let d_left = dist_to_segment(wx, wy, rx0, ry0, rx0, ry1);
+        let d_right = dist_to_segment(wx, wy, rx1, ry0, rx1, ry1);
+        let d = d_top.min(d_bottom).min(d_left).min(d_right);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(rect);
+        }
+    }
+    best
 }
 
 /// Find the closest atom within [`HIT_ATOM_RADIUS`] of world coordinates `(wx, wy)`.

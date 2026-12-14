@@ -3,7 +3,7 @@ use crate::render_cache::estimate_text_box_size;
 use snapdraw_core::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
-use snapdraw_core::model::{ArrowKind, ArrowNode, TextNode, VisualRectNode};
+use snapdraw_core::model::{ArrowKind, ArrowNode, AtomNode, Point, TextNode, VisualRectNode};
 use snapdraw_core::scene::hit_atom;
 
 pub(super) struct VisualRectSpec {
@@ -222,6 +222,7 @@ impl DrawerSession {
             dashed: spec.dashed,
             label: clean_label,
         };
+        self.clear_selection();
         self.commit_mutation(|draft| {
             draft.rects.push(node);
         });
@@ -533,24 +534,114 @@ impl DrawerSession {
 
     pub fn start_rotate_session(&mut self) -> bool {
         self.cancel_interaction();
-        let Some(plan) = self.active_transform_plan() else {
-            return false;
-        };
-        let move_set: std::collections::HashSet<_> = plan.moving_atoms.iter().copied().collect();
-        let origin_atoms: std::collections::HashMap<_, _> = self
+        let sel_texts: Vec<&TextNode> = self
+            .scene
+            .texts
+            .iter()
+            .filter(|t| self.selected_text_ids.contains(&t.id))
+            .collect();
+        let sel_arrows: Vec<&ArrowNode> = self
+            .scene
+            .arrows
+            .iter()
+            .filter(|a| self.selected_arrow_ids.contains(&a.id))
+            .collect();
+        let sel_rects: Vec<&VisualRectNode> = self
+            .scene
+            .rects
+            .iter()
+            .filter(|r| self.selected_rect_ids.contains(&r.id))
+            .collect();
+        let has_non_atom = !sel_texts.is_empty() || !sel_arrows.is_empty() || !sel_rects.is_empty();
+        if !has_non_atom {
+            let Some(plan) = self.active_transform_plan() else {
+                return false;
+            };
+            let move_set: std::collections::HashSet<_> =
+                plan.moving_atoms.iter().copied().collect();
+            let origin_atoms: std::collections::HashMap<_, _> = self
+                .scene
+                .atoms
+                .iter()
+                .filter(|a| move_set.contains(&a.id))
+                .map(|a| (a.id, a.pos()))
+                .collect();
+            if origin_atoms.is_empty() {
+                return false;
+            }
+            self.interaction = InteractionState::Rotating(RotateSession {
+                before: self.scene.clone(),
+                origin_atoms,
+                origin_texts: std::collections::HashMap::new(),
+                origin_arrows: std::collections::HashMap::new(),
+                origin_rects: std::collections::HashMap::new(),
+                center: plan.pivot,
+                total_deg: 0.0,
+            });
+            return true;
+        }
+        let sel_atoms: Vec<&AtomNode> = self
             .scene
             .atoms
             .iter()
-            .filter(|a| move_set.contains(&a.id))
-            .map(|a| (a.id, a.pos()))
+            .filter(|a| self.selected_atom_ids.contains(&a.id))
             .collect();
-        if origin_atoms.is_empty() {
+        let total = sel_atoms.len() + sel_texts.len() + sel_arrows.len() + sel_rects.len();
+        if total < 2 && sel_arrows.is_empty() && self.custom_pivot.is_none() {
             return false;
         }
+        let center = self.custom_pivot.unwrap_or_else(|| {
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut n = 0usize;
+            for a in &sel_atoms {
+                sx += a.x;
+                sy += a.y;
+                n += 1;
+            }
+            for t in &sel_texts {
+                let [tx, ty, tw, th] = self.text_bounds(t);
+                sx += tx + tw * 0.5;
+                sy += ty + th * 0.5;
+                n += 1;
+            }
+            for arr in &sel_arrows {
+                sx += (arr.x1 + arr.x2) * 0.5;
+                sy += (arr.y1 + arr.y2) * 0.5;
+                n += 1;
+            }
+            for r in &sel_rects {
+                sx += r.x + r.width * 0.5;
+                sy += r.y + r.height * 0.5;
+                n += 1;
+            }
+            Point::new(sx / n.max(1) as f64, sy / n.max(1) as f64)
+        });
+        let origin_atoms = sel_atoms.iter().map(|a| (a.id, a.pos())).collect();
+        let origin_texts = sel_texts
+            .iter()
+            .map(|t| (t.id.clone(), Point::new(t.x, t.y)))
+            .collect();
+        let origin_arrows = sel_arrows
+            .iter()
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    (Point::new(a.x1, a.y1), Point::new(a.x2, a.y2)),
+                )
+            })
+            .collect();
+        let origin_rects = sel_rects
+            .iter()
+            .map(|r| (r.id.clone(), Point::new(r.x, r.y)))
+            .collect();
         self.interaction = InteractionState::Rotating(RotateSession {
             before: self.scene.clone(),
             origin_atoms,
-            center: plan.pivot,
+            origin_texts,
+            origin_arrows,
+            origin_rects,
+            center,
             total_deg: 0.0,
         });
         true
@@ -563,12 +654,47 @@ impl DrawerSession {
         };
         session.total_deg += degrees;
         let (sin, cos) = session.total_deg.to_radians().sin_cos();
+        let rotate_pt = |p: Point| {
+            let dx = p.x - session.center.x;
+            let dy = p.y - session.center.y;
+            Point::new(
+                session.center.x + dx * cos - dy * sin,
+                session.center.y + dx * sin + dy * cos,
+            )
+        };
         for atom in &mut self.scene.atoms {
-            if let Some(orig) = session.origin_atoms.get(&atom.id) {
-                let dx = orig.x - session.center.x;
-                let dy = orig.y - session.center.y;
-                atom.x = session.center.x + dx * cos - dy * sin;
-                atom.y = session.center.y + dx * sin + dy * cos;
+            if let Some(&orig) = session.origin_atoms.get(&atom.id) {
+                let p = rotate_pt(orig);
+                atom.x = p.x;
+                atom.y = p.y;
+            }
+        }
+        for txt in &mut self.scene.texts {
+            if let Some(&orig) = session.origin_texts.get(&txt.id) {
+                let (w, h) = estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+                let p = rotate_pt(Point::new(orig.x + w * 0.5, orig.y + h * 0.5));
+                txt.x = p.x - w * 0.5;
+                txt.y = p.y - h * 0.5;
+            }
+        }
+        for arr in &mut self.scene.arrows {
+            if let Some(&(o1, o2)) = session.origin_arrows.get(&arr.id) {
+                let p1 = rotate_pt(o1);
+                let p2 = rotate_pt(o2);
+                arr.x1 = p1.x;
+                arr.y1 = p1.y;
+                arr.x2 = p2.x;
+                arr.y2 = p2.y;
+            }
+        }
+        for rect in &mut self.scene.rects {
+            if let Some(&orig) = session.origin_rects.get(&rect.id) {
+                let p = rotate_pt(Point::new(
+                    orig.x + rect.width * 0.5,
+                    orig.y + rect.height * 0.5,
+                ));
+                rect.x = p.x - rect.width * 0.5;
+                rect.y = p.y - rect.height * 0.5;
             }
         }
         self.scene_revision = self.scene_revision.wrapping_add(1);
