@@ -11,8 +11,9 @@ use snapdraw_core::scene::{
     apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components,
     dist_to_segment, hit_arrow_endpoint_within, hit_rect_corner_within, lasso_select,
     plan_bridge_edge_to_edge, plan_bridge_vertex_to_edge, plan_bridge_vertex_to_vertex,
-    plan_drag_grow_bond, plan_drag_grow_ring, plan_hover_with_cycle_state, ArrowEndpoint,
-    DrawingTool, HoverKind, HoverMode, HoverPlan, RectCorner, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
+    plan_drag_grow_bond_with_options, plan_drag_grow_ring_with_snap, plan_hover_with_cycle_state,
+    plan_template_drag_grow, plan_template_hover, ArrowEndpoint, DrawingTool, HoverKind, HoverMode,
+    HoverPlan, RectCorner, RingTemplateGeometry, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
     HIT_HANDLE_DISTANCE,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -209,6 +210,15 @@ impl DrawerSession {
                 };
             }
             return HoverPlan::empty();
+        }
+        if let Some(tpl) = self.template_geometry() {
+            let bond_len = self.effective_bond_length();
+            return if self.hidden_molecules.is_empty() {
+                plan_template_hover(&self.scene, &tpl, wx, wy, bond_len)
+            } else {
+                let visible = visible_scene_without_hidden(&self.scene, &self.hidden_molecules);
+                plan_template_hover(&visible, &tpl, wx, wy, bond_len)
+            };
         }
         let Some(tool) = self.core_drawing_tool() else {
             return HoverPlan {
@@ -568,7 +578,14 @@ impl DrawerSession {
             self.shift_held = false;
             let bond_len = self.effective_bond_length();
             let cycle_start = self.cycle_start_at(wx, wy);
-            let plan = if self.hidden_molecules.is_empty() {
+            let plan = if let Some(tpl) = self.template_geometry() {
+                if self.hidden_molecules.is_empty() {
+                    plan_template_hover(&self.scene, &tpl, wx, wy, bond_len)
+                } else {
+                    let visible = visible_scene_without_hidden(&self.scene, &self.hidden_molecules);
+                    plan_template_hover(&visible, &tpl, wx, wy, bond_len)
+                }
+            } else if self.hidden_molecules.is_empty() {
                 plan_hover_with_cycle_state(&self.scene, &tool, wx, wy, bond_len, cycle_start)
             } else {
                 let visible = visible_scene_without_hidden(&self.scene, &self.hidden_molecules);
@@ -742,6 +759,7 @@ impl DrawerSession {
     }
 
     fn step_active_interaction(&mut self, sx: f64, sy: f64, wx: f64, wy: f64, shift: bool) -> bool {
+        let tpl_geom = self.template_geometry();
         match &mut self.interaction {
             InteractionState::Panning { start_screen } => {
                 self.camera.pan_by(sx - start_screen.x, sy - start_screen.y);
@@ -802,16 +820,34 @@ impl DrawerSession {
                 true
             }
             InteractionState::DragGrow(drag) => {
-                step_drag_grow(
-                    drag,
-                    &self.scene,
-                    &self.hidden_molecules,
-                    &self.active_tool,
-                    self.style.bond_length_px,
-                    &mut self.hover,
-                    wx,
-                    wy,
-                );
+                if self.hidden_molecules.is_empty() {
+                    step_drag_grow(
+                        drag,
+                        &self.scene,
+                        &self.hidden_molecules,
+                        &self.active_tool,
+                        tpl_geom,
+                        self.style.bond_length_px,
+                        shift,
+                        &mut self.hover,
+                        wx,
+                        wy,
+                    );
+                } else {
+                    let visible = visible_scene_without_hidden(&self.scene, &self.hidden_molecules);
+                    step_drag_grow(
+                        drag,
+                        &visible,
+                        &self.hidden_molecules,
+                        &self.active_tool,
+                        tpl_geom,
+                        self.style.bond_length_px,
+                        shift,
+                        &mut self.hover,
+                        wx,
+                        wy,
+                    );
+                }
                 true
             }
             InteractionState::ShapeHandleDrag(shd) => {
@@ -960,6 +996,12 @@ impl DrawerSession {
                             sides, aromatic, ..
                         } => DrawingTool::Ring { sides, aromatic },
                         DragGrowKind::Chain => active_bond_tool_or_single(&self.active_tool),
+                        DragGrowKind::Template => DrawingTool::Template(
+                            self.active_tool
+                                .strip_prefix("template:")
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ),
                     };
                     self.commit_mutation(|draft| {
                         let _ = apply_hover_plan(draft, &plan, &commit_tool);
@@ -1328,6 +1370,7 @@ impl DrawerSession {
 
     fn try_pointer_down_drag_grow(&mut self, wx: f64, wy: f64) -> bool {
         let is_drawable = self.ring_spec().is_some()
+            || self.template_geometry().is_some()
             || self.is_bond_tool()
             || self.active_tool.starts_with("atom-");
         if !is_drawable {
@@ -1356,12 +1399,24 @@ impl DrawerSession {
             )
             .map(|b| b.id)
         };
-        // Vertex drag -> grow chain out of vertex; Edge drag -> fuse/grow ring off edge.
-        // Empty canvas falls through to PendingEmptyCanvasDrag (selection drag / single click).
+        // Vertex drag -> rotate spiro ring/template under ring/template tools, or grow chain under bond tools.
+        // Edge drag -> fuse/grow ring or template off edge. Empty canvas falls through to PendingEmptyCanvasDrag.
         let kind = if atom_id.is_some() {
-            DragGrowKind::Chain
-        } else if bond_id.is_some() {
             if let Some((sides, aromatic)) = self.ring_spec() {
+                DragGrowKind::Ring {
+                    sides,
+                    aromatic,
+                    dynamic_sides: false,
+                }
+            } else if self.template_geometry().is_some() {
+                DragGrowKind::Template
+            } else {
+                DragGrowKind::Chain
+            }
+        } else if bond_id.is_some() {
+            if self.template_geometry().is_some() {
+                DragGrowKind::Template
+            } else if let Some((sides, aromatic)) = self.ring_spec() {
                 DragGrowKind::Ring {
                     sides,
                     aromatic,
@@ -1522,7 +1577,9 @@ fn step_drag_grow(
     scene: &SceneSnapshot,
     hidden_molecules: &HashSet<String>,
     active_tool: &str,
+    tpl_geom: Option<RingTemplateGeometry<'_>>,
     bond_length_px: f64,
+    shift: bool,
     hover: &mut HoverPlan,
     wx: f64,
     wy: f64,
@@ -1582,7 +1639,7 @@ fn step_drag_grow(
                 } else {
                     (sides, aromatic)
                 };
-                plan_drag_grow_ring(
+                plan_drag_grow_ring_with_snap(
                     scene,
                     eff_sides,
                     eff_aromatic,
@@ -1593,7 +1650,26 @@ fn step_drag_grow(
                     wx,
                     wy,
                     bond_length_px,
+                    shift,
                 )
+            }
+        }
+        DragGrowKind::Template => {
+            if let Some(tpl) = tpl_geom {
+                plan_template_drag_grow(
+                    scene,
+                    &tpl,
+                    drag.start_x,
+                    drag.start_y,
+                    drag.anchor_atom_id,
+                    drag.anchor_bond_id,
+                    wx,
+                    wy,
+                    bond_length_px,
+                    shift,
+                )
+            } else {
+                HoverPlan::empty()
             }
         }
         DragGrowKind::Chain => {
@@ -1618,7 +1694,7 @@ fn step_drag_grow(
                 None
             });
             bridge_plan.unwrap_or_else(|| {
-                plan_drag_grow_bond(
+                plan_drag_grow_bond_with_options(
                     scene,
                     &tool,
                     drag.start_x,
@@ -1627,6 +1703,8 @@ fn step_drag_grow(
                     wx,
                     wy,
                     bond_length_px,
+                    true,
+                    shift,
                 )
             })
         }

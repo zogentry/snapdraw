@@ -1810,8 +1810,8 @@ fn vertex_drag_grows_chain_and_edge_drag_fuses_ring() {
         "single fused ring should have equal atoms and bonds"
     );
 
-    // 2. Drag out from a vertex in ring-6 mode -> grows a zig-zag chain (not a spiro ring!)
-    sess.set_tool("ring-6").unwrap();
+    // 2. Drag out from a vertex in single-bond mode -> grows a zig-zag chain
+    sess.set_tool("single").unwrap();
     let anchor = sess.scene.atoms[0].clone();
     sess.handle_pointer(
         PointerKind::Down,
@@ -1855,6 +1855,43 @@ fn vertex_drag_grows_chain_and_edge_drag_fuses_ring() {
         bonds_after_chain - bonds_after_ring,
         "vertex drag should add open chain bonds without closing a ring"
     );
+
+    // 3. Drag out from a vertex in ring-6 mode -> attaches a rotated spiro 6-ring
+    sess.set_tool("ring-6").unwrap();
+    let tip = sess.scene.atoms.last().unwrap().clone();
+    sess.handle_pointer(
+        PointerKind::Down,
+        tip.x,
+        tip.y,
+        tip.x,
+        tip.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        tip.x + 40.0,
+        tip.y - 25.0,
+        tip.x + 40.0,
+        tip.y - 25.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "spiro");
+    sess.handle_pointer(
+        PointerKind::Up,
+        tip.x + 40.0,
+        tip.y - 25.0,
+        tip.x + 40.0,
+        tip.y - 25.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), atoms_after_chain + 5);
+    assert_eq!(sess.scene.bonds.len(), bonds_after_chain + 6);
 }
 
 #[test]
@@ -5139,4 +5176,384 @@ fn arrow_and_text_hover_ghosts_lifecycle() {
         false,
     );
     assert_eq!(sess.hover_summary().mode, "placeText");
+}
+
+#[test]
+fn ring_template_tool_hover_spiro_fused_drag_and_escape() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    assert!(sess.set_tool("template:NoSuchTemplate").is_err());
+
+    // Arm Pyridine template tool (case-insensitive canonicalization)
+    sess.set_tool("template:pyridine").unwrap();
+    assert_eq!(sess.active_tool, "template:Pyridine");
+
+    // 1. Blank hover previews Pyridine and single click commits 6 atoms (including N) in 1 undo step
+    sess.handle_pointer(
+        PointerKind::Move,
+        240.0,
+        220.0,
+        240.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    let blank_hs = sess.hover_summary();
+    assert_eq!(blank_hs.kind, "ring");
+    assert_eq!(blank_hs.mode, "blank");
+    assert_eq!(blank_hs.segment_count, 6);
+    assert!(sess.hover.new_atom_elements.iter().any(|e| e == "N"));
+
+    sess.handle_pointer(
+        PointerKind::Down,
+        240.0,
+        220.0,
+        240.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 240.0, 220.0, 240.0, 220.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 6);
+    assert_eq!(sess.scene.bonds.len(), 6);
+    assert_eq!(
+        sess.scene.atoms.iter().filter(|a| a.element == "N").count(),
+        1
+    );
+    assert_eq!(sess.active_tool, "template:Pyridine");
+
+    // 2. Hover rightmost carbon vertex -> Spiro preview; vertex drag rotates & attaches Pyridine
+    let c_atom = sess
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| a.element == "C")
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap()
+        .clone();
+    sess.handle_pointer(
+        PointerKind::Move,
+        c_atom.x,
+        c_atom.y,
+        c_atom.x,
+        c_atom.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "spiro");
+
+    sess.handle_pointer(
+        PointerKind::Down,
+        c_atom.x,
+        c_atom.y,
+        c_atom.x,
+        c_atom.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "drag-grow");
+    sess.handle_pointer(
+        PointerKind::Move,
+        c_atom.x + 42.0,
+        c_atom.y - 24.0,
+        c_atom.x + 42.0,
+        c_atom.y - 24.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "spiro");
+    sess.handle_pointer(
+        PointerKind::Up,
+        c_atom.x + 42.0,
+        c_atom.y - 24.0,
+        c_atom.x + 42.0,
+        c_atom.y - 24.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), 11);
+    assert_eq!(sess.scene.bonds.len(), 12);
+
+    // 3. Hover bond -> Fused preview (+4 atoms); Escape disarms back to single tool
+    let b0 = sess.scene.bonds[2].clone();
+    let ba = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.a)
+        .unwrap()
+        .pos();
+    let bb = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.b)
+        .unwrap()
+        .pos();
+    let mid = Point::new(0.5 * (ba.x + bb.x), 0.5 * (ba.y + bb.y));
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "fused");
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 15);
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 11);
+
+    assert!(sess.handle_key_down("Escape", false, false, false));
+    assert_eq!(sess.active_tool, "single");
+}
+
+#[test]
+fn first_shell_free_form_vertex_drag_bond_and_spiro_rotation() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 200.0, "y": 240.0, "angleDeg": 0.0 }),
+    );
+    let tip = sess.scene.atoms[1].pos();
+    let ang22 = 22.0_f64.to_radians();
+    let drag_in = Point::new(tip.x + 25.0 * ang22.cos(), tip.y + 25.0 * ang22.sin());
+
+    // 1. Single-bond vertex drag inside 1.35 * bond_length rotates smoothly at 22°, Shift snaps to 30°
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        tip.x,
+        tip.y,
+        tip.x,
+        tip.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        drag_in.x,
+        drag_in.y,
+        drag_in.x,
+        drag_in.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().segment_count, 1);
+    let p_free = sess.hover.new_atoms[0];
+    let deg_free = (p_free.y - tip.y).atan2(p_free.x - tip.x).to_degrees();
+    assert!((deg_free - 22.0).abs() < 1e-6, "got {deg_free}");
+
+    // Holding Shift snaps first shell to 30°
+    sess.handle_pointer(
+        PointerKind::Move,
+        drag_in.x,
+        drag_in.y,
+        drag_in.x,
+        drag_in.y,
+        0,
+        true,
+        false,
+    );
+    let p_snap = sess.hover.new_atoms[0];
+    let deg_snap = (p_snap.y - tip.y).atan2(p_snap.x - tip.x).to_degrees();
+    assert!((deg_snap - 30.0).abs() < 1e-6, "got {deg_snap}");
+
+    // Dragging beyond first shell transitions smoothly into 2-bond 120° IK
+    let drag_out = Point::new(tip.x + 52.0 * ang22.cos(), tip.y + 52.0 * ang22.sin());
+    sess.handle_pointer(
+        PointerKind::Move,
+        drag_out.x,
+        drag_out.y,
+        drag_out.x,
+        drag_out.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().segment_count, 2);
+    sess.handle_pointer(
+        PointerKind::Up,
+        drag_out.x,
+        drag_out.y,
+        drag_out.x,
+        drag_out.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert!(sess.undo());
+
+    // 2. Ring-6 vertex drag smoothly rotates spiro ring (Shift snaps to 15°)
+    sess.set_tool("ring-6").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        tip.x,
+        tip.y,
+        tip.x,
+        tip.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        drag_in.x,
+        drag_in.y,
+        drag_in.x,
+        drag_in.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "spiro");
+    let free_cx = sess.hover.new_atoms.iter().map(|p| p.x).sum::<f64>() / 5.0;
+    let free_cy = sess.hover.new_atoms.iter().map(|p| p.y).sum::<f64>() / 5.0;
+    let free_ring_deg = (free_cy - tip.y).atan2(free_cx - tip.x).to_degrees();
+    assert!((free_ring_deg - 22.0).abs() < 5.0, "got {free_ring_deg}");
+
+    sess.handle_pointer(
+        PointerKind::Up,
+        drag_in.x,
+        drag_in.y,
+        drag_in.x,
+        drag_in.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), 7);
+    assert_eq!(sess.scene.bonds.len(), 7);
+}
+
+#[test]
+fn proximity_1_3_fusion_hidden_exclusion_and_recenter_view_all_objects() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.camera.width = 1000.0;
+    sess.camera.height = 700.0;
+
+    // 1. Bay-region closure via pointer hover + click (0=1-2=3 + phenyl -> 6 atoms, 6 bonds)
+    sess.execute_drawer_command(
+        "draw.ring",
+        &json!({ "sides": 6, "aromatic": true, "x": 220.0, "y": 220.0 }),
+    );
+    let drop_ids = vec![sess.scene.atoms[4].id, sess.scene.atoms[5].id];
+    sess.select_atoms(&drop_ids);
+    sess.delete_selected_atoms();
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.scene.bonds.len(), 3);
+
+    let a1 = sess.scene.atoms[1].pos();
+    let a2 = sess.scene.atoms[2].pos();
+    let mx = 0.5 * (a1.x + a2.x) + (220.0 - 0.5 * (a1.x + a2.x)) * 0.25;
+    let my = 0.5 * (a1.y + a2.y) + (220.0 - 0.5 * (a1.y + a2.y)) * 0.25;
+    sess.set_tool("phenyl").unwrap();
+    sess.handle_pointer(PointerKind::Move, mx, my, mx, my, 0, false, false);
+    assert_eq!(sess.hover_summary().mode, "fused");
+    assert_eq!(sess.hover_summary().segment_count, 3);
+    sess.handle_pointer(PointerKind::Down, mx, my, mx, my, 0, false, false);
+    sess.handle_pointer(PointerKind::Up, mx, my, mx, my, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 6);
+    assert_eq!(sess.scene.bonds.len(), 6);
+    assert!(sess.invalid_valence_atom_ids().is_empty());
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 4);
+
+    // 2. Hidden molecule excluded from proximity snapping
+    let mol_bay = sess.scene.atoms[0].molecule_id.0.clone();
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": a1.x, "y": a1.y, "angleDeg": 0.0 }),
+    );
+    let separate_bond_mid = Point::new(a1.x + 13.5, a1.y);
+    sess.hidden_molecules.insert(mol_bay);
+    sess.set_tool("ring-6").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        separate_bond_mid.x,
+        separate_bond_mid.y + 8.0,
+        separate_bond_mid.x,
+        separate_bond_mid.y + 8.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(
+        sess.hover_summary().segment_count,
+        5,
+        "hidden bay must not snap candidate ring vertices"
+    );
+    sess.hidden_molecules.clear();
+
+    // 3. recenter_view brings off-origin atoms + arrow + text + rect into padded viewport and skips hidden
+    sess.clear_canvas();
+    sess.execute_drawer_command(
+        "draw.ring",
+        &json!({ "sides": 6, "x": 2400.0, "y": -1400.0 }),
+    );
+    sess.execute_drawer_command("arrow.insertDefault", &json!({ "x": 2500.0, "y": -1410.0 }));
+    sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "Pd/C, H2", "x": 2510.0, "y": -1450.0 }),
+    );
+    sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 2360.0, "y": -1470.0, "width": 260.0, "height": 120.0 }),
+    );
+
+    let rec_res = sess.execute_drawer_command("view.recenter", &json!({}));
+    assert!(rec_res.ok, "view.recenter must succeed via command bridge");
+    assert!(sess.camera.scale <= 1.0 && sess.camera.scale >= 0.1);
+    for a in &sess.scene.atoms {
+        let s = sess.camera.world_to_screen(a.x, a.y);
+        assert!(
+            s.x >= 47.9 && s.x <= 952.1 && s.y >= 55.9 && s.y <= 652.1,
+            "atom out of padded recenter viewport: {s:?}"
+        );
+    }
+    let arr = &sess.scene.arrows[0];
+    let s1 = sess.camera.world_to_screen(arr.x1, arr.y1);
+    let s2 = sess.camera.world_to_screen(arr.x2, arr.y2);
+    assert!(s1.x >= 47.9 && s2.x <= 952.1 && s1.y >= 55.9 && s2.y <= 652.1);
+
+    // Hiding all items resets camera cleanly
+    for a in &sess.scene.atoms {
+        sess.hidden_molecules.insert(a.molecule_id.0.clone());
+    }
+    for a in &sess.scene.arrows {
+        sess.hidden_molecules.insert(a.id.clone());
+    }
+    for t in &sess.scene.texts {
+        sess.hidden_molecules.insert(t.id.clone());
+    }
+    for r in &sess.scene.rects {
+        sess.hidden_molecules.insert(r.id.clone());
+    }
+    sess.recenter_view();
+    assert!(
+        (sess.camera.tx).abs() < 1e-6
+            && (sess.camera.ty).abs() < 1e-6
+            && (sess.camera.scale - 1.0).abs() < 1e-6
+    );
 }

@@ -41,9 +41,10 @@ use snapdraw_core::registries::{
 use snapdraw_core::scene::{
     compute_component_properties, connected_components, dist_to_segment,
     reconcile_fragment_ownership, validate_scene_valences, DrawingTool, HoverKind, HoverMode,
-    HoverPlan, UndoHistory, HIT_ARROW_DISTANCE, HIT_RECT_BORDER_DISTANCE,
+    HoverPlan, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_RECT_BORDER_DISTANCE,
 };
 use snapdraw_web_ui::chem_naming::{analyze_molecule, AtomInput, BondInput, MoleculeAnalysis};
+use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Complete pure-Rust chemical drawer state machine and coordinator.
@@ -637,9 +638,21 @@ impl DrawerSession {
         }
     }
 
-    /// Parse a tool string (matching `DrawingToolName` + `"select"`, `"lasso"`, `"pan"`, `"arrow"`, `"text"`).
+    /// Parse a tool string (matching `DrawingToolName` + `"select"`, `"lasso"`, `"pan"`, `"arrow"`, `"text"`, `"template:<name>"`).
     pub fn set_tool(&mut self, tool: &str) -> Result<(), DrawerError> {
         let trimmed = tool.trim();
+        let canonical_template = trimmed.strip_prefix("template:").and_then(|raw| {
+            let name = raw.trim();
+            RING_TEMPLATES
+                .iter()
+                .find(|t| t.name == name)
+                .or_else(|| {
+                    RING_TEMPLATES
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(name))
+                })
+                .map(|t| format!("template:{}", t.name))
+        });
         let valid = matches!(
             trimmed,
             "single"
@@ -664,7 +677,8 @@ impl DrawerSession {
                 | "pan"
                 | "arrow"
                 | "text"
-        ) || trimmed.strip_prefix("atom-").is_some_and(is_element_symbol);
+        ) || trimmed.strip_prefix("atom-").is_some_and(is_element_symbol)
+            || canonical_template.is_some();
 
         if !valid {
             return Err(DrawerError::UnknownTool(format!(
@@ -677,7 +691,7 @@ impl DrawerSession {
         } else if trimmed == "lasso" {
             self.selection_mode = SelectionMode::Lasso;
         }
-        self.active_tool = trimmed.to_owned();
+        self.active_tool = canonical_template.unwrap_or_else(|| trimmed.to_owned());
         self.text_editor_open = false;
         self.hover = HoverPlan::empty();
         self.cancel_interaction();
@@ -728,10 +742,16 @@ impl DrawerSession {
             "pan" => Some(DrawingTool::Pan),
             "arrow" => Some(DrawingTool::Arrow),
             "text" => Some(DrawingTool::Text),
-            other => other
-                .strip_prefix("atom-")
-                .filter(|sym| is_element_symbol(sym))
-                .map(|sym| DrawingTool::Element(sym.to_owned())),
+            other => {
+                if let Some(tpl) = other.strip_prefix("template:") {
+                    Some(DrawingTool::Template(tpl.to_owned()))
+                } else {
+                    other
+                        .strip_prefix("atom-")
+                        .filter(|sym| is_element_symbol(sym))
+                        .map(|sym| DrawingTool::Element(sym.to_owned()))
+                }
+            }
         }
     }
 
@@ -753,6 +773,18 @@ impl DrawerSession {
             "phenyl" => Some((6, true)),
             _ => None,
         }
+    }
+
+    pub(crate) fn template_geometry(&self) -> Option<RingTemplateGeometry<'static>> {
+        let name = self.active_tool.strip_prefix("template:")?;
+        RING_TEMPLATES
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| RingTemplateGeometry {
+                name: t.name,
+                atoms: t.atoms,
+                bonds: t.bonds,
+            })
     }
 
     pub fn zoom_in(&mut self) {

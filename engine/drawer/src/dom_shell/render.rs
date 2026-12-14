@@ -436,7 +436,7 @@ impl DomShell {
                     1.0,
                 )?;
             }
-            return Ok(());
+            return self.render_vertex_join_dots(session, cache, bond_color);
         }
 
         let mut coords = Vec::new();
@@ -520,7 +520,33 @@ impl DomShell {
                 MUTED_CYCLE_STROKE_ALPHA,
             )?;
         }
-        Ok(())
+        self.render_vertex_join_dots(session, cache, bond_color)
+    }
+
+    fn render_vertex_join_dots(
+        &self,
+        session: &DrawerSession,
+        cache: &RenderCache,
+        bond_color: &str,
+    ) -> Result<(), JsValue> {
+        let radius = session.style.bond_thickness_px * 0.5;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Ok(());
+        }
+        let mut centers = Vec::new();
+        for atom in &session.scene.atoms {
+            if session.hidden_molecules.contains(atom.molecule_id.as_str())
+                || cache.formatted_labels.contains_key(&atom.id)
+            {
+                continue;
+            }
+            if cache.adj.get(&atom.id).is_some_and(|nbs| nbs.len() >= 2) {
+                centers.push(atom.x);
+                centers.push(atom.y);
+            }
+        }
+        self.viewport
+            .paint_vertex_join_dots(&centers, radius, bond_color, 1.0)
     }
 
     fn render_atom_labels_and_charges(
@@ -732,7 +758,97 @@ impl DomShell {
             session.style.bond_wedge_px,
             BOND_PERIOD,
             0.5,
-        )
+        )?;
+
+        let radius = session.style.bond_thickness_px * 0.5;
+        if segs.len() >= 2 && radius.is_finite() && radius > 0.0 {
+            let mut vertex_counts: HashMap<(i64, i64), (f64, f64, usize)> = HashMap::new();
+            for seg in segs {
+                for (x, y) in [(seg[0], seg[1]), (seg[2], seg[3])] {
+                    let key = ((x * 100.0).round() as i64, (y * 100.0).round() as i64);
+                    let entry = vertex_counts.entry(key).or_insert((x, y, 0));
+                    entry.2 += 1;
+                }
+            }
+            let mut ghost_dots = Vec::new();
+            for &(x, y, deg) in vertex_counts.values() {
+                if deg < 2 {
+                    continue;
+                }
+                let hits_labeled = session.scene.atoms.iter().any(|a| {
+                    !session.hidden_molecules.contains(a.molecule_id.as_str())
+                        && cache.formatted_labels.contains_key(&a.id)
+                        && (a.x - x).hypot(a.y - y) < 1.0
+                });
+                let hits_ghost_heteroatom =
+                    session.hover.new_atoms.iter().enumerate().any(|(i, p)| {
+                        session
+                            .hover
+                            .new_atom_elements
+                            .get(i)
+                            .is_some_and(|el| !el.is_empty() && el != "C")
+                            && (p.x - x).hypot(p.y - y) < 1.0
+                    });
+                if !hits_labeled && !hits_ghost_heteroatom {
+                    ghost_dots.push(x);
+                    ghost_dots.push(y);
+                }
+            }
+            self.viewport
+                .paint_vertex_join_dots(&ghost_dots, radius, &palette.ghost, 0.5)?;
+        }
+
+        if !session.hover.new_atom_elements.is_empty() {
+            let mut halo_centers = Vec::new();
+            for (idx, pt) in session.hover.new_atoms.iter().enumerate() {
+                if session
+                    .hover
+                    .new_atom_elements
+                    .get(idx)
+                    .is_some_and(|s| !s.is_empty() && s != "C")
+                {
+                    halo_centers.push(pt.x);
+                    halo_centers.push(pt.y);
+                }
+            }
+            if !halo_centers.is_empty() {
+                self.viewport.paint_vertex_join_dots(
+                    &halo_centers,
+                    session.style.atom_font_size_px * 0.52,
+                    &palette.bg,
+                    1.0,
+                )?;
+            }
+            for (idx, pt) in session.hover.new_atoms.iter().enumerate() {
+                let Some(el) = session
+                    .hover
+                    .new_atom_elements
+                    .get(idx)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && *s != "C")
+                else {
+                    continue;
+                };
+                let atom_color = if session.style.use_cpk_colors {
+                    cpk_color(el, is_dark)
+                } else {
+                    palette.ghost.as_str()
+                };
+                self.viewport.paint_atom_label_anchored(
+                    pt.x,
+                    pt.y,
+                    el,
+                    el,
+                    0,
+                    false,
+                    atom_color,
+                    session.style.atom_font_size_px,
+                    ATOM_FONT_FAMILY,
+                    0.55,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn render_arrow_place_hover_ghost(

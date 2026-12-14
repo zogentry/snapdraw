@@ -1250,35 +1250,92 @@ impl DrawerSession {
         });
     }
 
+    pub fn recenter_view(&mut self) {
+        self.zoom_to_fit_max(1.0);
+    }
+
     pub fn zoom_to_fit(&mut self) {
         self.zoom_to_fit_max(2.0);
     }
 
     pub fn zoom_to_fit_max(&mut self, max_scale: f64) {
-        if self.scene.atoms.is_empty() {
-            self.camera.reset();
-            return;
-        }
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
+        let mut has_visible = false;
+
         for a in &self.scene.atoms {
+            if self.hidden_molecules.contains(a.molecule_id.as_str()) {
+                continue;
+            }
+            has_visible = true;
             min_x = min_x.min(a.x);
             max_x = max_x.max(a.x);
             min_y = min_y.min(a.y);
             max_y = max_y.max(a.y);
         }
+        for arr in &self.scene.arrows {
+            if self.hidden_molecules.contains(&arr.id) {
+                continue;
+            }
+            has_visible = true;
+            min_x = min_x.min(arr.x1).min(arr.x2);
+            max_x = max_x.max(arr.x1).max(arr.x2);
+            min_y = min_y.min(arr.y1).min(arr.y2);
+            max_y = max_y.max(arr.y1).max(arr.y2);
+        }
+        for txt in &self.scene.texts {
+            if self.hidden_molecules.contains(&txt.id) {
+                continue;
+            }
+            has_visible = true;
+            let [tx, ty, tw, th] = self.text_bounds(txt);
+            min_x = min_x.min(tx);
+            max_x = max_x.max(tx + tw);
+            min_y = min_y.min(ty);
+            max_y = max_y.max(ty + th);
+        }
+        for r in &self.scene.rects {
+            if self.hidden_molecules.contains(&r.id) {
+                continue;
+            }
+            has_visible = true;
+            let rx0 = r.x.min(r.x + r.width);
+            let rx1 = r.x.max(r.x + r.width);
+            let ry0 = r.y.min(r.y + r.height);
+            let ry1 = r.y.max(r.y + r.height);
+            min_x = min_x.min(rx0);
+            max_x = max_x.max(rx1);
+            min_y = min_y.min(ry0);
+            max_y = max_y.max(ry1);
+        }
+
+        if !has_visible {
+            self.camera.reset();
+            return;
+        }
+
         let w = self.camera.width.max(300.0);
         let h = self.camera.height.max(200.0);
-        let span_x = (max_x - min_x + 80.0).max(60.0);
-        let span_y = (max_y - min_y + 80.0).max(60.0);
+        let pad_left = 48.0;
+        let pad_right = 48.0;
+        let pad_top = 56.0;
+        let pad_bottom = 48.0;
+        let avail_w = (w - pad_left - pad_right).max(60.0);
+        let avail_h = (h - pad_top - pad_bottom).max(60.0);
+        let content_w = (max_x - min_x).max(1.0);
+        let content_h = (max_y - min_y).max(1.0);
         let upper = max_scale.clamp(0.25, 4.0);
-        let scale = (w / span_x).min(h / span_y).clamp(0.25, upper);
+        let scale = (avail_w / content_w)
+            .min(avail_h / content_h)
+            .clamp(0.1, upper);
+        let safe_cx = pad_left + avail_w * 0.5;
+        let safe_cy = pad_top + avail_h * 0.5;
         let cx = (min_x + max_x) * 0.5;
         let cy = (min_y + max_y) * 0.5;
         self.camera.scale = scale;
-        self.camera.tx = w * 0.5 - cx * scale;
-        self.camera.ty = h * 0.5 - cy * scale;
+        self.camera.tx = safe_cx - cx * scale;
+        self.camera.ty = safe_cy - cy * scale;
     }
 }

@@ -2097,11 +2097,189 @@ try {
   await page.mouse.move(txtAwayPt.x, txtAwayPt.y);
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'placeText');
 
+  // === 18. Vertex join dots, Ring template ghost, First-shell vertex rotation, 1,3-fusion snap, Center View (PR #20) ===
+  // 18a. Tiny vertex join dots eliminate V-notch at internal carbon junctions (and omit terminal carbons) across Mocha & Light
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.chain', { length: 2, x: 240, y: 240, angleDeg: 0 });
+    const recRes = window.snapdraw.execute('view.recenter', {});
+    if (!recRes.ok) throw new Error('view.recenter failed: ' + recRes.error);
+    for (let i = 0; i < 6; i++) window.snapdraw.execute('view.zoomIn', {});
+  });
+  const sampleElbowDots = () => page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const c = document.querySelector('canvas[data-rust-viewport="true"]');
+    const rect = c.getBoundingClientRect();
+    const dpr = c.width / rect.width;
+    const ctx = c.getContext('2d');
+    const mid = s.atoms[1];
+    const left = s.atoms[0];
+    const right = s.atoms[2];
+    const bx = -(left.screenX - mid.screenX + (right.screenX - mid.screenX));
+    const by = -(left.screenY - mid.screenY + (right.screenY - mid.screenY));
+    const blen = Math.hypot(bx, by) || 1;
+    const sx = mid.screenX + (bx / blen) * 0.6 * s.viewport.scale;
+    const sy = mid.screenY + (by / blen) * 0.6 * s.viewport.scale;
+    const dMid = ctx.getImageData(Math.round((sx - rect.left) * dpr), Math.round((sy - rect.top) * dpr), 1, 1).data;
+    const midLuma = 0.2126 * dMid[0] + 0.7152 * dMid[1] + 0.0722 * dMid[2];
+    const tx = left.screenX - mid.screenX;
+    const ty = left.screenY - mid.screenY;
+    const tlen = Math.hypot(tx, ty) || 1;
+    const ex = left.screenX + (tx / tlen) * 0.6 * s.viewport.scale;
+    const ey = left.screenY + (ty / tlen) * 0.6 * s.viewport.scale;
+    const dTerm = ctx.getImageData(Math.round((ex - rect.left) * dpr), Math.round((ey - rect.top) * dpr), 1, 1).data;
+    const termLuma = 0.2126 * dTerm[0] + 0.7152 * dTerm[1] + 0.0722 * dTerm[2];
+    return { midLuma, midAlpha: dMid[3], termLuma, termAlpha: dTerm[3] };
+  });
+  const mochaElbow = await sampleElbowDots();
+  assert.equal(mochaElbow.midAlpha, 255);
+  assert.equal(mochaElbow.termAlpha, 255);
+  assert.ok(mochaElbow.midLuma > 180, `Mocha join dot should paint bright #cdd6f4 ink in V-notch, got ${mochaElbow.midLuma}`);
+  assert.ok(mochaElbow.termLuma < 50, `Mocha terminal carbon must keep crisp butt end without dot, got ${mochaElbow.termLuma}`);
+
+  await selectTheme('light');
+  const lightElbow = await sampleElbowDots();
+  assert.equal(lightElbow.midAlpha, 255);
+  assert.equal(lightElbow.termAlpha, 255);
+  assert.ok(lightElbow.midLuma < 80, `Light join dot should paint dark ink in V-notch, got ${lightElbow.midLuma}`);
+  assert.ok(lightElbow.termLuma > 240, `Light terminal carbon must keep crisp butt end without dot, got ${lightElbow.termLuma}`);
+
+  // 18b. Ring template modal arms live template:<name> hover preview -> click/drag commit + Escape reset
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+  });
+  const tplBtn = page.locator('[data-action="ring-templates"]');
+  await tplBtn.click();
+  const tplDialog = page.getByTestId('ring-template-dialog');
+  await tplDialog.waitFor({ state: 'visible', timeout: 5000 });
+  await page.locator('[data-template-name="Pyridine"]').click();
+  await tplDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+  const afterTplPick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterTplPick.activeTool, 'template:Pyridine');
+  assert.equal(afterTplPick.atoms.length, 0, 'picking template must arm preview instead of immediately dropping');
+  assert.equal(await tplBtn.getAttribute('aria-pressed'), 'true');
+
+  const tplPt = await toScreen(280, 240);
+  await page.mouse.move(tplPt.x, tplPt.y);
+  const tplHover = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(tplHover.kind, 'ring');
+  assert.equal(tplHover.mode, 'blank');
+  assert.equal(tplHover.segmentCount, 6);
+  const tplGhostInk = await countNonBgPixelsBox(tplPt.x - 32, tplPt.y - 32, tplPt.x + 32, tplPt.y + 32);
+  assert.ok(tplGhostInk > 40, `expected visible Pyridine template ghost pixels, got ${tplGhostInk}`);
+
+  await page.mouse.click(tplPt.x, tplPt.y);
+  const afterTplClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterTplClick.atoms.length, 6);
+  assert.equal(afterTplClick.bonds.length, 6);
+  assert.equal(afterTplClick.atoms.filter(a => a.element === 'N').length, 1);
+
+  const tplCarbon = afterTplClick.atoms.filter(a => a.element === 'C').sort((a, b) => b.x - a.x)[0];
+  await page.mouse.move(tplCarbon.screenX, tplCarbon.screenY);
+  await page.mouse.down();
+  await page.mouse.move(tplCarbon.screenX + 42, tplCarbon.screenY - 24, { steps: 5 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'spiro');
+  await page.mouse.up();
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 11);
+
+  await page.keyboard.press('Escape');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).activeTool, 'single');
+  assert.equal(await tplBtn.getAttribute('aria-pressed'), 'false');
+
+  // 18c. First-shell free-form rotation on single-bond & ring-6 vertex drag
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.chain', { length: 1, x: 240, y: 240, angleDeg: 0 });
+  });
+  const baseV = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[1];
+  const ang22 = (22 * Math.PI) / 180;
+  await page.mouse.move(baseV.screenX, baseV.screenY);
+  await page.mouse.down();
+  await page.mouse.move(baseV.screenX + 25 * Math.cos(ang22), baseV.screenY + 25 * Math.sin(ang22), { steps: 4 });
+  await page.mouse.up();
+  const afterFreeBond = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterFreeBond.atoms.length, 3);
+  const newBondDeg = (Math.atan2(afterFreeBond.atoms[2].y - baseV.y, afterFreeBond.atoms[2].x - baseV.x) * 180) / Math.PI;
+  assert.ok(Math.abs(newBondDeg - 22) < 3, `expected free first-shell ~22 deg bond, got ${newBondDeg}`);
+  await page.keyboard.press(`${mod}+z`);
+
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.move(baseV.screenX, baseV.screenY);
+  await page.mouse.down();
+  await page.mouse.move(baseV.screenX + 35 * Math.cos(ang22), baseV.screenY + 35 * Math.sin(ang22), { steps: 4 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'spiro');
+  await page.mouse.up();
+  const afterFreeSpiro = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterFreeSpiro.atoms.length, 7);
+  assert.equal(afterFreeSpiro.bonds.length, 7);
+
+  // 18d. 1,3-fusion / bay-region proximity snap & merge (4-atom conjugated bay -> 6-atom benzene)
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, aromatic: true, x: 240, y: 240 });
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('selection.set', { atomIds: [s.atoms[4].id, s.atoms[5].id] });
+  });
+  await page.keyboard.press('Delete');
+  await page.evaluate(() => {
+    window.snapdraw.execute('tool.select', { tool: 'phenyl' });
+  });
+  const baySnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(baySnap.atoms.length, 4);
+  const bayMidX = 0.5 * (baySnap.atoms[1].x + baySnap.atoms[2].x) + (240 - 0.5 * (baySnap.atoms[1].x + baySnap.atoms[2].x)) * 0.25;
+  const bayMidY = 0.5 * (baySnap.atoms[1].y + baySnap.atoms[2].y) + (240 - 0.5 * (baySnap.atoms[1].y + baySnap.atoms[2].y)) * 0.25;
+  const bayPt = await toScreen(bayMidX, bayMidY);
+  await page.mouse.move(bayPt.x, bayPt.y);
+  const bayHover = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(bayHover.mode, 'fused');
+  assert.equal(bayHover.segmentCount, 3, 'bay-region closure must skip 2 existing bay bonds and emit 3 closing bonds');
+  await page.mouse.click(bayPt.x, bayPt.y);
+  const bayAfter = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(bayAfter.atoms.length, 6);
+  assert.equal(bayAfter.bonds.length, 6);
+  assert.equal(bayAfter.invalidValenceAtomIds.length, 0);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 4);
+
+  // 18e. Center View (recenter-button) centers off-origin structures & shapes inside viewport
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, aromatic: true, x: 2300, y: -1350 });
+    window.snapdraw.execute('arrow.insertDefault', { x: 2380, y: -1350 });
+    window.snapdraw.execute('draw.text', { content: 'Off-Origin', x: 2390, y: -1390 });
+    window.snapdraw.execute('draw.addRect', { x: 2260, y: -1410, width: 230, height: 110 });
+  });
+  await page.getByTestId('recenter-button').click();
+  const recentered = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return {
+      scale: s.viewport.scale,
+      w: cb.width,
+      h: cb.height,
+      atomsIn: s.atoms.every(a => {
+        const lx = a.screenX - cb.left;
+        const ly = a.screenY - cb.top;
+        return lx >= 44 && lx <= cb.width - 44 && ly >= 52 && ly <= cb.height - 44;
+      }),
+      arrowX: s.arrows[0].x2 * s.viewport.scale + s.viewport.panX,
+    };
+  });
+  assert.ok(recentered.scale <= 1.0 && recentered.scale >= 0.1, `scale=${recentered.scale}`);
+  assert.ok(recentered.atomsIn, 'recenter-button must bring off-origin atoms into padded viewport');
+  assert.ok(recentered.arrowX >= 44 && recentered.arrowX <= recentered.w - 44, 'recenter-button must keep off-origin arrow visible');
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape tuning, bridging, ghosts, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape tuning, bridging, ghosts, vertex dots, templates, recenter, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

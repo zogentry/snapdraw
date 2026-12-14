@@ -3208,3 +3208,317 @@ fn neighbor_aware_chain_ik_and_steric_crowding_avoidance() {
         "crowded intermediate vertex must deflect away from steric clash: natural={natural_mid:?} chosen={chosen_mid:?}"
     );
 }
+
+#[test]
+fn proximity_snapping_1_3_fusion_and_bay_region_closure() {
+    // 1. Bay-region aromatic closure: 4-atom conjugated bay (0=1-2=3) + fused phenyl on 1-2
+    let mut bay = SceneSnapshot::empty();
+    let ring_ids = place_ring_blank(&mut bay, 200.0, 200.0, 6, true, DEFAULT_BOND_LENGTH).unwrap();
+    let keep = [ring_ids[0], ring_ids[1], ring_ids[2], ring_ids[3]];
+    delete_atoms(&mut bay, &[ring_ids[4], ring_ids[5]]);
+    assert_eq!(bay.atoms.len(), 4);
+    assert_eq!(bay.bonds.len(), 3);
+
+    // Perturb bay.atoms[3] by 4.5px (< 0.3 * 27 = 8.1px) to prove tolerance & segment snap
+    bay.atoms.iter_mut().find(|a| a.id == keep[3]).unwrap().x += 4.5;
+    let perturbed_pos = bay.atoms.iter().find(|a| a.id == keep[3]).unwrap().pos();
+
+    let b1 = bay.atoms[1].pos();
+    let b2 = bay.atoms[2].pos();
+    let bay_hx = 0.5 * (b1.x + b2.x) + (200.0 - 0.5 * (b1.x + b2.x)) * 0.25;
+    let bay_hy = 0.5 * (b1.y + b2.y) + (200.0 - 0.5 * (b1.y + b2.y)) * 0.25;
+    let bay_plan = plan_hover(
+        &bay,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: true,
+        },
+        bay_hx,
+        bay_hy,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(bay_plan.mode, HoverMode::Fused);
+    assert_eq!(bay_plan.new_atoms.len(), 2, "must snap 2 existing bay ends");
+    assert_eq!(
+        bay_plan.new_bonds.len(),
+        3,
+        "must skip 2 already-existing bay bonds"
+    );
+    assert_eq!(bay_plan.segments.len(), 3);
+    assert!(
+        bay_plan.segments.iter().any(|s| {
+            ((s[0] - perturbed_pos.x).hypot(s[1] - perturbed_pos.y) < 1e-6)
+                || ((s[2] - perturbed_pos.x).hypot(s[3] - perturbed_pos.y) < 1e-6)
+        }),
+        "ghost segment must snap visually onto perturbed bay endpoint"
+    );
+
+    apply_hover_plan(
+        &mut bay,
+        &bay_plan,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(bay.atoms.len(), 6);
+    assert_eq!(bay.bonds.len(), 6);
+    assert!(validate_scene_valences(&bay).is_empty());
+
+    // 2. 1,3-fusion on 3-atom elbow (keep[1]-keep[2]-keep[3]) -> adds 3 atoms, 4 bonds
+    let mut elbow = SceneSnapshot::empty();
+    let e_ids = place_ring_blank(&mut elbow, 200.0, 200.0, 6, false, DEFAULT_BOND_LENGTH).unwrap();
+    delete_atoms(&mut elbow, &[e_ids[0], e_ids[4], e_ids[5]]);
+    assert_eq!(elbow.atoms.len(), 3);
+    assert_eq!(elbow.bonds.len(), 2);
+    let mid12 = Point::new(
+        0.5 * (elbow.atoms[0].x + elbow.atoms[1].x),
+        0.5 * (elbow.atoms[0].y + elbow.atoms[1].y),
+    );
+    let _ = mid12;
+    let p_a = elbow.atoms[0].pos();
+    let p_b = elbow.atoms[1].pos();
+    let mx = 0.5 * (p_a.x + p_b.x) + (200.0 - 0.5 * (p_a.x + p_b.x)) * 0.25;
+    let my = 0.5 * (p_a.y + p_b.y) + (200.0 - 0.5 * (p_a.y + p_b.y)) * 0.25;
+    let elbow_plan = plan_hover(
+        &elbow,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: false,
+        },
+        mx,
+        my,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(elbow_plan.mode, HoverMode::Fused);
+    assert_eq!(elbow_plan.new_atoms.len(), 3);
+    assert_eq!(elbow_plan.new_bonds.len(), 4);
+    apply_hover_plan(
+        &mut elbow,
+        &elbow_plan,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(elbow.atoms.len(), 6);
+    assert_eq!(elbow.bonds.len(), 6);
+
+    // 3. Cross-fragment proximity snap merges onto larger molecule ID
+    let mut cross = SceneSnapshot::empty();
+    let m_big = MoleculeId::new("mol-big");
+    let m_small = MoleculeId::new("mol-small");
+    let big_ids =
+        place_ring_blank(&mut cross, 200.0, 200.0, 6, false, DEFAULT_BOND_LENGTH).unwrap();
+    for a in &mut cross.atoms {
+        a.molecule_id = m_big.clone();
+    }
+    let fused_pts = fused_polygon_points(
+        cross.atoms[0].pos(),
+        cross.atoms[1].pos(),
+        6,
+        300.0,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    let target_pt = fused_pts[1];
+    let s1 = cross.allocate_atom_id();
+    let s2 = cross.allocate_atom_id();
+    cross.atoms.push(AtomNode::carbon(
+        s1,
+        target_pt.x + 5.0,
+        target_pt.y,
+        m_small.clone(),
+    ));
+    cross.atoms.push(AtomNode::carbon(
+        s2,
+        target_pt.x + 32.0,
+        target_pt.y,
+        m_small,
+    ));
+    let sb = cross.allocate_bond_id();
+    cross.bonds.push(BondEdge::single(sb, s1, s2));
+
+    let cross_plan = plan_drag_grow_ring_with_snap(
+        &cross,
+        6,
+        false,
+        0.0,
+        0.0,
+        None,
+        Some(cross.bonds[0].id),
+        target_pt.x,
+        target_pt.y,
+        DEFAULT_BOND_LENGTH,
+        false,
+    );
+    assert_eq!(
+        cross_plan.new_atoms.len(),
+        3,
+        "must snap onto cross-fragment atom"
+    );
+    assert!(cross_plan
+        .new_bonds
+        .iter()
+        .any(|pb| pb.a == PlannedEndpoint::Existing(s1) || pb.b == PlannedEndpoint::Existing(s1)));
+    apply_hover_plan(
+        &mut cross,
+        &cross_plan,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(big_ids.len(), 6);
+    assert!(cross.atoms.iter().all(|a| a.molecule_id == m_big));
+}
+
+#[test]
+fn free_first_shell_chain_and_spiro_rotation_and_template_planners() {
+    let mut scene = SceneSnapshot::empty();
+    let m1 = MoleculeId::new("mol-1");
+    let a1 = AtomId(1);
+    let a2 = AtomId(2);
+    scene.atoms.extend([
+        AtomNode::carbon(a1, 100.0, 200.0, m1.clone()),
+        AtomNode::carbon(a2, 127.0, 200.0, m1),
+    ]);
+    scene.bonds.push(BondEdge::single(BondId(1), a1, a2));
+    scene.next_atom_id = 3;
+    scene.next_bond_id = 2;
+
+    // 1. Free first-shell bond rotation at 22° inside 1.35 * bond_length, Shift snaps to 30°
+    let ang22 = 22.0_f64.to_radians();
+    let p_in = Point::new(127.0 + 25.0 * ang22.cos(), 200.0 + 25.0 * ang22.sin());
+    let free_1 = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        p_in.x,
+        p_in.y,
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+    );
+    assert_eq!(free_1.new_atoms.len(), 1);
+    let deg_free = (free_1.new_atoms[0].y - 200.0)
+        .atan2(free_1.new_atoms[0].x - 127.0)
+        .to_degrees();
+    assert!((deg_free - 22.0).abs() < 1e-6, "got {deg_free}");
+
+    let snap_1 = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        p_in.x,
+        p_in.y,
+        DEFAULT_BOND_LENGTH,
+        true,
+        true,
+    );
+    let deg_snap = (snap_1.new_atoms[0].y - 200.0)
+        .atan2(snap_1.new_atoms[0].x - 127.0)
+        .to_degrees();
+    assert!((deg_snap - 30.0).abs() < 1e-6, "got {deg_snap}");
+
+    // Beyond 1.35 * bond_length transitions cleanly to 2-bond 120° IK
+    let p_out = Point::new(127.0 + 50.0 * ang22.cos(), 200.0 + 50.0 * ang22.sin());
+    let chain_2 = plan_drag_grow_bond_with_options(
+        &scene,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        p_out.x,
+        p_out.y,
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+    );
+    assert_eq!(chain_2.new_atoms.len(), 2);
+
+    // 2. Spiro ring vertex drag rotates continuously when snap=false and snaps to 15° when snap=true
+    let spiro_free = plan_drag_grow_ring_with_snap(
+        &scene,
+        6,
+        false,
+        127.0,
+        200.0,
+        Some(a2),
+        None,
+        p_in.x,
+        p_in.y,
+        DEFAULT_BOND_LENGTH,
+        false,
+    );
+    assert_eq!(spiro_free.mode, HoverMode::Spiro);
+    let cx = spiro_free.new_atoms.iter().map(|p| p.x).sum::<f64>() / 5.0;
+    let cy = spiro_free.new_atoms.iter().map(|p| p.y).sum::<f64>() / 5.0;
+    let center_ang = ((cy - 200.0).atan2(cx - 127.0)).to_degrees();
+    assert!((center_ang - 22.0).abs() < 5.0, "center_ang={center_ang}");
+
+    let spiro_snap = plan_drag_grow_ring_with_snap(
+        &scene,
+        6,
+        false,
+        127.0,
+        200.0,
+        Some(a2),
+        None,
+        p_in.x,
+        p_in.y,
+        DEFAULT_BOND_LENGTH,
+        true,
+    );
+    let scx = spiro_snap.new_atoms.iter().map(|p| p.x).sum::<f64>() / 5.0;
+    let scy = spiro_snap.new_atoms.iter().map(|p| p.y).sum::<f64>() / 5.0;
+    let snap_ang = ((scy - 200.0).atan2(scx - 127.0)).to_degrees();
+    assert!((snap_ang - 15.0).abs() < 5.0, "snap_ang={snap_ang}");
+
+    // 3. Template planners preserve heteroatoms across Blank, Spiro, and Fused modes
+    let pyr = RingTemplateGeometry {
+        name: "Pyridine",
+        atoms: &[
+            ("N", -0.866, 0.5),
+            ("C", -0.866, -0.5),
+            ("C", 0.0, -1.0),
+            ("C", 0.866, -0.5),
+            ("C", 0.866, 0.5),
+            ("C", 0.0, 1.0),
+        ],
+        bonds: &[
+            (0, 1, 2),
+            (1, 2, 1),
+            (2, 3, 2),
+            (3, 4, 1),
+            (4, 5, 2),
+            (5, 0, 1),
+        ],
+    };
+    let blank_tpl = plan_template_hover(&scene, &pyr, 300.0, 200.0, DEFAULT_BOND_LENGTH);
+    assert_eq!(blank_tpl.mode, HoverMode::Blank);
+    assert_eq!(blank_tpl.new_atoms.len(), 6);
+    assert_eq!(blank_tpl.new_atom_elements[0], "N");
+    let spiro_tpl = plan_template_hover(&scene, &pyr, 127.0, 200.0, DEFAULT_BOND_LENGTH);
+    assert_eq!(spiro_tpl.mode, HoverMode::Spiro);
+    assert_eq!(spiro_tpl.new_atoms.len(), 5);
+    assert!(spiro_tpl.new_atom_elements.iter().any(|e| e == "N"));
+    let fused_tpl = plan_template_hover(&scene, &pyr, 113.5, 200.0, DEFAULT_BOND_LENGTH);
+    assert_eq!(fused_tpl.mode, HoverMode::Fused);
+    assert_eq!(fused_tpl.new_atoms.len(), 4);
+    apply_hover_plan(
+        &mut scene,
+        &fused_tpl,
+        &DrawingTool::Template("Pyridine".into()),
+    )
+    .unwrap();
+    assert_eq!(scene.atoms.len(), 6);
+    assert!(scene.atoms.iter().any(|a| a.element == "N"));
+}

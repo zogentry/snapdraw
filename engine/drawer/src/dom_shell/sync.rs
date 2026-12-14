@@ -397,10 +397,12 @@ impl DomShell {
     }
 
     fn sync_chemistry_toolbar(&mut self, session: &DrawerSession) -> Result<(), JsValue> {
+        let is_template = session.active_tool.starts_with("template:");
         let active_tool_js: Option<ToolName> = if matches!(
             session.active_tool.as_str(),
             "select" | "lasso" | "pan" | "arrow"
-        ) {
+        ) || is_template
+        {
             None
         } else {
             Some(JsValue::from_str(&session.active_tool).unchecked_into())
@@ -422,7 +424,8 @@ impl DomShell {
             !is_standalone,
             has_arrow,
             is_standalone,
-        )
+        )?;
+        self.toolbar.set_template_active(is_template)
     }
 
     fn sync_project_list(

@@ -548,6 +548,17 @@ pub fn place_ring_fused(
 
 // ---------- Hover & Drag-Grow Planners ----------
 
+/// Proximity vertex-snapping / 1,3-fusion merge threshold factor (`0.3 * bond_length`).
+pub const PROXIMITY_MERGE_FACTOR: f64 = 0.3;
+
+/// Pure geometry payload for one of the built-in multi-ring templates.
+#[derive(Debug, Clone, Copy)]
+pub struct RingTemplateGeometry<'a> {
+    pub name: &'a str,
+    pub atoms: &'a [(&'a str, f64, f64)],
+    pub bonds: &'a [(u16, u16, u8)],
+}
+
 /// Active canvas drawing tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -566,6 +577,7 @@ pub enum DrawingTool {
     RacemicBond,
     Ring { sides: u8, aromatic: bool },
     Element(String),
+    Template(String),
 }
 
 impl DrawingTool {
@@ -641,6 +653,8 @@ pub struct HoverPlan {
     pub target_bond_id: Option<BondId>,
     pub segments: Vec<[f64; 4]>,
     pub new_atoms: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_atom_elements: Vec<String>,
     pub new_bonds: Vec<PlannedBond>,
     pub set_element: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -663,6 +677,7 @@ impl HoverPlan {
             target_bond_id: None,
             segments: Vec::new(),
             new_atoms: Vec::new(),
+            new_atom_elements: Vec::new(),
             new_bonds: Vec::new(),
             set_element: None,
             cycle_preview: None,
@@ -767,6 +782,192 @@ struct RingPlanSpec<'a> {
     shared_or_adjacent_multiple: bool,
 }
 
+fn existing_bond_order_sum(scene: &SceneSnapshot, aid: AtomId) -> i32 {
+    scene
+        .bonds
+        .iter()
+        .filter(|b| b.a == aid || b.b == aid)
+        .map(|b| b.order.as_i32())
+        .sum()
+}
+
+fn planned_order_sum_for(bonds: &[PlannedBond], ep: PlannedEndpoint) -> i32 {
+    bonds
+        .iter()
+        .filter(|b| b.a == ep || b.b == ep)
+        .map(|b| b.order.as_i32())
+        .sum()
+}
+
+fn snap_and_remap_hover_plan(scene: &SceneSnapshot, plan: &mut HoverPlan, bond_length: f64) {
+    if plan.new_atoms.is_empty() || plan.new_bonds.is_empty() {
+        return;
+    }
+    let merger_dist = PROXIMITY_MERGE_FACTOR * bond_length.max(12.0);
+    let mut used_existing: HashSet<AtomId> = HashSet::new();
+    if let Some(tid) = plan.target_atom_id {
+        used_existing.insert(tid);
+    }
+    for pb in &plan.new_bonds {
+        if let PlannedEndpoint::Existing(id) = pb.a {
+            used_existing.insert(id);
+        }
+        if let PlannedEndpoint::Existing(id) = pb.b {
+            used_existing.insert(id);
+        }
+    }
+
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let has_elements = plan.new_atom_elements.len() == plan.new_atoms.len();
+    let mut kept_atoms: Vec<Point> = Vec::with_capacity(plan.new_atoms.len());
+    let mut kept_elements: Vec<String> = if has_elements {
+        Vec::with_capacity(plan.new_atoms.len())
+    } else {
+        Vec::new()
+    };
+    let mut remap: Vec<PlannedEndpoint> = Vec::with_capacity(plan.new_atoms.len());
+    let mut snapped_any = false;
+
+    for (idx, &pt) in plan.new_atoms.iter().enumerate() {
+        let mut best: Option<(AtomId, f64)> = None;
+        for atom in &scene.atoms {
+            if used_existing.contains(&atom.id) {
+                continue;
+            }
+            let d = (atom.x - pt.x).hypot(atom.y - pt.y);
+            if d < merger_dist && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((atom.id, d));
+            }
+        }
+        if let Some((aid, _)) = best {
+            used_existing.insert(aid);
+            remap.push(PlannedEndpoint::Existing(aid));
+            snapped_any = true;
+        } else {
+            let next_idx = kept_atoms.len();
+            kept_atoms.push(pt);
+            if has_elements {
+                kept_elements.push(plan.new_atom_elements[idx].clone());
+            }
+            remap.push(PlannedEndpoint::New(next_idx));
+        }
+    }
+
+    if !snapped_any {
+        return;
+    }
+
+    let resolve_ep = |ep: PlannedEndpoint| -> PlannedEndpoint {
+        match ep {
+            PlannedEndpoint::Existing(id) => PlannedEndpoint::Existing(id),
+            PlannedEndpoint::New(i) => remap.get(i).copied().unwrap_or(PlannedEndpoint::New(i)),
+        }
+    };
+    let ep_pos = |ep: PlannedEndpoint| -> Option<Point> {
+        match ep {
+            PlannedEndpoint::Existing(id) => by_id.get(&id).map(|a| a.pos()),
+            PlannedEndpoint::New(i) => kept_atoms.get(i).copied(),
+        }
+    };
+    let is_existing_carbon = |ep: PlannedEndpoint| -> Option<AtomId> {
+        if let PlannedEndpoint::Existing(id) = ep {
+            if by_id.get(&id).is_some_and(|a| a.element == "C") {
+                return Some(id);
+            }
+        }
+        None
+    };
+
+    let original_had_double = plan
+        .new_bonds
+        .iter()
+        .any(|pb| pb.order == BondOrder::Double);
+    let mut kept_bonds: Vec<PlannedBond> = Vec::with_capacity(plan.new_bonds.len());
+    let mut kept_segments: Vec<[f64; 4]> = Vec::with_capacity(plan.new_bonds.len());
+    let mut any_downgraded = false;
+
+    for pb in &plan.new_bonds {
+        let a = resolve_ep(pb.a);
+        let b = resolve_ep(pb.b);
+        if a == b {
+            continue;
+        }
+        if let (PlannedEndpoint::Existing(id_a), PlannedEndpoint::Existing(id_b)) = (a, b) {
+            if has_bond_between(scene, id_a, id_b) {
+                continue;
+            }
+        }
+        if kept_bonds
+            .iter()
+            .any(|kb| (kb.a == a && kb.b == b) || (kb.a == b && kb.b == a))
+        {
+            continue;
+        }
+        let mut order = pb.order;
+        if order == BondOrder::Double {
+            let a_over = is_existing_carbon(a).is_some_and(|eid| {
+                existing_bond_order_sum(scene, eid) + planned_order_sum_for(&kept_bonds, a) + 2 > 4
+            });
+            let b_over = is_existing_carbon(b).is_some_and(|eid| {
+                existing_bond_order_sum(scene, eid) + planned_order_sum_for(&kept_bonds, b) + 2 > 4
+            });
+            if a_over || b_over {
+                order = BondOrder::Single;
+                any_downgraded = true;
+            }
+        }
+        let (Some(pa), Some(pb_pos)) = (ep_pos(a), ep_pos(b)) else {
+            continue;
+        };
+        kept_segments.push([pa.x, pa.y, pb_pos.x, pb_pos.y]);
+        kept_bonds.push(PlannedBond {
+            a,
+            b,
+            order,
+            stereo: pb.stereo,
+        });
+    }
+
+    // Do not erase a 1-bond extension if snapping onto an already-bonded neighbor dropped its sole bond.
+    if kept_bonds.is_empty() && plan.mode == HoverMode::Extend && plan.new_bonds.len() == 1 {
+        return;
+    }
+
+    if any_downgraded && original_had_double && plan.kind == HoverKind::Ring {
+        for idx in 0..kept_bonds.len() {
+            if kept_bonds[idx].order != BondOrder::Single {
+                continue;
+            }
+            let (PlannedEndpoint::New(u), PlannedEndpoint::New(v)) =
+                (kept_bonds[idx].a, kept_bonds[idx].b)
+            else {
+                continue;
+            };
+            let u_c = kept_elements.get(u).is_none_or(|e| e == "C");
+            let v_c = kept_elements.get(v).is_none_or(|e| e == "C");
+            if !u_c || !v_c {
+                continue;
+            }
+            let u_has_mult = kept_bonds.iter().any(|kb| {
+                (kb.a == PlannedEndpoint::New(u) || kb.b == PlannedEndpoint::New(u))
+                    && kb.order != BondOrder::Single
+            });
+            let v_has_mult = kept_bonds.iter().any(|kb| {
+                (kb.a == PlannedEndpoint::New(v) || kb.b == PlannedEndpoint::New(v))
+                    && kb.order != BondOrder::Single
+            });
+            if !u_has_mult && !v_has_mult {
+                kept_bonds[idx].order = BondOrder::Double;
+            }
+        }
+    }
+
+    plan.new_atoms = kept_atoms;
+    plan.new_atom_elements = kept_elements;
+    plan.new_bonds = kept_bonds;
+    plan.segments = kept_segments;
+}
+
 fn ring_plan_from_points(spec: RingPlanSpec<'_>) -> HoverPlan {
     let mut segments = Vec::new();
     let mut new_bonds = Vec::new();
@@ -807,6 +1008,7 @@ fn ring_plan_from_points(spec: RingPlanSpec<'_>) -> HoverPlan {
         target_bond_id: spec.target_bond_id,
         segments,
         new_atoms: spec.new_atoms,
+        new_atom_elements: Vec::new(),
         new_bonds,
         set_element: None,
         cycle_preview: None,
@@ -823,6 +1025,51 @@ pub fn plan_hover(
     bond_length: f64,
 ) -> HoverPlan {
     plan_hover_with_cycle_state(scene, tool, wx, wy, bond_length, None)
+}
+
+fn fused_target_cursor(
+    scene: &SceneSnapshot,
+    bond: &BondEdge,
+    a1: Point,
+    a2: Point,
+    wx: f64,
+    wy: f64,
+) -> (f64, f64) {
+    let mid_x = 0.5 * (a1.x + a2.x);
+    let mid_y = 0.5 * (a1.y + a2.y);
+    if dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y) > 2.5 {
+        return (wx, wy);
+    }
+    if let Some(ring_cen) = shortest_cycle_centroid(scene, bond.a, bond.b) {
+        return (2.0 * mid_x - ring_cen.x, 2.0 * mid_y - ring_cen.y);
+    }
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut cnt = 0usize;
+    for eb in &scene.bonds {
+        if eb.id == bond.id {
+            continue;
+        }
+        if eb.a == bond.a || eb.a == bond.b {
+            if let Some(other) = by_id.get(&eb.b) {
+                sx += other.x;
+                sy += other.y;
+                cnt += 1;
+            }
+        } else if eb.b == bond.a || eb.b == bond.b {
+            if let Some(other) = by_id.get(&eb.a) {
+                sx += other.x;
+                sy += other.y;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt > 0 {
+        (2.0 * mid_x - sx / cnt as f64, 2.0 * mid_y - sy / cnt as f64)
+    } else {
+        (wx, wy)
+    }
 }
 
 /// Plan the hover preview (and exact click result) at world coordinates `(wx, wy)`
@@ -854,7 +1101,7 @@ pub fn plan_hover_with_cycle_state(
             let mut endpoints = Vec::with_capacity(sides_usize);
             endpoints.push(PlannedEndpoint::Existing(a.id));
             endpoints.extend((0..pts.len()).map(PlannedEndpoint::New));
-            return ring_plan_from_points(RingPlanSpec {
+            let mut plan = ring_plan_from_points(RingPlanSpec {
                 mode: HoverMode::Spiro,
                 target_atom_id: Some(a.id),
                 target_bond_id: None,
@@ -865,12 +1112,15 @@ pub fn plan_hover_with_cycle_state(
                 fused: false,
                 shared_or_adjacent_multiple: false,
             });
+            snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+            return plan;
         }
         if let Some(b) = bond {
             let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
             if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+                let (cx, cy) = fused_target_cursor(scene, b, a1.pos(), a2.pos(), wx, wy);
                 let pts =
-                    fused_polygon_points(a1.pos(), a2.pos(), sides_usize, wx, wy, bond_length);
+                    fused_polygon_points(a1.pos(), a2.pos(), sides_usize, cx, cy, bond_length);
                 let mut all_pts = Vec::with_capacity(sides_usize);
                 all_pts.push(a1.pos());
                 all_pts.push(a2.pos());
@@ -882,7 +1132,7 @@ pub fn plan_hover_with_cycle_state(
                 let mult = b.order != BondOrder::Single
                     || has_multiple_bond(scene, b.a)
                     || has_multiple_bond(scene, b.b);
-                return ring_plan_from_points(RingPlanSpec {
+                let mut plan = ring_plan_from_points(RingPlanSpec {
                     mode: HoverMode::Fused,
                     target_atom_id: None,
                     target_bond_id: Some(b.id),
@@ -893,6 +1143,8 @@ pub fn plan_hover_with_cycle_state(
                     fused: true,
                     shared_or_adjacent_multiple: mult,
                 });
+                snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+                return plan;
             }
         }
         let pts = regular_polygon_blank(wx, wy, sides_usize, bond_length);
@@ -914,13 +1166,14 @@ pub fn plan_hover_with_cycle_state(
         if let Some(a) = atom {
             let ang = optimal_extension_angle(scene, a.id);
             let next = Point::new(a.x + bond_length * ang.cos(), a.y + bond_length * ang.sin());
-            return HoverPlan {
+            let mut plan = HoverPlan {
                 kind: HoverKind::Bond,
                 mode: HoverMode::Extend,
                 target_atom_id: Some(a.id),
                 target_bond_id: None,
                 segments: vec![[a.x, a.y, next.x, next.y]],
                 new_atoms: vec![next],
+                new_atom_elements: Vec::new(),
                 new_bonds: vec![PlannedBond {
                     a: PlannedEndpoint::Existing(a.id),
                     b: PlannedEndpoint::New(0),
@@ -930,6 +1183,8 @@ pub fn plan_hover_with_cycle_state(
                 set_element: None,
                 cycle_preview: None,
             };
+            snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+            return plan;
         }
         if let Some(b) = bond {
             let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
@@ -943,6 +1198,7 @@ pub fn plan_hover_with_cycle_state(
                     target_bond_id: Some(b.id),
                     segments: vec![[a1.x, a1.y, a2.x, a2.y]],
                     new_atoms: Vec::new(),
+                    new_atom_elements: Vec::new(),
                     new_bonds: Vec::new(),
                     set_element: None,
                     cycle_preview: Some((next_order, next_stereo, next_double_orient)),
@@ -959,6 +1215,7 @@ pub fn plan_hover_with_cycle_state(
             target_bond_id: None,
             segments: vec![[p1.x, p1.y, p2.x, p2.y]],
             new_atoms: vec![p1, p2],
+            new_atom_elements: Vec::new(),
             new_bonds: vec![PlannedBond {
                 a: PlannedEndpoint::New(0),
                 b: PlannedEndpoint::New(1),
@@ -982,11 +1239,7 @@ pub fn plan_hover_with_cycle_state(
             },
             target_atom_id: atom.map(|a| a.id),
             target_bond_id: bond.map(|b| b.id),
-            segments: Vec::new(),
-            new_atoms: Vec::new(),
-            new_bonds: Vec::new(),
-            set_element: None,
-            cycle_preview: None,
+            ..HoverPlan::empty()
         },
         DrawingTool::Element(el) => {
             if let Some(a) = atom {
@@ -994,49 +1247,28 @@ pub fn plan_hover_with_cycle_state(
                     kind: HoverKind::Atom,
                     mode: HoverMode::SetElement,
                     target_atom_id: Some(a.id),
-                    target_bond_id: None,
-                    segments: Vec::new(),
-                    new_atoms: Vec::new(),
-                    new_bonds: Vec::new(),
                     set_element: Some(el.clone()),
-                    cycle_preview: None,
+                    ..HoverPlan::empty()
                 }
             } else if bond.is_none() && el != "C" {
                 HoverPlan {
                     kind: HoverKind::Atom,
                     mode: HoverMode::Blank,
-                    target_atom_id: None,
-                    target_bond_id: None,
-                    segments: Vec::new(),
                     new_atoms: vec![Point::new(wx, wy)],
-                    new_bonds: Vec::new(),
                     set_element: Some(el.clone()),
-                    cycle_preview: None,
+                    ..HoverPlan::empty()
                 }
             } else {
                 HoverPlan {
-                    kind: HoverKind::None,
-                    mode: HoverMode::None,
-                    target_atom_id: None,
-                    target_bond_id: None,
-                    segments: Vec::new(),
-                    new_atoms: Vec::new(),
-                    new_bonds: Vec::new(),
                     set_element: Some(el.clone()),
-                    cycle_preview: None,
+                    ..HoverPlan::empty()
                 }
             }
         }
         _ => HoverPlan {
-            kind: HoverKind::None,
-            mode: HoverMode::None,
             target_atom_id: atom.map(|a| a.id),
             target_bond_id: bond.map(|b| b.id),
-            segments: Vec::new(),
-            new_atoms: Vec::new(),
-            new_bonds: Vec::new(),
-            set_element: None,
-            cycle_preview: None,
+            ..HoverPlan::empty()
         },
     }
 }
@@ -1157,6 +1389,35 @@ pub fn plan_drag_grow_bond(
     wy: f64,
     bond_length: f64,
 ) -> HoverPlan {
+    plan_drag_grow_bond_with_options(
+        scene,
+        tool,
+        start_x,
+        start_y,
+        anchor_atom_id,
+        wx,
+        wy,
+        bond_length,
+        false,
+        true,
+    )
+}
+
+/// Plan a drag-grow chain with optional free-form first-shell rotation (`dist <= 1.35 * bond_length`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_bond_with_options(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    free_first_shell: bool,
+    snap_first_shell: bool,
+) -> HoverPlan {
     let (order, stereo) = tool
         .bond_spec()
         .unwrap_or((BondOrder::Single, BondStereo::None));
@@ -1168,7 +1429,12 @@ pub fn plan_drag_grow_bond(
     let axis = dy.atan2(dx);
     let snapped_axis = (axis / (PI / 6.0)).round() * (PI / 6.0);
     let step_len = bond_length * (PI / 6.0).cos();
-    let count = if dist <= bond_length * 1.45 {
+    let shell_cutoff = if free_first_shell {
+        bond_length * 1.35
+    } else {
+        bond_length * 1.45
+    };
+    let count = if dist <= shell_cutoff {
         1usize
     } else {
         ((dist / step_len).round() as usize).clamp(2, 24)
@@ -1203,7 +1469,15 @@ pub fn plan_drag_grow_bond(
             })
             .collect();
 
-        let mut cur_angle = chain_start_angle(&neighbors, origin, axis, snapped_axis, count);
+        let mut cur_angle = if free_first_shell && count == 1 {
+            if snap_first_shell {
+                snapped_axis
+            } else {
+                axis
+            }
+        } else {
+            chain_start_angle(&neighbors, origin, axis, snapped_axis, count)
+        };
         for i in 0..count {
             if i > 0 {
                 let base = cur_angle + PI;
@@ -1251,7 +1525,11 @@ pub fn plan_drag_grow_bond(
     } else {
         for i in 0..count {
             let ang = if count == 1 {
-                snapped_axis
+                if free_first_shell && !snap_first_shell {
+                    axis
+                } else {
+                    snapped_axis
+                }
             } else {
                 axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
             };
@@ -1273,7 +1551,7 @@ pub fn plan_drag_grow_bond(
         }
     }
 
-    HoverPlan {
+    let mut plan = HoverPlan {
         kind: HoverKind::Bond,
         mode: if anchor.is_some() {
             HoverMode::Extend
@@ -1284,10 +1562,15 @@ pub fn plan_drag_grow_bond(
         target_bond_id: None,
         segments,
         new_atoms,
+        new_atom_elements: Vec::new(),
         new_bonds,
         set_element: None,
         cycle_preview: None,
+    };
+    if anchor.is_some() || count > 1 {
+        snap_and_remap_hover_plan(scene, &mut plan, bond_length);
     }
+    plan
 }
 
 /// Return `true` if open line segments `(p1, p2)` and `(q1, q2)` properly cross in their interiors.
@@ -1332,17 +1615,14 @@ pub fn plan_bridge_vertex_to_vertex(
         kind: HoverKind::Bond,
         mode: HoverMode::Bridge,
         target_atom_id: Some(dst_atom_id),
-        target_bond_id: None,
         segments: vec![[src.x, src.y, dst.x, dst.y]],
-        new_atoms: Vec::new(),
         new_bonds: vec![PlannedBond {
             a: PlannedEndpoint::Existing(src_atom_id),
             b: PlannedEndpoint::Existing(dst_atom_id),
             order,
             stereo,
         }],
-        set_element: None,
-        cycle_preview: None,
+        ..HoverPlan::empty()
     })
 }
 
@@ -1381,13 +1661,10 @@ pub fn plan_bridge_vertex_to_edge(
     Some(HoverPlan {
         kind: HoverKind::Ring,
         mode: HoverMode::Bridge,
-        target_atom_id: None,
         target_bond_id: Some(bond_id),
         segments,
-        new_atoms: Vec::new(),
         new_bonds,
-        set_element: None,
-        cycle_preview: None,
+        ..HoverPlan::empty()
     })
 }
 
@@ -1470,13 +1747,10 @@ pub fn plan_bridge_edge_to_edge(
     Some(HoverPlan {
         kind: HoverKind::Ring,
         mode: HoverMode::Bridge,
-        target_atom_id: None,
         target_bond_id: Some(dst_bond_id),
         segments,
-        new_atoms: Vec::new(),
         new_bonds,
-        set_element: None,
-        cycle_preview: None,
+        ..HoverPlan::empty()
     })
 }
 
@@ -1495,21 +1769,56 @@ pub fn plan_drag_grow_ring(
     wy: f64,
     bond_length: f64,
 ) -> HoverPlan {
+    plan_drag_grow_ring_with_snap(
+        scene,
+        sides,
+        aromatic,
+        start_x,
+        start_y,
+        anchor_atom_id,
+        anchor_bond_id,
+        wx,
+        wy,
+        bond_length,
+        true,
+    )
+}
+
+/// Plan a drag-grow ring rotation / side flip with explicit angle-snap toggle (`snap = true` snaps to 15°).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_ring_with_snap(
+    scene: &SceneSnapshot,
+    sides: u8,
+    aromatic: bool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    anchor_bond_id: Option<BondId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    snap: bool,
+) -> HoverPlan {
     let sides_usize = usize::from(sides.clamp(3, 8));
     let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
 
     if let Some(aid) = anchor_atom_id {
         if let Some(&anchor) = by_id.get(&aid) {
             let raw_ang = (wy - anchor.y).atan2(wx - anchor.x);
-            let snapped = (raw_ang / (PI / 6.0)).round() * (PI / 6.0);
-            let pts = spiro_polygon_points(anchor.pos(), sides_usize, snapped, bond_length);
+            let dir = if snap {
+                (raw_ang / (PI / 12.0)).round() * (PI / 12.0)
+            } else {
+                raw_ang
+            };
+            let pts = spiro_polygon_points(anchor.pos(), sides_usize, dir, bond_length);
             let mut all_pts = Vec::with_capacity(sides_usize);
             all_pts.push(anchor.pos());
             all_pts.extend_from_slice(&pts);
             let mut endpoints = Vec::with_capacity(sides_usize);
             endpoints.push(PlannedEndpoint::Existing(anchor.id));
             endpoints.extend((0..pts.len()).map(PlannedEndpoint::New));
-            return ring_plan_from_points(RingPlanSpec {
+            let mut plan = ring_plan_from_points(RingPlanSpec {
                 mode: HoverMode::Spiro,
                 target_atom_id: Some(anchor.id),
                 target_bond_id: None,
@@ -1520,14 +1829,17 @@ pub fn plan_drag_grow_ring(
                 fused: false,
                 shared_or_adjacent_multiple: false,
             });
+            snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+            return plan;
         }
     }
 
     if let Some(bid) = anchor_bond_id {
         if let Some(bond) = scene.bonds.iter().find(|b| b.id == bid) {
             if let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) {
+                let (cx, cy) = fused_target_cursor(scene, bond, a1.pos(), a2.pos(), wx, wy);
                 let pts =
-                    fused_polygon_points(a1.pos(), a2.pos(), sides_usize, wx, wy, bond_length);
+                    fused_polygon_points(a1.pos(), a2.pos(), sides_usize, cx, cy, bond_length);
                 let mut all_pts = Vec::with_capacity(sides_usize);
                 all_pts.push(a1.pos());
                 all_pts.push(a2.pos());
@@ -1539,7 +1851,7 @@ pub fn plan_drag_grow_ring(
                 let mult = bond.order != BondOrder::Single
                     || has_multiple_bond(scene, bond.a)
                     || has_multiple_bond(scene, bond.b);
-                return ring_plan_from_points(RingPlanSpec {
+                let mut plan = ring_plan_from_points(RingPlanSpec {
                     mode: HoverMode::Fused,
                     target_atom_id: None,
                     target_bond_id: Some(bond.id),
@@ -1550,11 +1862,18 @@ pub fn plan_drag_grow_ring(
                     fused: true,
                     shared_or_adjacent_multiple: mult,
                 });
+                snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+                return plan;
             }
         }
     }
 
-    let base_ang = ((wy - start_y).atan2(wx - start_x) / (PI / 6.0)).round() * (PI / 6.0);
+    let raw_base = (wy - start_y).atan2(wx - start_x);
+    let base_ang = if snap {
+        (raw_base / (PI / 6.0)).round() * (PI / 6.0)
+    } else {
+        raw_base
+    };
     let r = bond_length / (2.0 * (PI / sides_usize as f64).sin());
     let pts: Vec<Point> = (0..sides_usize)
         .map(|i| {
@@ -1574,6 +1893,426 @@ pub fn plan_drag_grow_ring(
         fused: false,
         shared_or_adjacent_multiple: false,
     })
+}
+
+fn template_degrees_and_centroid(tpl: &RingTemplateGeometry<'_>) -> (Vec<usize>, Point) {
+    let n = tpl.atoms.len().max(1);
+    let mut deg = vec![0usize; tpl.atoms.len()];
+    for &(ia, ib, _) in tpl.bonds {
+        if let Some(d) = deg.get_mut(usize::from(ia)) {
+            *d += 1;
+        }
+        if let Some(d) = deg.get_mut(usize::from(ib)) {
+            *d += 1;
+        }
+    }
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    for &(_, rx, ry) in tpl.atoms {
+        sx += rx;
+        sy += ry;
+    }
+    (deg, Point::new(sx / n as f64, sy / n as f64))
+}
+
+fn template_spiro_anchor(tpl: &RingTemplateGeometry<'_>) -> (usize, f64) {
+    let (deg, center) = template_degrees_and_centroid(tpl);
+    let anchor_idx = (0..tpl.atoms.len())
+        .max_by(|&i, &j| {
+            let ci = i32::from(tpl.atoms[i].0 == "C");
+            let cj = i32::from(tpl.atoms[j].0 == "C");
+            let di = deg[i];
+            let dj = deg[j];
+            let ri = (tpl.atoms[i].1 - center.x).hypot(tpl.atoms[i].2 - center.y);
+            let rj = (tpl.atoms[j].1 - center.x).hypot(tpl.atoms[j].2 - center.y);
+            ci.cmp(&cj)
+                .then_with(|| dj.cmp(&di))
+                .then_with(|| ri.total_cmp(&rj))
+        })
+        .unwrap_or(0);
+    let ap = Point::new(tpl.atoms[anchor_idx].1, tpl.atoms[anchor_idx].2);
+    let mut nb_x = 0.0;
+    let mut nb_y = 0.0;
+    let mut nb_cnt = 0usize;
+    for &(ia, ib, _) in tpl.bonds {
+        let (iu, iv) = (usize::from(ia), usize::from(ib));
+        if iu == anchor_idx && iv < tpl.atoms.len() {
+            nb_x += tpl.atoms[iv].1;
+            nb_y += tpl.atoms[iv].2;
+            nb_cnt += 1;
+        } else if iv == anchor_idx && iu < tpl.atoms.len() {
+            nb_x += tpl.atoms[iu].1;
+            nb_y += tpl.atoms[iu].2;
+            nb_cnt += 1;
+        }
+    }
+    let inward_dir = if nb_cnt > 0 {
+        let mx = nb_x / nb_cnt as f64 - ap.x;
+        let my = nb_y / nb_cnt as f64 - ap.y;
+        if mx.hypot(my) > 1e-6 {
+            my.atan2(mx)
+        } else {
+            (center.y - ap.y).atan2(center.x - ap.x)
+        }
+    } else {
+        (center.y - ap.y).atan2(center.x - ap.x)
+    };
+    (anchor_idx, inward_dir)
+}
+
+fn template_fuse_edge(tpl: &RingTemplateGeometry<'_>) -> Option<(usize, usize, usize)> {
+    let (deg, center) = template_degrees_and_centroid(tpl);
+    tpl.bonds
+        .iter()
+        .enumerate()
+        .filter(|(_, &(ia, ib, _))| {
+            usize::from(ia) < tpl.atoms.len() && usize::from(ib) < tpl.atoms.len()
+        })
+        .max_by(|(_, &(a1, b1, o1)), (_, &(a2, b2, o2))| {
+            let (u1, v1) = (usize::from(a1), usize::from(b1));
+            let (u2, v2) = (usize::from(a2), usize::from(b2));
+            let cc1 = i32::from(tpl.atoms[u1].0 == "C" && tpl.atoms[v1].0 == "C");
+            let cc2 = i32::from(tpl.atoms[u2].0 == "C" && tpl.atoms[v2].0 == "C");
+            let periph1 = i32::from(deg[u1] <= 2 && deg[v1] <= 2);
+            let periph2 = i32::from(deg[u2] <= 2 && deg[v2] <= 2);
+            let s1 = i32::from(o1 == 1);
+            let s2 = i32::from(o2 == 1);
+            let dsum1 = deg[u1] + deg[v1];
+            let dsum2 = deg[u2] + deg[v2];
+            let r1 = (0.5 * (tpl.atoms[u1].1 + tpl.atoms[v1].1) - center.x)
+                .hypot(0.5 * (tpl.atoms[u1].2 + tpl.atoms[v1].2) - center.y);
+            let r2 = (0.5 * (tpl.atoms[u2].1 + tpl.atoms[v2].1) - center.x)
+                .hypot(0.5 * (tpl.atoms[u2].2 + tpl.atoms[v2].2) - center.y);
+            periph1
+                .cmp(&periph2)
+                .then_with(|| cc1.cmp(&cc2))
+                .then_with(|| s1.cmp(&s2))
+                .then_with(|| dsum2.cmp(&dsum1))
+                .then_with(|| r1.total_cmp(&r2))
+        })
+        .map(|(idx, &(ia, ib, _))| (idx, usize::from(ia), usize::from(ib)))
+}
+
+fn template_order(raw: u8) -> BondOrder {
+    match raw {
+        2 => BondOrder::Double,
+        3 => BondOrder::Triple,
+        _ => BondOrder::Single,
+    }
+}
+
+fn plan_template_blank_with_angle(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    cx: f64,
+    cy: f64,
+    angle: f64,
+    bond_length: f64,
+) -> HoverPlan {
+    if tpl.atoms.is_empty() {
+        return HoverPlan::empty();
+    }
+    let (cos_a, sin_a) = (angle.cos(), angle.sin());
+    let mut new_atoms = Vec::with_capacity(tpl.atoms.len());
+    let mut new_atom_elements = Vec::with_capacity(tpl.atoms.len());
+    for &(el, rx, ry) in tpl.atoms {
+        let tx = (rx * cos_a - ry * sin_a) * bond_length;
+        let ty = (rx * sin_a + ry * cos_a) * bond_length;
+        new_atoms.push(Point::new(cx + tx, cy + ty));
+        new_atom_elements.push(el.to_owned());
+    }
+    let mut segments = Vec::with_capacity(tpl.bonds.len());
+    let mut new_bonds = Vec::with_capacity(tpl.bonds.len());
+    for &(ia, ib, ord_raw) in tpl.bonds {
+        let (u, v) = (usize::from(ia), usize::from(ib));
+        if u >= new_atoms.len() || v >= new_atoms.len() || u == v {
+            continue;
+        }
+        segments.push([
+            new_atoms[u].x,
+            new_atoms[u].y,
+            new_atoms[v].x,
+            new_atoms[v].y,
+        ]);
+        new_bonds.push(PlannedBond {
+            a: PlannedEndpoint::New(u),
+            b: PlannedEndpoint::New(v),
+            order: template_order(ord_raw),
+            stereo: BondStereo::None,
+        });
+    }
+    let mut plan = HoverPlan {
+        kind: HoverKind::Ring,
+        mode: HoverMode::Blank,
+        segments,
+        new_atoms,
+        new_atom_elements,
+        new_bonds,
+        ..HoverPlan::empty()
+    };
+    snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+    plan
+}
+
+fn plan_template_spiro(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    anchor: &AtomNode,
+    target_dir: f64,
+    bond_length: f64,
+) -> HoverPlan {
+    if tpl.atoms.is_empty() {
+        return HoverPlan::empty();
+    }
+    let (anchor_idx, inward_dir) = template_spiro_anchor(tpl);
+    let rot = target_dir - inward_dir;
+    let (cos_r, sin_r) = (rot.cos(), rot.sin());
+    let ap = Point::new(tpl.atoms[anchor_idx].1, tpl.atoms[anchor_idx].2);
+
+    let mut all_pts = Vec::with_capacity(tpl.atoms.len());
+    let mut endpoints = Vec::with_capacity(tpl.atoms.len());
+    let mut new_atoms = Vec::with_capacity(tpl.atoms.len().saturating_sub(1));
+    let mut new_atom_elements = Vec::with_capacity(tpl.atoms.len().saturating_sub(1));
+    for (idx, &(el, rx, ry)) in tpl.atoms.iter().enumerate() {
+        if idx == anchor_idx {
+            all_pts.push(anchor.pos());
+            endpoints.push(PlannedEndpoint::Existing(anchor.id));
+        } else {
+            let dx = (rx - ap.x) * bond_length;
+            let dy = (ry - ap.y) * bond_length;
+            let pt = Point::new(
+                anchor.x + dx * cos_r - dy * sin_r,
+                anchor.y + dx * sin_r + dy * cos_r,
+            );
+            all_pts.push(pt);
+            endpoints.push(PlannedEndpoint::New(new_atoms.len()));
+            new_atoms.push(pt);
+            new_atom_elements.push(el.to_owned());
+        }
+    }
+
+    let mut segments = Vec::with_capacity(tpl.bonds.len());
+    let mut new_bonds = Vec::with_capacity(tpl.bonds.len());
+    for &(ia, ib, ord_raw) in tpl.bonds {
+        let (u, v) = (usize::from(ia), usize::from(ib));
+        if u >= all_pts.len() || v >= all_pts.len() || u == v {
+            continue;
+        }
+        segments.push([all_pts[u].x, all_pts[u].y, all_pts[v].x, all_pts[v].y]);
+        new_bonds.push(PlannedBond {
+            a: endpoints[u],
+            b: endpoints[v],
+            order: template_order(ord_raw),
+            stereo: BondStereo::None,
+        });
+    }
+    let mut plan = HoverPlan {
+        kind: HoverKind::Ring,
+        mode: HoverMode::Spiro,
+        target_atom_id: Some(anchor.id),
+        segments,
+        new_atoms,
+        new_atom_elements,
+        new_bonds,
+        ..HoverPlan::empty()
+    };
+    snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+    plan
+}
+
+fn plan_template_fused(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    bond: &BondEdge,
+    a1: &AtomNode,
+    a2: &AtomNode,
+    cursor: Point,
+    bond_length: f64,
+) -> HoverPlan {
+    let Some((shared_bond_idx, u_idx, v_idx)) = template_fuse_edge(tpl) else {
+        return plan_template_blank_with_angle(scene, tpl, cursor.x, cursor.y, 0.0, bond_length);
+    };
+    let pu = Point::new(tpl.atoms[u_idx].1, tpl.atoms[u_idx].2);
+    let pv = Point::new(tpl.atoms[v_idx].1, tpl.atoms[v_idx].2);
+    let tpl_vec = Point::new(pv.x - pu.x, pv.y - pu.y);
+    let tpl_len = tpl_vec.x.hypot(tpl_vec.y).max(1e-6);
+    let edge_vec = Point::new(a2.x - a1.x, a2.y - a1.y);
+    let edge_len = edge_vec.x.hypot(edge_vec.y).max(1e-6);
+    let scale = edge_len / tpl_len;
+    let (_, tpl_centroid) = template_degrees_and_centroid(tpl);
+
+    let transform = |swap: bool| -> (Vec<Point>, Point) {
+        let (src_a, src_b, dst_a, dst_b) = if swap {
+            (pv, pu, a1.pos(), a2.pos())
+        } else {
+            (pu, pv, a1.pos(), a2.pos())
+        };
+        let sa = (src_b.y - src_a.y).atan2(src_b.x - src_a.x);
+        let da = (dst_b.y - dst_a.y).atan2(dst_b.x - dst_a.x);
+        let rot = da - sa;
+        let (cr, sr) = (rot.cos(), rot.sin());
+        let map_pt = |rx: f64, ry: f64| -> Point {
+            let dx = (rx - src_a.x) * scale;
+            let dy = (ry - src_a.y) * scale;
+            Point::new(dst_a.x + dx * cr - dy * sr, dst_a.y + dx * sr + dy * cr)
+        };
+        let pts = tpl
+            .atoms
+            .iter()
+            .map(|&(_, rx, ry)| map_pt(rx, ry))
+            .collect();
+        let cen = map_pt(tpl_centroid.x, tpl_centroid.y);
+        (pts, cen)
+    };
+
+    let (pts_a, cen_a) = transform(false);
+    let (pts_b, cen_b) = transform(true);
+    let mid = Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y));
+    let (tx, ty) = fused_target_cursor(scene, bond, a1.pos(), a2.pos(), cursor.x, cursor.y);
+    let dot_a = (cen_a.x - mid.x) * (tx - mid.x) + (cen_a.y - mid.y) * (ty - mid.y);
+    let dot_b = (cen_b.x - mid.x) * (tx - mid.x) + (cen_b.y - mid.y) * (ty - mid.y);
+    let choose_swap = dot_b > dot_a;
+
+    let (all_pts, map_a1_idx, map_a2_idx) = if choose_swap {
+        (pts_b, v_idx, u_idx)
+    } else {
+        (pts_a, u_idx, v_idx)
+    };
+
+    let mut endpoints = Vec::with_capacity(tpl.atoms.len());
+    let mut new_atoms = Vec::with_capacity(tpl.atoms.len().saturating_sub(2));
+    let mut new_atom_elements = Vec::with_capacity(tpl.atoms.len().saturating_sub(2));
+    for (idx, &(el, _, _)) in tpl.atoms.iter().enumerate() {
+        if idx == map_a1_idx {
+            endpoints.push(PlannedEndpoint::Existing(a1.id));
+        } else if idx == map_a2_idx {
+            endpoints.push(PlannedEndpoint::Existing(a2.id));
+        } else {
+            endpoints.push(PlannedEndpoint::New(new_atoms.len()));
+            new_atoms.push(all_pts[idx]);
+            new_atom_elements.push(el.to_owned());
+        }
+    }
+
+    let a1_mult = has_multiple_bond(scene, a1.id);
+    let a2_mult = has_multiple_bond(scene, a2.id);
+    let mut segments = Vec::with_capacity(tpl.bonds.len().saturating_sub(1));
+    let mut new_bonds = Vec::with_capacity(tpl.bonds.len().saturating_sub(1));
+    for (b_idx, &(ia, ib, ord_raw)) in tpl.bonds.iter().enumerate() {
+        if b_idx == shared_bond_idx {
+            continue;
+        }
+        let (u, v) = (usize::from(ia), usize::from(ib));
+        if u >= all_pts.len() || v >= all_pts.len() || u == v {
+            continue;
+        }
+        let ep_u = endpoints[u];
+        let ep_v = endpoints[v];
+        let mut order = template_order(ord_raw);
+        if order == BondOrder::Double
+            && ((a1_mult
+                && (ep_u == PlannedEndpoint::Existing(a1.id)
+                    || ep_v == PlannedEndpoint::Existing(a1.id)))
+                || (a2_mult
+                    && (ep_u == PlannedEndpoint::Existing(a2.id)
+                        || ep_v == PlannedEndpoint::Existing(a2.id))))
+        {
+            order = BondOrder::Single;
+        }
+        segments.push([all_pts[u].x, all_pts[u].y, all_pts[v].x, all_pts[v].y]);
+        new_bonds.push(PlannedBond {
+            a: ep_u,
+            b: ep_v,
+            order,
+            stereo: BondStereo::None,
+        });
+    }
+
+    let mut plan = HoverPlan {
+        kind: HoverKind::Ring,
+        mode: HoverMode::Fused,
+        target_bond_id: Some(bond.id),
+        segments,
+        new_atoms,
+        new_atom_elements,
+        new_bonds,
+        ..HoverPlan::empty()
+    };
+    snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+    plan
+}
+
+/// Plan the hover preview (Blank / Spiro / Fused) for a ring template at `(wx, wy)`.
+#[must_use]
+pub fn plan_template_hover(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+) -> HoverPlan {
+    if let Some(a) = hit_atom(scene, wx, wy) {
+        let dir = optimal_extension_angle(scene, a.id);
+        return plan_template_spiro(scene, tpl, a, dir, bond_length);
+    }
+    if let Some(b) = hit_bond(scene, wx, wy) {
+        let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+        if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
+            return plan_template_fused(scene, tpl, b, a1, a2, Point::new(wx, wy), bond_length);
+        }
+    }
+    plan_template_blank_with_angle(scene, tpl, wx, wy, 0.0, bond_length)
+}
+
+/// Plan drag-grow rotation / side flip for a ring template from an anchor atom, bond, or blank center.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_template_drag_grow(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    anchor_bond_id: Option<BondId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    snap: bool,
+) -> HoverPlan {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    if let Some(aid) = anchor_atom_id {
+        if let Some(&anchor) = by_id.get(&aid) {
+            let raw_ang = (wy - anchor.y).atan2(wx - anchor.x);
+            let dir = if snap {
+                (raw_ang / (PI / 12.0)).round() * (PI / 12.0)
+            } else {
+                raw_ang
+            };
+            return plan_template_spiro(scene, tpl, anchor, dir, bond_length);
+        }
+    }
+    if let Some(bid) = anchor_bond_id {
+        if let Some(bond) = scene.bonds.iter().find(|b| b.id == bid) {
+            if let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) {
+                return plan_template_fused(
+                    scene,
+                    tpl,
+                    bond,
+                    a1,
+                    a2,
+                    Point::new(wx, wy),
+                    bond_length,
+                );
+            }
+        }
+    }
+    let raw_ang = (wy - start_y).atan2(wx - start_x);
+    let ang = if snap {
+        (raw_ang / (PI / 12.0)).round() * (PI / 12.0)
+    } else {
+        raw_ang
+    };
+    plan_template_blank_with_angle(scene, tpl, start_x, start_y, ang, bond_length)
 }
 
 /// Apply a [`HoverPlan`] to `scene` as one atomic transformation and reconcile
@@ -1656,7 +2395,7 @@ pub fn apply_hover_plan_with_cycle(
                 None
             };
             let mut new_ids = Vec::with_capacity(plan.new_atoms.len());
-            for pt in &plan.new_atoms {
+            for (idx, pt) in plan.new_atoms.iter().enumerate() {
                 if !pt.is_finite() {
                     return Err(CoreError::InvalidInput(
                         "Planned atom coordinate is not finite.".to_owned(),
@@ -1664,8 +2403,16 @@ pub fn apply_hover_plan_with_cycle(
                 }
                 let id = scene.allocate_atom_id();
                 let mut atom = AtomNode::carbon(id, pt.x, pt.y, mol_id.clone());
-                if let Some(el) = placed_element {
-                    atom.element = el.to_owned();
+                let el_override = plan
+                    .new_atom_elements
+                    .get(idx)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or(placed_element);
+                if let Some(el) = el_override {
+                    if el != "C" {
+                        atom.element = el.to_owned();
+                    }
                 }
                 scene.atoms.push(atom);
                 new_ids.push(id);
