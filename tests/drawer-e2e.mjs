@@ -2746,6 +2746,8 @@ try {
   await page.mouse.move(erTopLeft.x, erTopLeft.y);
   await page.mouse.down();
   await page.mouse.move(erBotRight.x, erBotRight.y, { steps: 5 });
+  const eraserRedPx = await countTintedPixels(Math.round(0.5 * (erTopLeft.x + erBotRight.x)), Math.round(erTopLeft.y), 'red');
+  assert.ok(eraserRedPx.count >= 5, `expected red eraser marquee border pixels, got ${JSON.stringify(eraserRedPx)}`);
   await page.mouse.up();
   const afterErMarquee = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(afterErMarquee.atoms.length, 2, 'eraser marquee must delete enclosed 6-ring and keep right chain');

@@ -102,7 +102,7 @@ impl DomShell {
         self.render_arrows_and_texts(session, palette, &error_color)?;
         self.render_pivot_indicator(session, &palette.bond_selected)?;
         self.render_hover_ghost(session, &cache, &by_id, palette, is_dark)?;
-        self.render_drag_selection_overlay(session, palette)?;
+        self.render_drag_selection_overlay(session, palette, &error_color)?;
         self.render_stereo_annotations(session, &cache, is_dark, &palette.bg)?;
 
         self.viewport.end_frame();
@@ -1062,21 +1062,29 @@ impl DomShell {
         &self,
         session: &DrawerSession,
         palette: &CanvasPalette,
+        error_color: &str,
     ) -> Result<(), JsValue> {
+        let (fill, stroke) = if session.active_tool == "eraser" {
+            (error_color, error_color)
+        } else {
+            (
+                palette.marquee_fill.as_str(),
+                palette.marquee_stroke.as_str(),
+            )
+        };
         if let Some([x1, y1, x2, y2]) = session.interaction.marquee_rect() {
             self.viewport.paint_marquee(
                 x1.min(x2),
                 y1.min(y2),
                 (x2 - x1).abs(),
                 (y2 - y1).abs(),
-                &palette.marquee_fill,
-                &palette.marquee_stroke,
+                fill,
+                stroke,
             )?;
         }
         if let Some(pts) = session.interaction.lasso_points() {
             if pts.len() >= 4 {
-                self.viewport
-                    .paint_lasso(pts, &palette.marquee_fill, &palette.marquee_stroke)?;
+                self.viewport.paint_lasso(pts, fill, stroke)?;
             }
         }
         Ok(())
