@@ -267,6 +267,39 @@ pub fn optimal_extension_angle(scene: &SceneSnapshot, atom_id: AtomId) -> f64 {
     }
 }
 
+/// Compute the extension angle (radians) for a triple bond from `atom_id`:
+/// - 0 neighbors: `0.0` (horizontal right)
+/// - 1 neighbor: exact 180° linear opposite the existing neighbor
+/// - >=2 neighbors: bisect the largest open angular gap via [`optimal_extension_angle`]
+#[must_use]
+pub fn triple_extension_angle(scene: &SceneSnapshot, atom_id: AtomId) -> f64 {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let Some(atom) = by_id.get(&atom_id) else {
+        return 0.0;
+    };
+    let mut neighbor_pos = Vec::new();
+    for bond in &scene.bonds {
+        let other = if bond.a == atom_id {
+            by_id.get(&bond.b)
+        } else if bond.b == atom_id {
+            by_id.get(&bond.a)
+        } else {
+            None
+        };
+        if let Some(o) = other {
+            neighbor_pos.push(*o);
+        }
+    }
+    match neighbor_pos.len() {
+        0 => 0.0,
+        1 => {
+            let nb = neighbor_pos[0];
+            (atom.y - nb.y).atan2(atom.x - nb.x)
+        }
+        _ => optimal_extension_angle(scene, atom_id),
+    }
+}
+
 // ---------- Regular Polygon & Ring Placement ----------
 
 /// Vertices of a regular `sides`-gon centered at `(cx, cy)` with edge length `bond_length`.
@@ -497,14 +530,8 @@ pub fn place_ring_fused(
         .cloned()
         .ok_or_else(|| CoreError::NotFound(format!("Bond endpoint {} not found.", bond.b)))?;
 
-    let pts = fused_polygon_points(
-        a1.pos(),
-        a2.pos(),
-        sides,
-        cursor_x,
-        cursor_y,
-        fallback_bond_length,
-    );
+    let (tx, ty) = fused_target_cursor(scene, &bond, a1.pos(), a2.pos(), cursor_x, cursor_y);
+    let pts = fused_polygon_points(a1.pos(), a2.pos(), sides, tx, ty, fallback_bond_length);
     let shared_or_adjacent_multiple = bond.order != BondOrder::Single
         || has_multiple_bond(scene, bond.a)
         || has_multiple_bond(scene, bond.b);
@@ -577,6 +604,7 @@ pub enum DrawingTool {
     WedgeBond,
     DashBond,
     RacemicBond,
+    DoubleEitherBond,
     Ring { sides: u8, aromatic: bool },
     Element(String),
     Template(String),
@@ -591,6 +619,7 @@ impl DrawingTool {
             Self::WedgeBond => Some((BondOrder::Single, BondStereo::Wedge)),
             Self::DashBond => Some((BondOrder::Single, BondStereo::Dash)),
             Self::RacemicBond => Some((BondOrder::Single, BondStereo::Racemic)),
+            Self::DoubleEitherBond => Some((BondOrder::Double, BondStereo::DoubleEither)),
             _ => None,
         }
     }
@@ -724,51 +753,71 @@ pub fn compute_next_bond_cycle(
     Option<DoubleOrient>,
     Option<DoubleOrient>,
 ) {
-    let (_, target_stereo) = tool
-        .bond_spec()
-        .unwrap_or((BondOrder::Single, BondStereo::None));
-    if target_stereo != BondStereo::None {
-        let next_stereo = if bond.stereo == target_stereo {
-            BondStereo::None
-        } else {
-            target_stereo
-        };
-        return (BondOrder::Single, next_stereo, None, None);
-    }
-
-    match bond.order {
-        BondOrder::Single => {
-            if matches!(
-                bond.stereo,
-                BondStereo::Wedge | BondStereo::Dash | BondStereo::Racemic
-            ) {
-                (BondOrder::Single, BondStereo::None, None, None)
-            } else {
-                let auto = auto_double_bond_orient(scene, bond);
-                (BondOrder::Double, BondStereo::None, Some(auto), Some(auto))
-            }
+    match tool {
+        DrawingTool::WedgeBond | DrawingTool::DashBond | DrawingTool::RacemicBond => {
+            let (_, target_stereo) = tool
+                .bond_spec()
+                .unwrap_or((BondOrder::Single, BondStereo::None));
+            let next_stereo =
+                if matches!(target_stereo, BondStereo::Racemic) && bond.stereo == target_stereo {
+                    BondStereo::None
+                } else {
+                    target_stereo
+                };
+            (BondOrder::Single, next_stereo, None, None)
         }
-        BondOrder::Double => {
-            if bond.stereo == BondStereo::DoubleEither {
-                (BondOrder::Triple, BondStereo::None, None, None)
+        DrawingTool::DoubleEitherBond => (BondOrder::Double, BondStereo::DoubleEither, None, None),
+        DrawingTool::TripleBond => (BondOrder::Triple, BondStereo::None, None, None),
+        DrawingTool::DoubleBond => {
+            if bond.order != BondOrder::Double || bond.stereo == BondStereo::DoubleEither {
+                let auto = auto_double_bond_orient(scene, bond);
+                (BondOrder::Double, BondStereo::None, Some(auto), None)
             } else {
                 let cur = bond
                     .double_orient
                     .unwrap_or_else(|| auto_double_bond_orient(scene, bond));
-                let start = start_orient.unwrap_or(cur);
                 let next = match cur {
                     DoubleOrient::Left => DoubleOrient::Right,
                     DoubleOrient::Right => DoubleOrient::Center,
                     DoubleOrient::Center => DoubleOrient::Left,
                 };
-                if next == start {
-                    (BondOrder::Triple, BondStereo::None, None, None)
-                } else {
-                    (BondOrder::Double, BondStereo::None, Some(next), Some(start))
-                }
+                (BondOrder::Double, BondStereo::None, Some(next), None)
             }
         }
-        BondOrder::Triple => (BondOrder::Single, BondStereo::None, None, None),
+        _ => match bond.order {
+            BondOrder::Single => {
+                if matches!(
+                    bond.stereo,
+                    BondStereo::Wedge | BondStereo::Dash | BondStereo::Racemic
+                ) {
+                    (BondOrder::Single, BondStereo::None, None, None)
+                } else {
+                    let auto = auto_double_bond_orient(scene, bond);
+                    (BondOrder::Double, BondStereo::None, Some(auto), Some(auto))
+                }
+            }
+            BondOrder::Double => {
+                if bond.stereo == BondStereo::DoubleEither {
+                    (BondOrder::Triple, BondStereo::None, None, None)
+                } else {
+                    let cur = bond
+                        .double_orient
+                        .unwrap_or_else(|| auto_double_bond_orient(scene, bond));
+                    let start = start_orient.unwrap_or(cur);
+                    let next = match cur {
+                        DoubleOrient::Left => DoubleOrient::Right,
+                        DoubleOrient::Right => DoubleOrient::Center,
+                        DoubleOrient::Center => DoubleOrient::Left,
+                    };
+                    if next == start {
+                        (BondOrder::Triple, BondStereo::None, None, None)
+                    } else {
+                        (BondOrder::Double, BondStereo::None, Some(next), Some(start))
+                    }
+                }
+            }
+            BondOrder::Triple => (BondOrder::Single, BondStereo::None, None, None),
+        },
     }
 }
 
@@ -1039,6 +1088,18 @@ fn fused_target_cursor(
 ) -> (f64, f64) {
     let mid_x = 0.5 * (a1.x + a2.x);
     let mid_y = 0.5 * (a1.y + a2.y);
+    let (has_pos, has_neg) = edge_ring_side_occupancy(scene, bond.a, bond.b);
+    if has_pos ^ has_neg {
+        let dx = a2.x - a1.x;
+        let dy = a2.y - a1.y;
+        let len = dx.hypot(dy).max(1e-6);
+        let (nx, ny) = if has_pos {
+            (dy / len, -dx / len)
+        } else {
+            (-dy / len, dx / len)
+        };
+        return (mid_x + nx * 10.0, mid_y + ny * 10.0);
+    }
     if dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y) > 2.5 {
         return (wx, wy);
     }
@@ -1166,7 +1227,11 @@ pub fn plan_hover_with_cycle_state(
 
     if let Some((order, stereo)) = tool.bond_spec() {
         if let Some(a) = atom {
-            let ang = optimal_extension_angle(scene, a.id);
+            let ang = if matches!(tool, DrawingTool::TripleBond) {
+                triple_extension_angle(scene, a.id)
+            } else {
+                optimal_extension_angle(scene, a.id)
+            };
             let next = Point::new(a.x + bond_length * ang.cos(), a.y + bond_length * ang.sin());
             let mut plan = HoverPlan {
                 kind: HoverKind::Bond,
@@ -1193,6 +1258,17 @@ pub fn plan_hover_with_cycle_state(
             if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
                 let (next_order, next_stereo, next_double_orient, _) =
                     compute_next_bond_cycle(scene, b, tool, cycle_start);
+                let is_flip_stereo = matches!(next_stereo, BondStereo::Wedge | BondStereo::Dash);
+                if !is_flip_stereo
+                    && b.order == next_order
+                    && b.stereo == next_stereo
+                    && b.double_orient == next_double_orient
+                {
+                    return HoverPlan {
+                        target_bond_id: Some(b.id),
+                        ..HoverPlan::empty()
+                    };
+                }
                 return HoverPlan {
                     kind: HoverKind::Bond,
                     mode: HoverMode::Cycle,
@@ -1252,7 +1328,7 @@ pub fn plan_hover_with_cycle_state(
                     set_element: Some(el.clone()),
                     ..HoverPlan::empty()
                 }
-            } else if bond.is_none() && el != "C" {
+            } else if bond.is_none() {
                 HoverPlan {
                     kind: HoverKind::Atom,
                     mode: HoverMode::Blank,
@@ -2368,10 +2444,33 @@ pub fn apply_hover_plan_with_cycle(
             };
             let (next_order, next_stereo, next_double_orient, next_start_orient) =
                 compute_next_bond_cycle(scene, &bond_snapshot, tool, cycle_start);
+            let mut flip_endpoints = false;
+            if matches!(next_stereo, BondStereo::Wedge | BondStereo::Dash) {
+                if bond_snapshot.order == next_order && bond_snapshot.stereo == next_stereo {
+                    flip_endpoints = true;
+                } else {
+                    let deg_a = scene
+                        .bonds
+                        .iter()
+                        .filter(|b| b.a == bond_snapshot.a || b.b == bond_snapshot.a)
+                        .count();
+                    let deg_b = scene
+                        .bonds
+                        .iter()
+                        .filter(|b| b.a == bond_snapshot.b || b.b == bond_snapshot.b)
+                        .count();
+                    if deg_b > deg_a {
+                        flip_endpoints = true;
+                    }
+                }
+            }
             if let Some(b) = scene.bonds.iter_mut().find(|b| b.id == bid) {
                 b.order = next_order;
                 b.stereo = next_stereo;
                 b.double_orient = next_double_orient;
+                if flip_endpoints {
+                    std::mem::swap(&mut b.a, &mut b.b);
+                }
             }
             Ok((Vec::new(), next_start_orient))
         }
@@ -2970,6 +3069,128 @@ pub fn shortest_cycle_centroid(scene: &SceneSnapshot, a: AtomId, b: AtomId) -> O
         }
     }
     None
+}
+
+/// Enumerate all chordless simple cycles of length `3..=8` containing edge `(a, b)`
+/// and report whether cycles occupy the positive and/or negative side of `a -> b`.
+#[must_use]
+pub fn edge_ring_side_occupancy(scene: &SceneSnapshot, a: AtomId, b: AtomId) -> (bool, bool) {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|at| (at.id, at)).collect();
+    let (Some(a1), Some(a2)) = (by_id.get(&a), by_id.get(&b)) else {
+        return (false, false);
+    };
+    let mut adj: HashMap<AtomId, Vec<AtomId>> = HashMap::with_capacity(scene.atoms.len());
+    let mut edge_set: HashSet<(AtomId, AtomId)> = HashSet::with_capacity(scene.bonds.len() * 2);
+    for bond in &scene.bonds {
+        if bond.a == bond.b {
+            continue;
+        }
+        if by_id.contains_key(&bond.a)
+            && by_id.contains_key(&bond.b)
+            && edge_set.insert((bond.a, bond.b))
+        {
+            edge_set.insert((bond.b, bond.a));
+            adj.entry(bond.a).or_default().push(bond.b);
+            adj.entry(bond.b).or_default().push(bond.a);
+        }
+    }
+    if !edge_set.contains(&(a, b)) {
+        return (false, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        b: AtomId,
+        a1: &AtomNode,
+        a2: &AtomNode,
+        by_id: &HashMap<AtomId, &AtomNode>,
+        adj: &HashMap<AtomId, Vec<AtomId>>,
+        edge_set: &HashSet<(AtomId, AtomId)>,
+        path: &mut Vec<AtomId>,
+        has_pos: &mut bool,
+        has_neg: &mut bool,
+    ) {
+        if *has_pos && *has_neg {
+            return;
+        }
+        let cur = *path.last().expect("non-empty path");
+        let Some(neighbors) = adj.get(&cur) else {
+            return;
+        };
+        for &next in neighbors {
+            if path.len() == 1 && next == b {
+                continue;
+            }
+            if next == b {
+                // Path [v0=a, v1, ..., v_{k-2}] + b has length path.len() + 1 in 3..=8.
+                if path.len() >= 2
+                    && !path[1..path.len() - 1]
+                        .iter()
+                        .any(|&v| edge_set.contains(&(b, v)))
+                {
+                    let mut sx = 0.0;
+                    let mut sy = 0.0;
+                    let mut n = 0usize;
+                    for id in path.iter().copied().chain(std::iter::once(b)) {
+                        if let Some(node) = by_id.get(&id) {
+                            sx += node.x;
+                            sy += node.y;
+                            n += 1;
+                        }
+                    }
+                    if n >= 3 {
+                        let cx = sx / n as f64;
+                        let cy = sy / n as f64;
+                        let cross = (a2.x - a1.x) * (cy - a1.y) - (a2.y - a1.y) * (cx - a1.x);
+                        if cross.abs() >= 1e-4 {
+                            if cross > 0.0 {
+                                *has_pos = true;
+                            } else {
+                                *has_neg = true;
+                            }
+                            if *has_pos && *has_neg {
+                                return;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if path.len() >= 7 || path.contains(&next) {
+                continue;
+            }
+            // Enforce chordless induced path: `next` cannot share an edge with any vertex before `cur`.
+            if path[..path.len() - 1]
+                .iter()
+                .any(|&v| edge_set.contains(&(next, v)))
+            {
+                continue;
+            }
+            path.push(next);
+            dfs(b, a1, a2, by_id, adj, edge_set, path, has_pos, has_neg);
+            path.pop();
+            if *has_pos && *has_neg {
+                return;
+            }
+        }
+    }
+
+    let mut path = Vec::with_capacity(8);
+    path.push(a);
+    let mut has_pos = false;
+    let mut has_neg = false;
+    dfs(
+        b,
+        a1,
+        a2,
+        &by_id,
+        &adj,
+        &edge_set,
+        &mut path,
+        &mut has_pos,
+        &mut has_neg,
+    );
+    (has_pos, has_neg)
 }
 
 // ---------- Connected Components & Larger-Fragment Split/Merge Ownership ----------

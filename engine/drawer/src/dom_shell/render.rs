@@ -6,7 +6,7 @@ use crate::render_cache::{
 };
 use crate::session::DrawerSession;
 use snapdraw_core::elements::cpk_color;
-use snapdraw_core::model::{AtomId, AtomNode};
+use snapdraw_core::model::{AtomId, AtomNode, BondStereo};
 use snapdraw_core::registries::{CanvasPalette, ThemeDefinition};
 use snapdraw_core::scene::{HoverKind, HoverMode};
 use snapdraw_web_ui::atom_label::SUPERSCRIPT_FONT_RATIO;
@@ -102,7 +102,7 @@ impl DomShell {
         self.render_arrows_and_texts(session, palette, &error_color)?;
         self.render_pivot_indicator(session, &palette.bond_selected)?;
         self.render_hover_ghost(session, &cache, &by_id, palette, is_dark)?;
-        self.render_drag_selection_overlay(session, palette)?;
+        self.render_drag_selection_overlay(session, palette, &error_color)?;
         self.render_stereo_annotations(session, &cache, is_dark, &palette.bg)?;
 
         self.viewport.end_frame();
@@ -129,17 +129,7 @@ impl DomShell {
     }
 
     fn update_canvas_cursor(&self, session: &DrawerSession) {
-        let cursor = if session.interaction.is_panning() {
-            "grabbing"
-        } else if session.hovered_text_id.is_some()
-            && matches!(session.active_tool.as_str(), "select" | "lasso" | "text")
-        {
-            "grab"
-        } else if session.active_tool == "text" {
-            "text"
-        } else {
-            "crosshair"
-        };
+        let cursor = session.canvas_cursor();
         if let Ok(canvas_html) = self.viewport.canvas().dyn_into::<HtmlElement>() {
             let _ = canvas_html.style().set_property("cursor", cursor);
         }
@@ -336,6 +326,11 @@ impl DomShell {
             }
         }
 
+        let drag_color = if session.active_tool == "eraser" {
+            error_color
+        } else {
+            hover_color
+        };
         let drag_sel = session.atoms_inside_drag_selection();
         if !drag_sel.is_empty() {
             let drag_set: HashSet<AtomId> = drag_sel.iter().copied().collect();
@@ -348,25 +343,24 @@ impl DomShell {
                 }
             }
             if !segs.is_empty() {
-                self.viewport
-                    .paint_underglow_bonds(&segs, hover_color, 10.0);
+                self.viewport.paint_underglow_bonds(&segs, drag_color, 10.0);
             }
             for aid in drag_sel {
                 if let Some(a) = by_id.get(&aid) {
-                    self.paint_vertex_underglow(a, cache, hover_color)?;
+                    self.paint_vertex_underglow(a, cache, drag_color)?;
                 }
             }
         }
         for tid in session.texts_inside_drag_selection() {
             if let Some(txt) = session.scene.texts.iter().find(|t| t.id == tid) {
-                self.paint_text_underglow_box(txt, cache, hover_color);
+                self.paint_text_underglow_box(txt, cache, drag_color);
             }
         }
         for aid in session.arrows_inside_drag_selection() {
             if let Some(arr) = session.scene.arrows.iter().find(|a| a.id == aid) {
                 self.viewport.paint_underglow_bonds(
                     &[arr.x1, arr.y1, arr.x2, arr.y2],
-                    hover_color,
+                    drag_color,
                     10.0,
                 );
             }
@@ -378,7 +372,7 @@ impl DomShell {
                     rect.y,
                     rect.width,
                     rect.height,
-                    hover_color,
+                    drag_color,
                     false,
                 );
             }
@@ -501,24 +495,44 @@ impl DomShell {
             } else {
                 2
             };
-            self.viewport.paint_bond_cycle_existing(
-                &cache.bond_coords[idx * 4..(idx + 1) * 4],
-                cache.bond_shapes[idx],
-                cache.bond_orients[idx],
-                next_shape,
-                next_orient,
-                cache.bond_labels[idx],
-                cache.bond_ends[idx],
-                &cache.bond_clips[idx * 8..(idx + 1) * 8],
-                bond_color,
-                session.style.bond_thickness_px,
-                session.style.bond_spacing_px,
-                session.style.double_bond_shortening,
-                session.style.bond_wedge_px,
-                BOND_PERIOD,
-                1.0,
-                MUTED_CYCLE_STROKE_ALPHA,
-            )?;
+            if cache.bond_shapes[idx] == next_shape
+                && matches!(next_stereo, BondStereo::Wedge | BondStereo::Dash)
+            {
+                self.viewport.paint_bonds_styled_batch(
+                    &cache.bond_coords[idx * 4..(idx + 1) * 4],
+                    &[cache.bond_shapes[idx]],
+                    &[cache.bond_orients[idx]],
+                    &[cache.bond_labels[idx]],
+                    &[cache.bond_ends[idx]],
+                    &cache.bond_clips[idx * 8..(idx + 1) * 8],
+                    bond_color,
+                    session.style.bond_thickness_px,
+                    session.style.bond_spacing_px,
+                    session.style.double_bond_shortening,
+                    session.style.bond_wedge_px,
+                    BOND_PERIOD,
+                    MUTED_CYCLE_STROKE_ALPHA,
+                )?;
+            } else {
+                self.viewport.paint_bond_cycle_existing(
+                    &cache.bond_coords[idx * 4..(idx + 1) * 4],
+                    cache.bond_shapes[idx],
+                    cache.bond_orients[idx],
+                    next_shape,
+                    next_orient,
+                    cache.bond_labels[idx],
+                    cache.bond_ends[idx],
+                    &cache.bond_clips[idx * 8..(idx + 1) * 8],
+                    bond_color,
+                    session.style.bond_thickness_px,
+                    session.style.bond_spacing_px,
+                    session.style.double_bond_shortening,
+                    session.style.bond_wedge_px,
+                    BOND_PERIOD,
+                    1.0,
+                    MUTED_CYCLE_STROKE_ALPHA,
+                )?;
+            }
         }
         self.render_vertex_join_dots(session, cache, bond_color)
     }
@@ -967,28 +981,33 @@ impl DomShell {
         } else {
             2
         };
-        let coords = cache
+        let d1 = cache.adj.get(&bond.a).map_or(0, Vec::len);
+        let d2 = cache.adj.get(&bond.b).map_or(0, Vec::len);
+        let flip_endpoints = matches!(next_stereo, BondStereo::Wedge | BondStereo::Dash)
+            && ((bond.order == next_order && bond.stereo == next_stereo)
+                || ((bond.order != next_order || bond.stereo != next_stereo) && d2 > d1));
+        let raw_coords = cache
             .bond_coords
             .get(bond_idx * 4..(bond_idx + 1) * 4)
             .map_or_else(|| vec![a1.x, a1.y, a2.x, a2.y], <[f64]>::to_vec);
-        let labels = cache.bond_labels.get(bond_idx).copied().unwrap_or(0);
-        let ends = cache.bond_ends.get(bond_idx).copied().unwrap_or_else(|| {
-            let d1 = cache.adj.get(&bond.a).map_or(0, Vec::len);
-            let d2 = cache.adj.get(&bond.b).map_or(0, Vec::len);
-            u32::from(d1 <= 1) | if d2 <= 1 { 2 } else { 0 }
-        });
-        let mut clips = Vec::with_capacity(8);
+        let raw_labels = cache.bond_labels.get(bond_idx).copied().unwrap_or(0);
+        let raw_ends = cache
+            .bond_ends
+            .get(bond_idx)
+            .copied()
+            .unwrap_or_else(|| u32::from(d1 <= 1) | if d2 <= 1 { 2 } else { 0 });
+        let mut raw_clips = Vec::with_capacity(8);
         if let Some(slice) = cache.bond_clips.get(bond_idx * 8..(bond_idx + 1) * 8) {
-            clips.extend_from_slice(slice);
+            raw_clips.extend_from_slice(slice);
         } else {
-            clips.extend_from_slice(
+            raw_clips.extend_from_slice(
                 &cache
                     .atom_clip_rects
                     .get(&bond.a)
                     .copied()
                     .unwrap_or([0.0; 4]),
             );
-            clips.extend_from_slice(
+            raw_clips.extend_from_slice(
                 &cache
                     .atom_clip_rects
                     .get(&bond.b)
@@ -996,6 +1015,26 @@ impl DomShell {
                     .unwrap_or([0.0; 4]),
             );
         }
+        let (coords, labels, ends, clips) =
+            if flip_endpoints && raw_coords.len() == 4 && raw_clips.len() == 8 {
+                (
+                    vec![raw_coords[2], raw_coords[3], raw_coords[0], raw_coords[1]],
+                    ((raw_labels & 1) << 1) | ((raw_labels >> 1) & 1),
+                    ((raw_ends & 1) << 1) | ((raw_ends >> 1) & 1),
+                    vec![
+                        raw_clips[4],
+                        raw_clips[5],
+                        raw_clips[6],
+                        raw_clips[7],
+                        raw_clips[0],
+                        raw_clips[1],
+                        raw_clips[2],
+                        raw_clips[3],
+                    ],
+                )
+            } else {
+                (raw_coords, raw_labels, raw_ends, raw_clips)
+            };
         let preview_color = css_var(
             &self.doc,
             &self.win,
@@ -1023,21 +1062,29 @@ impl DomShell {
         &self,
         session: &DrawerSession,
         palette: &CanvasPalette,
+        error_color: &str,
     ) -> Result<(), JsValue> {
+        let (fill, stroke) = if session.active_tool == "eraser" {
+            (error_color, error_color)
+        } else {
+            (
+                palette.marquee_fill.as_str(),
+                palette.marquee_stroke.as_str(),
+            )
+        };
         if let Some([x1, y1, x2, y2]) = session.interaction.marquee_rect() {
             self.viewport.paint_marquee(
                 x1.min(x2),
                 y1.min(y2),
                 (x2 - x1).abs(),
                 (y2 - y1).abs(),
-                &palette.marquee_fill,
-                &palette.marquee_stroke,
+                fill,
+                stroke,
             )?;
         }
         if let Some(pts) = session.interaction.lasso_points() {
             if pts.len() >= 4 {
-                self.viewport
-                    .paint_lasso(pts, &palette.marquee_fill, &palette.marquee_stroke)?;
+                self.viewport.paint_lasso(pts, fill, stroke)?;
             }
         }
         Ok(())

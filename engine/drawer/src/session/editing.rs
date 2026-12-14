@@ -67,6 +67,7 @@ impl DrawerSession {
         self.hovered_text_id = None;
         self.hovered_arrow_id = None;
         self.hovered_rect_id = None;
+        self.sidebar_select_anchor = None;
         if self.has_any_selection() || self.custom_pivot.is_some() {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
@@ -97,6 +98,7 @@ impl DrawerSession {
         self.selected_text_ids.clear();
         self.selected_arrow_ids.clear();
         self.selected_rect_ids.clear();
+        self.sidebar_select_anchor = None;
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
         self.paste_count = 0;
@@ -129,18 +131,24 @@ impl DrawerSession {
         }
     }
 
-    pub fn delete_selected_atoms(&mut self) {
-        if !self.has_any_selection() {
-            return;
+    pub(super) fn delete_ids_atomic(
+        &mut self,
+        remove_atoms: &[AtomId],
+        remove_texts: &HashSet<String>,
+        remove_arrows: &HashSet<String>,
+        remove_rects: &HashSet<String>,
+    ) -> bool {
+        if remove_atoms.is_empty()
+            && remove_texts.is_empty()
+            && remove_arrows.is_empty()
+            && remove_rects.is_empty()
+        {
+            return false;
         }
-        let remove_atoms: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        let remove_texts: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
-        let remove_arrows: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
-        let remove_rects: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
         self.clear_selection();
         self.commit_mutation(|draft| {
             if !remove_atoms.is_empty() {
-                delete_atoms(draft, &remove_atoms);
+                delete_atoms(draft, remove_atoms);
             }
             if !remove_texts.is_empty() {
                 draft.texts.retain(|t| !remove_texts.contains(&t.id));
@@ -152,6 +160,18 @@ impl DrawerSession {
                 draft.rects.retain(|r| !remove_rects.contains(&r.id));
             }
         });
+        true
+    }
+
+    pub fn delete_selected_atoms(&mut self) {
+        if !self.has_any_selection() {
+            return;
+        }
+        let remove_atoms: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
+        let remove_texts: HashSet<String> = self.selected_text_ids.iter().cloned().collect();
+        let remove_arrows: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
+        let remove_rects: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
+        let _ = self.delete_ids_atomic(&remove_atoms, &remove_texts, &remove_arrows, &remove_rects);
     }
 
     pub fn delete_hovered_target(&mut self) -> bool {
@@ -481,85 +501,105 @@ impl DrawerSession {
         })
     }
 
+    pub(super) fn duplicate_selection_into_scene(
+        draft: &mut SceneSnapshot,
+        sel: &super::SavedSelection,
+        dx: f64,
+        dy: f64,
+        next_aux_seq: &mut u64,
+    ) -> (Vec<AtomId>, Vec<String>, Vec<String>, Vec<String>) {
+        let duplicated_atoms = if sel.atom_ids.is_empty() {
+            Vec::new()
+        } else {
+            duplicate_atoms(draft, &sel.atom_ids, dx, dy)
+        };
+        let mut cloned_texts = Vec::new();
+        for tid in &sel.text_ids {
+            if let Some(src) = draft.texts.iter().find(|t| &t.id == tid).cloned() {
+                let new_id = loop {
+                    *next_aux_seq = next_aux_seq.saturating_add(1);
+                    let cand = format!("text-{}", *next_aux_seq);
+                    if !draft.texts.iter().any(|t| t.id == cand) {
+                        break cand;
+                    }
+                };
+                draft.texts.push(TextNode {
+                    id: new_id.clone(),
+                    x: src.x + dx,
+                    y: src.y + dy,
+                    content: src.content,
+                    font_size: src.font_size,
+                    font_family: src.font_family,
+                    fill: src.fill,
+                    bold: src.bold,
+                    italic: src.italic,
+                    underline: src.underline,
+                });
+                cloned_texts.push(new_id);
+            }
+        }
+        let mut cloned_arrows = Vec::new();
+        for aid in &sel.arrow_ids {
+            if let Some(src) = draft.arrows.iter().find(|a| &a.id == aid).cloned() {
+                let new_id = loop {
+                    *next_aux_seq = next_aux_seq.saturating_add(1);
+                    let cand = format!("arrow-{}", *next_aux_seq);
+                    if !draft.arrows.iter().any(|a| a.id == cand) {
+                        break cand;
+                    }
+                };
+                draft.arrows.push(ArrowNode {
+                    id: new_id.clone(),
+                    x1: src.x1 + dx,
+                    y1: src.y1 + dy,
+                    x2: src.x2 + dx,
+                    y2: src.y2 + dy,
+                    ..src
+                });
+                cloned_arrows.push(new_id);
+            }
+        }
+        let mut cloned_rects = Vec::new();
+        for rid in &sel.rect_ids {
+            if let Some(src) = draft.rects.iter().find(|r| &r.id == rid).cloned() {
+                let new_id = loop {
+                    *next_aux_seq = next_aux_seq.saturating_add(1);
+                    let cand = format!("rect-{}", *next_aux_seq);
+                    if !draft.rects.iter().any(|r| r.id == cand) {
+                        break cand;
+                    }
+                };
+                draft.rects.push(VisualRectNode {
+                    id: new_id.clone(),
+                    x: src.x + dx,
+                    y: src.y + dy,
+                    ..src
+                });
+                cloned_rects.push(new_id);
+            }
+        }
+        (duplicated_atoms, cloned_texts, cloned_arrows, cloned_rects)
+    }
+
     pub fn duplicate_selected(&mut self) -> Vec<AtomId> {
         if !self.has_any_selection() {
             return Vec::new();
         }
-        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        let text_ids: Vec<String> = self.selected_text_ids.iter().cloned().collect();
-        let arrow_ids: Vec<String> = self.selected_arrow_ids.iter().cloned().collect();
-        let rect_ids: Vec<String> = self.selected_rect_ids.iter().cloned().collect();
-        let mut next_texts = Vec::new();
-        for tid in &text_ids {
-            if self.scene.texts.iter().any(|t| &t.id == tid) {
-                self.next_aux_seq = self.next_aux_seq.saturating_add(1);
-                next_texts.push((tid.clone(), format!("text-{}", self.next_aux_seq)));
-            }
-        }
-        let mut next_arrows = Vec::new();
-        for aid in &arrow_ids {
-            if self.scene.arrows.iter().any(|a| &a.id == aid) {
-                self.next_aux_seq = self.next_aux_seq.saturating_add(1);
-                next_arrows.push((aid.clone(), format!("arrow-{}", self.next_aux_seq)));
-            }
-        }
-        let mut next_rects = Vec::new();
-        for rid in &rect_ids {
-            if self.scene.rects.iter().any(|r| &r.id == rid) {
-                self.next_aux_seq = self.next_aux_seq.saturating_add(1);
-                next_rects.push((rid.clone(), format!("rect-{}", self.next_aux_seq)));
-            }
-        }
-        let new_ids = self.commit_mutation(|draft| {
-            let duplicated_atoms = if ids.is_empty() {
-                Vec::new()
-            } else {
-                duplicate_atoms(draft, &ids, 24.0, 24.0)
-            };
-            for (src_id, new_id) in &next_texts {
-                if let Some(src) = draft.texts.iter().find(|t| &t.id == src_id).cloned() {
-                    draft.texts.push(TextNode {
-                        id: new_id.clone(),
-                        x: src.x + 24.0,
-                        y: src.y + 24.0,
-                        content: src.content,
-                        font_size: src.font_size,
-                        font_family: src.font_family,
-                        fill: src.fill,
-                        bold: src.bold,
-                        italic: src.italic,
-                        underline: src.underline,
-                    });
-                }
-            }
-            for (src_id, new_id) in &next_arrows {
-                if let Some(src) = draft.arrows.iter().find(|a| &a.id == src_id).cloned() {
-                    draft.arrows.push(ArrowNode {
-                        id: new_id.clone(),
-                        x1: src.x1 + 24.0,
-                        y1: src.y1 + 24.0,
-                        x2: src.x2 + 24.0,
-                        y2: src.y2 + 24.0,
-                        ..src
-                    });
-                }
-            }
-            for (src_id, new_id) in &next_rects {
-                if let Some(src) = draft.rects.iter().find(|r| &r.id == src_id).cloned() {
-                    draft.rects.push(VisualRectNode {
-                        id: new_id.clone(),
-                        x: src.x + 24.0,
-                        y: src.y + 24.0,
-                        ..src
-                    });
-                }
-            }
-            duplicated_atoms
+        let sel = super::SavedSelection {
+            atom_ids: self.selected_atom_ids.iter().copied().collect(),
+            text_ids: self.selected_text_ids.iter().cloned().collect(),
+            arrow_ids: self.selected_arrow_ids.iter().cloned().collect(),
+            rect_ids: self.selected_rect_ids.iter().cloned().collect(),
+        };
+        let mut aux_seq = self.next_aux_seq;
+        let (new_ids, new_texts, new_arrows, new_rects) = self.commit_mutation(|draft| {
+            Self::duplicate_selection_into_scene(draft, &sel, 24.0, 24.0, &mut aux_seq)
         });
+        self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_ids.iter().copied().collect();
-        self.selected_text_ids = next_texts.into_iter().map(|(_, nid)| nid).collect();
-        self.selected_arrow_ids = next_arrows.into_iter().map(|(_, nid)| nid).collect();
-        self.selected_rect_ids = next_rects.into_iter().map(|(_, nid)| nid).collect();
+        self.selected_text_ids = new_texts.into_iter().collect();
+        self.selected_arrow_ids = new_arrows.into_iter().collect();
+        self.selected_rect_ids = new_rects.into_iter().collect();
         self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         new_ids

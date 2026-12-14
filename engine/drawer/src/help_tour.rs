@@ -122,7 +122,7 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     &[
                         "• Click on empty canvas to place a bond or atom",
                         "• Click & drag from any atom to grow a chain at standard angles",
-                        "• Click an existing bond to cycle single → double → triple",
+                        "• Click an existing bond to cycle single → double → triple (or apply active bond tool)",
                     ],
                 ),
                 hi(
@@ -131,9 +131,9 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     "Place spiro and fused rings cleanly",
                     &["ring", "template", "benzene", "cyclohexane", "spiro", "fused", "aromatic"],
                     &[
-                        "• Press keys 3 through 8 or select a ring tool",
+                        "• Press keys 3 through 8 (or 0 for phenyl) or select a ring tool",
                         "• Plain click on an atom shares that vertex (spiro or pendant attachment)",
-                        "• Click the midpoint of an existing bond to fuse the ring along that bond",
+                        "• Click the midpoint of an existing bond to fuse outward along that bond",
                     ],
                 ),
                 hi(
@@ -142,9 +142,9 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     "Change elements, functional groups, isotopes, and counterions",
                     &["edit", "element", "atom", "nitrogen", "oxygen", "chlorine", "bromine", "counterion", "charge"],
                     &[
-                        "• Hover any atom and type N, O, S, P, F, Cl, Br, or I directly",
-                        "• Press + or - over an atom to adjust formal charge",
-                        "• Right-click or press Space to open element/group autocomplete or cycle counterions",
+                        "• Hover any atom and type N, O, S, P, F, L (Cl), B (Br), C, or I directly",
+                        "• Press +, =, or - over an atom to increment (+1) or decrement (-1) formal charge",
+                        "• Right-click, press Space, or press Enter on an atom for autocomplete or counterions",
                     ],
                 ),
                 hi(
@@ -170,11 +170,11 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     "selection-modes",
                     "Selection & Modifier Gestures",
                     "Box select, lasso select, and molecule picking",
-                    &["select", "selection", "box", "lasso", "shift", "multi", "double-click", "right-click"],
+                    &["select", "selection", "box", "lasso", "shift", "multi", "double-click", "right-click", "duplicate", "eraser"],
                     &[
-                        "• Drag marquee for Box selection or toggle Lasso mode",
-                        "• Double-click an atom/bond to select the whole connected component",
-                        "• Hold Shift and click/drag to toggle or extend selection",
+                        "• Drag marquee for Box selection or toggle Lasso mode (works in Eraser mode to bulk-delete)",
+                        "• Double-click an atom or bond to select the whole connected component",
+                        "• Hold Shift or ⌘/Ctrl to extend selection; Alt or ⌘/Ctrl+drag selected items to duplicate & move",
                     ],
                 ),
                 hi(
@@ -184,8 +184,8 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     &["rotate", "rotation", "dial", "pivot", "15", "flip", "mirror", "transform"],
                     &[
                         "• Drag the rotation dial handle for continuous rotation around the pivot",
-                        "• Click 15° CCW/CW controls or press arrow shortcuts for snapped rotation",
-                        "• Flip selected components horizontally or vertically without losing connectivity",
+                        "• Press , / . or Shift+R / R for 15° CCW/CW rotation",
+                        "• Flip selected components horizontally (H or /) or vertically (V or ;) without losing connectivity",
                     ],
                 ),
             ],
@@ -232,11 +232,13 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     "Single-key tools and atom labeling",
                     &["shortcut", "keyboard", "draw", "delete", "undo", "redo", "copy", "paste"],
                     &[
-                        "• 3 – 8: Switch directly to 3–8 membered ring tool",
-                        "• H, C, N, O, S, P, F, L, B, I: Hover an atom to assign element",
-                        "• Space: Open atom/label editor on hovered or selected atom",
+                        "• 1 / 2: Extend -CH3/=CH2 on atom, set/cycle bond, or switch to single/double tool",
+                        "• 3 – 8, 0: Place/fuse ring on hovered atom/bond, or switch ring/phenyl tool",
+                        "• C, N, O, S, P, F, L, B, I: Hover an atom to assign element",
+                        "• Space / Enter: Open atom context menu & label editor on hovered atom",
+                        "• +, = / -: Adjust formal charge (+1 / -1) on hovered atom",
                         "• ⌘Z / Ctrl+Z and ⌘⇧Z / Ctrl+Shift+Z: Undo / Redo",
-                        "• ⌘C / ⌘V / ⌘D: Copy / Paste SMILES or JSON / Duplicate",
+                        "• ⌘A / ⌘C / ⌘X / ⌘V / ⌘D / Del: Select All / Copy / Cut / Paste / Duplicate / Delete",
                     ],
                 ),
                 hi(
@@ -245,7 +247,9 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     "Zoom, fit, nudge, and escape",
                     &["shortcut", "keyboard", "navigate", "zoom", "pan", "reset", "fit"],
                     &[
-                        "• Arrow keys: Nudge selected atoms or rotate in 15° steps",
+                        "• Arrow keys: Nudge selected items (Shift for fine 2 px steps)",
+                        "• Scroll wheel / trackpad: Pan canvas; ⌘/Ctrl+Scroll: Zoom around cursor",
+                        "• Space+drag (off-atom) or Middle-click drag: Pan canvas",
                         "• ⌘+ / ⌘- / ⌘0: Zoom in / out / reset 100%",
                         "• ? / Esc: Toggle this Help window or dismiss active overlays",
                     ],
@@ -348,8 +352,8 @@ pub fn tour_steps() -> Vec<TourStepDef> {
         TourStepDef {
             id: "ring-shortcuts",
             title: "Ring Shortcuts",
-            body: "Press 3 through 8 to select rings of that size. Click an atom to attach or a bond center to fuse.",
-            content_html: r#"<div class="space-y-2"><p>Press <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">3</kbd> through <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">8</kbd> to draw rings.</p><p>Click a vertex to attach or a bond center to fuse.</p></div>"#,
+            body: "Press 3 through 8 (or 0 for phenyl) to place rings over a hovered atom/bond or select the tool. Click an atom to attach or a bond center to fuse outward.",
+            content_html: r#"<div class="space-y-2"><p>Press <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">3</kbd> through <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">8</kbd> (or <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">0</kbd> for phenyl) to draw or immediately place rings.</p><p>Click a vertex to attach or a bond center to fuse outward.</p></div>"#,
             target_selector: r#"[data-tour="canvas"]"#,
             placement: "bottom",
             is_canvas_step: true,
@@ -358,8 +362,8 @@ pub fn tour_steps() -> Vec<TourStepDef> {
         TourStepDef {
             id: "change-elements",
             title: "Change Elements",
-            body: "Hover over an atom and press N, O, S, P, F, Cl, Br, or I — or press Space to open element & group autocomplete.",
-            content_html: r#"<div class="space-y-2"><p><strong>Hover over an atom</strong> and press <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">N</kbd>, <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">O</kbd>, <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">S</kbd>, or press <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">Space</kbd> for element search.</p></div>"#,
+            body: "Hover over an atom and press C, N, O, S, P, F, L (Cl), B (Br), or I — or press Space / Enter to open element & group autocomplete.",
+            content_html: r#"<div class="space-y-2"><p><strong>Hover over an atom</strong> and press <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">N</kbd>, <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">O</kbd>, <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">S</kbd>, <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">L</kbd> (Cl), or <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">B</kbd> (Br) — or press <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">Space</kbd> / <kbd class="px-1.5 py-0.5 bg-header border border-frame-border rounded text-xs font-mono">Enter</kbd> for autocomplete.</p></div>"#,
             target_selector: r#"[data-tour="canvas"]"#,
             placement: "bottom",
             is_canvas_step: true,

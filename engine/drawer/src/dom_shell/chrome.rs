@@ -205,7 +205,7 @@ pub(super) fn build_navbar(
         doc,
         ICON_CROSSHAIR_SIMPLE,
         "h-5 w-5",
-        "Center View (C)",
+        "Center View",
         "recenter-button",
     )?;
     recenter_btn.set_attribute("data-tour", "recenter")?;

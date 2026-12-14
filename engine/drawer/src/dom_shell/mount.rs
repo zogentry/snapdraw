@@ -315,14 +315,11 @@ fn mount_viewport(
 ) -> Result<CanvasViewport, JsValue> {
     let pointer_cb = Closure::wrap(Box::new({
         let cb = Rc::clone(&actions.on_pointer);
-        move |kind: String,
-              sx: f64,
-              sy: f64,
-              wx: f64,
-              wy: f64,
-              button: f64,
-              shift: bool,
-              ctrl_or_meta: bool| {
+        move |kind: String, sx: f64, sy: f64, wx: f64, wy: f64, button: f64, mods: f64| {
+            let m = mods as u32;
+            let shift = (m & 1) != 0;
+            let ctrl_or_meta = (m & 2) != 0;
+            let alt = (m & 4) != 0;
             cb(
                 &kind,
                 sx,
@@ -332,16 +329,15 @@ fn mount_viewport(
                 button as i32,
                 shift,
                 ctrl_or_meta,
-                false,
+                alt,
             );
         }
     })
-        as Box<dyn FnMut(String, f64, f64, f64, f64, f64, bool, bool)>);
+        as Box<dyn FnMut(String, f64, f64, f64, f64, f64, f64)>);
     let wheel_cb = Closure::wrap(Box::new({
         let cb = Rc::clone(&actions.on_wheel);
-        move |sx: f64, sy: f64, _dx: f64, dy: f64, _ctrl: bool| {
-            let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
-            cb(sx, sy, factor, dy);
+        move |sx: f64, sy: f64, dx: f64, dy: f64, ctrl: bool| {
+            cb(sx, sy, dx, dy, ctrl);
         }
     }) as Box<dyn FnMut(f64, f64, f64, f64, bool)>);
     let pointer_fn: Function = pointer_cb.as_ref().unchecked_ref::<Function>().clone();
@@ -513,9 +509,13 @@ fn mount_project_list(
 ) -> Result<Rc<RefCell<ProjectTableList>>, JsValue> {
     let sel_cb = Closure::wrap(Box::new({
         let cb = Rc::clone(&actions.on_project_select);
-        move |id: JsValue, _: JsValue| {
+        move |id: JsValue, ev: JsValue| {
             if let Some(s) = id.as_string() {
-                cb(&s);
+                let (shift, ctrl_or_meta) =
+                    ev.dyn_ref::<MouseEvent>().map_or((false, false), |me| {
+                        (me.shift_key(), me.ctrl_key() || me.meta_key())
+                    });
+                cb(&s, shift, ctrl_or_meta);
             }
         }
     }) as Box<dyn FnMut(JsValue, JsValue)>);

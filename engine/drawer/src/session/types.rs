@@ -96,6 +96,7 @@ pub enum PointerKind {
     Move,
     Up,
     Cancel,
+    Leave,
 }
 
 impl PointerKind {
@@ -106,6 +107,7 @@ impl PointerKind {
             "pointermove" | "move" => Some(Self::Move),
             "pointerup" | "up" => Some(Self::Up),
             "pointercancel" | "cancel" => Some(Self::Cancel),
+            "mouseleave" | "leave" => Some(Self::Leave),
             _ => None,
         }
     }
@@ -299,6 +301,36 @@ pub struct DragGrowState {
     pub preview: Option<HoverPlan>,
 }
 
+/// Snapshot of selected IDs saved before an in-place duplicate-drag for clean cancel rollback.
+#[derive(Debug, Clone, Default)]
+pub struct SavedSelection {
+    pub atom_ids: Vec<AtomId>,
+    pub text_ids: Vec<String>,
+    pub arrow_ids: Vec<String>,
+    pub rect_ids: Vec<String>,
+}
+
+/// Target under the pointer when pressing down with `Alt` or `Ctrl/Cmd` on a selected item.
+#[derive(Debug, Clone)]
+pub enum PendingDuplicateTarget {
+    Atom(AtomId),
+    Bond(AtomId, AtomId),
+    Text(String),
+    Arrow(String),
+    Rect(String),
+}
+
+/// Deferred duplicate-and-drag state waiting for the 6px movement threshold so static
+/// `Ctrl/Cmd+Click` toggles still fire cleanly on release.
+#[derive(Debug, Clone)]
+pub struct PendingDuplicateDragSession {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub target: PendingDuplicateTarget,
+    pub ctrl_or_meta: bool,
+    pub shift: bool,
+}
+
 /// Active selected-items translation drag committed atomically on release.
 #[derive(Debug, Clone)]
 pub struct SelectionDragSession {
@@ -309,6 +341,7 @@ pub struct SelectionDragSession {
     pub origin_arrows: HashMap<String, (Point, Point)>,
     pub origin_rects: HashMap<String, Point>,
     pub moved: bool,
+    pub cancel_selection: Option<SavedSelection>,
 }
 
 /// Active free-text annotation drag session under `tool == "text"`.
@@ -461,6 +494,7 @@ pub enum InteractionState {
         points: Vec<f64>,
     },
     DragGrow(DragGrowState),
+    PendingDuplicateDrag(PendingDuplicateDragSession),
     SelectionDrag(SelectionDragSession),
     TextDrag(TextDragSession),
     PendingTextCreate {
@@ -530,6 +564,7 @@ impl InteractionState {
             Self::Marquee { .. } => "marquee",
             Self::Lasso { .. } => "lasso",
             Self::DragGrow(_) => "drag-grow",
+            Self::PendingDuplicateDrag(_) => "pending-duplicate-drag",
             Self::SelectionDrag(_) => "selection-drag",
             Self::TextDrag(_) => "text-drag",
             Self::PendingTextCreate { .. } => "pending-text-create",

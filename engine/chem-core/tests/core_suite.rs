@@ -3722,3 +3722,374 @@ M  END"#.trim_start_matches('\n'),
         "expected vertical SDF offset ~180px preserved, got m1_y={m1_y}, m2_y={m2_y}"
     );
 }
+
+#[test]
+fn outward_only_ring_fusion_and_chordless_side_occupancy() {
+    use snapdraw_core::scene::{
+        edge_ring_side_occupancy, plan_template_hover, RingTemplateGeometry,
+    };
+
+    // 1. Acyclic bond has (false, false) and remains unbiased on both sides
+    let mut acyc = SceneSnapshot::empty();
+    let m = MoleculeId::new("mol-1");
+    let a1 = acyc.allocate_atom_id();
+    let a2 = acyc.allocate_atom_id();
+    acyc.atoms
+        .push(AtomNode::carbon(a1, 200.0, 200.0, m.clone()));
+    acyc.atoms.push(AtomNode::carbon(a2, 227.0, 200.0, m));
+    acyc.bonds.push(BondEdge::single(BondId(1), a1, a2));
+    assert_eq!(edge_ring_side_occupancy(&acyc, a1, a2), (false, false));
+    let up_plan = plan_hover(
+        &acyc,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: false,
+        },
+        213.5,
+        194.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    let dn_plan = plan_hover(
+        &acyc,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: false,
+        },
+        213.5,
+        206.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(up_plan.mode, HoverMode::Fused);
+    assert_eq!(dn_plan.mode, HoverMode::Fused);
+    let up_cy = up_plan.new_atoms.iter().map(|p| p.y).sum::<f64>() / 4.0;
+    let dn_cy = dn_plan.new_atoms.iter().map(|p| p.y).sum::<f64>() / 4.0;
+    assert!(
+        up_cy < 200.0 && dn_cy > 200.0,
+        "acyclic bond must flip sides freely"
+    );
+
+    // 2. Single benzene ring: every bond is single-sided, and inward hover/drag/template/place_ring_fused ALWAYS place outward
+    let mut benz = SceneSnapshot::empty();
+    place_ring_blank(&mut benz, 200.0, 200.0, 6, true, DEFAULT_BOND_LENGTH).unwrap();
+    let bz_center = Point::new(
+        benz.atoms.iter().map(|a| a.x).sum::<f64>() / 6.0,
+        benz.atoms.iter().map(|a| a.y).sum::<f64>() / 6.0,
+    );
+    for b in &benz.bonds {
+        let (hp, hn) = edge_ring_side_occupancy(&benz, b.a, b.b);
+        assert!(
+            hp ^ hn,
+            "benzene bond {:?} must be single-sided: ({hp}, {hn})",
+            b.id
+        );
+    }
+    let b0 = benz.bonds[0].clone();
+    let b0_a = benz.atoms.iter().find(|a| a.id == b0.a).unwrap().pos();
+    let b0_b = benz.atoms.iter().find(|a| a.id == b0.b).unwrap().pos();
+    let mid = Point::new(0.5 * (b0_a.x + b0_b.x), 0.5 * (b0_a.y + b0_b.y));
+    // Point INWARD toward benzene center (5.8px inward: > 2.5px dead-center and <= 8.0px HIT_BOND_DISTANCE)
+    let inward_x = mid.x + (bz_center.x - mid.x) * 0.25;
+    let inward_y = mid.y + (bz_center.y - mid.y) * 0.25;
+    let ring6_tool = DrawingTool::Ring {
+        sides: 6,
+        aromatic: true,
+    };
+
+    let hover_inward = plan_hover(&benz, &ring6_tool, inward_x, inward_y, DEFAULT_BOND_LENGTH);
+    assert_eq!(hover_inward.mode, HoverMode::Fused);
+    assert_eq!(hover_inward.new_atoms.len(), 4);
+    let hov_cen = Point::new(
+        hover_inward.new_atoms.iter().map(|p| p.x).sum::<f64>() / 4.0,
+        hover_inward.new_atoms.iter().map(|p| p.y).sum::<f64>() / 4.0,
+    );
+    assert!(
+        (hov_cen.x - bz_center.x).hypot(hov_cen.y - bz_center.y) > DEFAULT_BOND_LENGTH * 1.4,
+        "hover inward on benzene bond must fuse outward, not overlap existing ring"
+    );
+
+    let drag_inward = plan_drag_grow_ring_with_snap(
+        &benz,
+        6,
+        true,
+        mid.x,
+        mid.y,
+        None,
+        Some(b0.id),
+        bz_center.x,
+        bz_center.y,
+        DEFAULT_BOND_LENGTH,
+        false,
+    );
+    assert_eq!(drag_inward.mode, HoverMode::Fused);
+    let drag_cen = Point::new(
+        drag_inward.new_atoms.iter().map(|p| p.x).sum::<f64>() / 4.0,
+        drag_inward.new_atoms.iter().map(|p| p.y).sum::<f64>() / 4.0,
+    );
+    assert!(
+        (drag_cen.x - bz_center.x).hypot(drag_cen.y - bz_center.y) > DEFAULT_BOND_LENGTH * 1.4,
+        "drag inward on benzene bond must fuse outward"
+    );
+
+    let pyr = RingTemplateGeometry {
+        name: "Pyridine",
+        atoms: &[
+            ("N", -0.866, 0.5),
+            ("C", -0.866, -0.5),
+            ("C", 0.0, -1.0),
+            ("C", 0.866, -0.5),
+            ("C", 0.866, 0.5),
+            ("C", 0.0, 1.0),
+        ],
+        bonds: &[
+            (0, 1, 2),
+            (1, 2, 1),
+            (2, 3, 2),
+            (3, 4, 1),
+            (4, 5, 2),
+            (5, 0, 1),
+        ],
+    };
+    let tpl_inward = plan_template_hover(&benz, &pyr, inward_x, inward_y, DEFAULT_BOND_LENGTH);
+    assert_eq!(tpl_inward.mode, HoverMode::Fused);
+    let tpl_cen = Point::new(
+        tpl_inward.new_atoms.iter().map(|p| p.x).sum::<f64>() / 4.0,
+        tpl_inward.new_atoms.iter().map(|p| p.y).sum::<f64>() / 4.0,
+    );
+    assert!(
+        (tpl_cen.x - bz_center.x).hypot(tpl_cen.y - bz_center.y) > DEFAULT_BOND_LENGTH * 1.4,
+        "template fused inward must also place outward"
+    );
+
+    let mut benz_direct = benz.clone();
+    let placed_ids = place_ring_fused(
+        &mut benz_direct,
+        b0.id,
+        6,
+        true,
+        bz_center.x,
+        bz_center.y,
+        DEFAULT_BOND_LENGTH,
+    )
+    .unwrap();
+    let direct_cen = Point::new(
+        placed_ids
+            .iter()
+            .map(|id| benz_direct.atoms.iter().find(|a| a.id == *id).unwrap().x)
+            .sum::<f64>()
+            / 4.0,
+        placed_ids
+            .iter()
+            .map(|id| benz_direct.atoms.iter().find(|a| a.id == *id).unwrap().y)
+            .sum::<f64>()
+            / 4.0,
+    );
+    assert!(
+        (direct_cen.x - bz_center.x).hypot(direct_cen.y - bz_center.y) > DEFAULT_BOND_LENGTH * 1.4,
+        "place_ring_fused with inward cursor must place outward"
+    );
+
+    // 3. Naphthalene shared central bond is 2-sided (true, true) and remains unbiased
+    assert_eq!(
+        edge_ring_side_occupancy(&benz_direct, b0.a, b0.b),
+        (true, true)
+    );
+    let nx = -(b0_b.y - b0_a.y) / DEFAULT_BOND_LENGTH;
+    let ny = (b0_b.x - b0_a.x) / DEFAULT_BOND_LENGTH;
+    let ring5_tool = DrawingTool::Ring {
+        sides: 5,
+        aromatic: false,
+    };
+    let side_pos = plan_hover(
+        &benz_direct,
+        &ring5_tool,
+        mid.x + nx * 5.5,
+        mid.y + ny * 5.5,
+        DEFAULT_BOND_LENGTH,
+    );
+    let side_neg = plan_hover(
+        &benz_direct,
+        &ring5_tool,
+        mid.x - nx * 5.5,
+        mid.y - ny * 5.5,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(side_pos.mode, HoverMode::Fused);
+    assert_eq!(side_neg.mode, HoverMode::Fused);
+    let cen_pos = Point::new(
+        side_pos.new_atoms.iter().map(|p| p.x).sum::<f64>() / side_pos.new_atoms.len() as f64,
+        side_pos.new_atoms.iter().map(|p| p.y).sum::<f64>() / side_pos.new_atoms.len() as f64,
+    );
+    let cen_neg = Point::new(
+        side_neg.new_atoms.iter().map(|p| p.x).sum::<f64>() / side_neg.new_atoms.len() as f64,
+        side_neg.new_atoms.iter().map(|p| p.y).sum::<f64>() / side_neg.new_atoms.len() as f64,
+    );
+    assert!(
+        (cen_pos.x - cen_neg.x).hypot(cen_pos.y - cen_neg.y) > DEFAULT_BOND_LENGTH * 1.4,
+        "shared central naphthalene bond must flip cleanly between both occupied sides"
+    );
+
+    // 4. Pentalene (fused 5+5 -> outer 8-atom perimeter): chordless check rejects composite 8-cycle
+    let mut pentalene = SceneSnapshot::empty();
+    place_ring_blank(&mut pentalene, 200.0, 200.0, 5, false, DEFAULT_BOND_LENGTH).unwrap();
+    let p_cen = Point::new(
+        pentalene.atoms.iter().map(|a| a.x).sum::<f64>() / 5.0,
+        pentalene.atoms.iter().map(|a| a.y).sum::<f64>() / 5.0,
+    );
+    let p_shared = pentalene.bonds[0].clone();
+    place_ring_fused(
+        &mut pentalene,
+        p_shared.id,
+        5,
+        false,
+        p_cen.x,
+        p_cen.y,
+        DEFAULT_BOND_LENGTH,
+    )
+    .unwrap();
+    assert_eq!(
+        edge_ring_side_occupancy(&pentalene, p_shared.a, p_shared.b),
+        (true, true)
+    );
+    for b in &pentalene.bonds {
+        if b.id == p_shared.id {
+            continue;
+        }
+        let (hp, hn) = edge_ring_side_occupancy(&pentalene, b.a, b.b);
+        assert!(
+            hp ^ hn,
+            "outer pentalene bond {:?} must remain single-sided despite 8-atom composite perimeter: ({hp}, {hn})",
+            b.id
+        );
+    }
+}
+
+#[test]
+fn bond_tool_cycles_double_triple_mixed_double_wedge_flip_and_linear_triple_extension() {
+    let mut scene = SceneSnapshot::empty();
+    let m = MoleculeId::new("mol-1");
+    let a1 = scene.allocate_atom_id();
+    let a2 = scene.allocate_atom_id();
+    let a3 = scene.allocate_atom_id();
+    scene
+        .atoms
+        .push(AtomNode::carbon(a1, 100.0, 200.0, m.clone()));
+    scene
+        .atoms
+        .push(AtomNode::carbon(a2, 127.0, 200.0, m.clone()));
+    scene.atoms.push(AtomNode::carbon(a3, 127.0, 173.0, m));
+    // a2 has degree 2, a1 has degree 1 -> smart wedge/dash orientation prefers a2 as root
+    scene.bonds.push(BondEdge::single(BondId(1), a1, a2));
+    scene.bonds.push(BondEdge::single(BondId(2), a2, a3));
+
+    // Double tool: Single -> Double(Center) -> Double(Left) -> Double(Right) -> Double(Center) (never Triple)
+    let p_double_1 = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::DoubleBond,
+        113.5,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    apply_hover_plan_with_cycle(&mut scene, &p_double_1, &DrawingTool::DoubleBond, None).unwrap();
+    assert_eq!(scene.bonds[0].order, BondOrder::Double);
+    let mut seen_orients = vec![scene.bonds[0].double_orient.unwrap()];
+    for _ in 0..4 {
+        let p = plan_hover_with_cycle_state(
+            &scene,
+            &DrawingTool::DoubleBond,
+            113.5,
+            200.0,
+            DEFAULT_BOND_LENGTH,
+            None,
+        );
+        apply_hover_plan_with_cycle(&mut scene, &p, &DrawingTool::DoubleBond, None).unwrap();
+        assert_eq!(scene.bonds[0].order, BondOrder::Double);
+        seen_orients.push(scene.bonds[0].double_orient.unwrap());
+    }
+    assert_eq!(seen_orients[0], seen_orients[3]);
+
+    // Triple tool: sets Triple when not Triple; no-op HoverMode::None when already Triple
+    let p_triple = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::TripleBond,
+        113.5,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(p_triple.mode, HoverMode::Cycle);
+    apply_hover_plan_with_cycle(&mut scene, &p_triple, &DrawingTool::TripleBond, None).unwrap();
+    assert_eq!(scene.bonds[0].order, BondOrder::Triple);
+    let p_triple_noop = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::TripleBond,
+        113.5,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(p_triple_noop.mode, HoverMode::None);
+
+    // Mixed-double tool sets DoubleEither
+    let p_de = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::DoubleEitherBond,
+        113.5,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(p_de.mode, HoverMode::Cycle);
+    apply_hover_plan_with_cycle(&mut scene, &p_de, &DrawingTool::DoubleEitherBond, None).unwrap();
+    assert_eq!(scene.bonds[0].order, BondOrder::Double);
+    assert_eq!(scene.bonds[0].stereo, BondStereo::DoubleEither);
+
+    // Wedge tool sets Wedge with smart orientation (narrow root at higher-degree a2), then flips on repeat click
+    let p_wedge = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::WedgeBond,
+        113.5,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    apply_hover_plan_with_cycle(&mut scene, &p_wedge, &DrawingTool::WedgeBond, None).unwrap();
+    assert_eq!(scene.bonds[0].order, BondOrder::Single);
+    assert_eq!(scene.bonds[0].stereo, BondStereo::Wedge);
+    assert_eq!(
+        scene.bonds[0].a, a2,
+        "smart orientation must place narrow root on heavier vertex a2"
+    );
+    assert_eq!(scene.bonds[0].b, a1);
+
+    let p_wedge_flip = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::WedgeBond,
+        113.5,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(p_wedge_flip.mode, HoverMode::Cycle);
+    apply_hover_plan_with_cycle(&mut scene, &p_wedge_flip, &DrawingTool::WedgeBond, None).unwrap();
+    assert_eq!(scene.bonds[0].stereo, BondStereo::Wedge);
+    assert_eq!(
+        scene.bonds[0].a, a1,
+        "second click with wedge tool must flip direction"
+    );
+    assert_eq!(scene.bonds[0].b, a2);
+
+    // Clicking single-neighbor atom a1 with TripleBond extends 180° linearly left (73.0, 200.0)
+    let p_tri_ext = plan_hover_with_cycle_state(
+        &scene,
+        &DrawingTool::TripleBond,
+        100.0,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+    );
+    assert_eq!(p_tri_ext.mode, HoverMode::Extend);
+    assert_eq!(p_tri_ext.new_bonds[0].order, BondOrder::Triple);
+    assert!((p_tri_ext.new_atoms[0].x - (100.0 - DEFAULT_BOND_LENGTH)).abs() < 1e-6);
+    assert!((p_tri_ext.new_atoms[0].y - 200.0).abs() < 1e-6);
+}

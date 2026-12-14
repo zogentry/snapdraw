@@ -452,6 +452,13 @@ impl ChemistryToolbar {
                     };
                     ov.borrow_mut().close_menu();
                     dispatch_control_click(&button, &active, &choose_c, &action_c);
+                    if e.dyn_ref::<web_sys::MouseEvent>()
+                        .is_some_and(|me| me.detail() > 0)
+                    {
+                        if let Ok(hb) = button.dyn_into::<HtmlElement>() {
+                            let _ = hb.blur();
+                        }
+                    }
                     Ok(())
                 },
             )?);

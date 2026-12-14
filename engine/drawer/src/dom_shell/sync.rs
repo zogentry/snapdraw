@@ -508,6 +508,7 @@ impl DomShell {
             .hovered_mol_id
             .as_ref()
             .map(|m| m.0.clone())
+            .or_else(|| session.hovered_canvas_mol_id().map(|m| m.0))
             .or_else(|| session.hovered_text_id.clone())
             .or_else(|| session.hovered_arrow_id.clone())
             .or_else(|| session.hovered_rect_id.clone());

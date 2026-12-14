@@ -4,7 +4,7 @@ use snapdraw_core::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
 use snapdraw_core::model::{ArrowKind, ArrowNode, AtomNode, Point, TextNode, VisualRectNode};
-use snapdraw_core::scene::{hit_atom, HoverPlan};
+use snapdraw_core::scene::{HoverPlan, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE};
 
 pub(super) struct VisualRectSpec {
     pub x: f64,
@@ -335,6 +335,9 @@ impl DrawerSession {
     pub fn hit_text(&self, wx: f64, wy: f64) -> Option<String> {
         let pad = 4.0;
         for txt in self.scene.texts.iter().rev() {
+            if self.hidden_molecules.contains(&txt.id) {
+                continue;
+            }
             let [x, y, w, h] = self.text_bounds(txt);
             if wx >= x - pad && wx <= x + w + pad && wy >= y - pad && wy <= y + h + pad {
                 return Some(txt.id.clone());
@@ -503,13 +506,44 @@ impl DrawerSession {
         };
     }
 
-    /// Handle canvas double-click (`true` if an existing text annotation opened inline editing).
+    /// Handle canvas double-click (`true` if a connected component was selected or an existing
+    /// text annotation opened inline editing).
     pub fn handle_double_click(&mut self, wx: f64, wy: f64) -> bool {
-        if hit_atom(&self.scene, wx, wy).is_some() {
-            return false;
+        if let Some(atom) = super::pointer::hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        ) {
+            let comp = self.connected_component_of(atom.id);
+            self.select_atoms(&comp);
+            self.hovered_mol_id = None;
+            self.hovered_text_id = None;
+            self.hovered_arrow_id = None;
+            self.hovered_rect_id = None;
+            return true;
         }
         if let Some(tid) = self.hit_text(wx, wy) {
             return self.open_text_editor_for(&tid);
+        }
+        if let Some(bond) = super::pointer::hit_visible_bond(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_BOND_DISTANCE,
+            None,
+            None,
+        ) {
+            let comp = self.connected_component_of(bond.a);
+            self.select_atoms(&comp);
+            self.hovered_mol_id = None;
+            self.hovered_text_id = None;
+            self.hovered_arrow_id = None;
+            self.hovered_rect_id = None;
+            return true;
         }
         false
     }

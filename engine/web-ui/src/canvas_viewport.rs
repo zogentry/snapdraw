@@ -100,9 +100,10 @@ impl CanvasViewport {
             .ok_or_else(|| JsValue::from_str("CanvasViewport mount has no ownerDocument"))?;
         let canvas: HtmlCanvasElement = doc.create_element("canvas")?.dyn_into()?;
         canvas.set_attribute("data-rust-viewport", "true")?;
+        canvas.set_attribute("tabindex", "-1")?;
         canvas.set_attribute(
             "style",
-            "width: 100%; height: 100%; display: block; touch-action: none; user-select: none;",
+            "width: 100%; height: 100%; display: block; touch-action: none; user-select: none; outline: none;",
         )?;
         let ctx: CanvasRenderingContext2d = canvas
             .get_context("2d")?
@@ -112,7 +113,7 @@ impl CanvasViewport {
 
         let camera = Rc::new(Cell::new(Camera::default()));
         let target: web_sys::EventTarget = canvas.clone().into();
-        let mut listeners = Vec::with_capacity(5);
+        let mut listeners = Vec::with_capacity(6);
 
         for kind in ["pointerdown", "pointermove", "pointerup", "pointercancel"] {
             let cb = on_pointer.clone();
@@ -122,10 +123,21 @@ impl CanvasViewport {
                 let Ok(pe) = event.dyn_into::<PointerEvent>() else {
                     return Ok(());
                 };
+                if kind == "pointerdown" {
+                    let _ = c.focus();
+                    let _ = c.set_pointer_capture(pe.pointer_id());
+                } else if (kind == "pointerup" || kind == "pointercancel")
+                    && c.has_pointer_capture(pe.pointer_id())
+                {
+                    let _ = c.release_pointer_capture(pe.pointer_id());
+                }
                 let rect = c.get_bounding_client_rect();
                 let sx = pe.client_x() as f64 - rect.left();
                 let sy = pe.client_y() as f64 - rect.top();
                 let (wx, wy) = cam.get().screen_to_world(sx, sy);
+                let mods = u32::from(pe.shift_key())
+                    | (u32::from(pe.ctrl_key() || pe.meta_key()) << 1)
+                    | (u32::from(pe.alt_key()) << 2);
                 let args = Array::new();
                 args.push(&JsValue::from_str(kind));
                 args.push(&JsValue::from_f64(sx));
@@ -133,12 +145,30 @@ impl CanvasViewport {
                 args.push(&JsValue::from_f64(wx));
                 args.push(&JsValue::from_f64(wy));
                 args.push(&JsValue::from_f64(pe.button() as f64));
-                args.push(&JsValue::from_bool(pe.shift_key()));
-                args.push(&JsValue::from_bool(pe.ctrl_key() || pe.meta_key()));
-                args.push(&JsValue::from_bool(pe.alt_key()));
+                args.push(&JsValue::from_f64(f64::from(mods)));
                 cb.apply(&JsValue::UNDEFINED, &args)?;
                 Ok(())
             })?);
+        }
+
+        {
+            let cb = on_pointer;
+            listeners.push(Listener::attach(
+                &target,
+                "mouseleave",
+                move |_event: Event| {
+                    let args = Array::new();
+                    args.push(&JsValue::from_str("mouseleave"));
+                    args.push(&JsValue::from_f64(0.0));
+                    args.push(&JsValue::from_f64(0.0));
+                    args.push(&JsValue::from_f64(0.0));
+                    args.push(&JsValue::from_f64(0.0));
+                    args.push(&JsValue::from_f64(0.0));
+                    args.push(&JsValue::from_f64(0.0));
+                    cb.apply(&JsValue::UNDEFINED, &args)?;
+                    Ok(())
+                },
+            )?);
         }
 
         {
