@@ -35,9 +35,16 @@ struct ParsedBracketAtom {
     chiral: SmilesChiral,
 }
 
+#[derive(Clone, Copy)]
+enum SmilesLigandSlot {
+    Bond(usize),
+    ImplicitH,
+}
+
 struct RingOpen {
     atom_idx: usize,
     bond_spec: SmilesBondSpec,
+    open_slot_pos: usize,
 }
 
 fn parse_bracket_isotope(content: &str, bytes: &[u8], i: &mut usize) -> Option<u32> {
@@ -164,6 +171,17 @@ fn parse_bracket_atom(content: &str) -> Result<ParsedBracketAtom, CoreError> {
     let chiral = parse_bracket_chiral(bytes, &mut i);
     let explicit_h = parse_bracket_explicit_h(content, bytes, &mut i);
     let charge = parse_bracket_charge(content, bytes, &mut i);
+    if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() {
+        return Err(CoreError::InvalidInput(format!(
+            "Invalid SMILES bracket atom [{content}]"
+        )));
+    }
 
     Ok(ParsedBracketAtom {
         element,
@@ -227,6 +245,7 @@ struct SmilesBuilder {
     atom_aromatic: Vec<bool>,
     atom_exp_h: Vec<Option<u32>>,
     atom_chiral: Vec<SmilesChiral>,
+    atom_chiral_ligands: Vec<Vec<SmilesLigandSlot>>,
     bond_pairs: Vec<(usize, usize)>,
     bond_orders: Vec<BondOrder>,
     bond_arom: Vec<bool>,
@@ -246,6 +265,7 @@ impl SmilesBuilder {
             atom_aromatic: Vec::new(),
             atom_exp_h: Vec::new(),
             atom_chiral: Vec::new(),
+            atom_chiral_ligands: Vec::new(),
             bond_pairs: Vec::new(),
             bond_orders: Vec::new(),
             bond_arom: Vec::new(),
@@ -257,9 +277,20 @@ impl SmilesBuilder {
         }
     }
 
-    fn push_bond(&mut self, u: usize, v: usize, spec: SmilesBondSpec) {
+    fn record_bond_slot(&mut self, atom_idx: usize, bond_idx: usize) {
+        let slots = &mut self.atom_chiral_ligands[atom_idx];
+        slots.push(SmilesLigandSlot::Bond(bond_idx));
+        if slots.len() == 1
+            && !matches!(self.atom_chiral[atom_idx], SmilesChiral::None)
+            && self.atom_exp_h[atom_idx] == Some(1)
+        {
+            slots.push(SmilesLigandSlot::ImplicitH);
+        }
+    }
+
+    fn push_bond(&mut self, u: usize, v: usize, spec: SmilesBondSpec) -> Option<usize> {
         if u == v {
-            return;
+            return None;
         }
         let (order, is_arom, dir) = match spec {
             SmilesBondSpec::Explicit(ord) => (ord, false, None),
@@ -274,10 +305,12 @@ impl SmilesBuilder {
                 }
             }
         };
+        let bi = self.bond_pairs.len();
         self.bond_pairs.push((u, v));
         self.bond_orders.push(order);
         self.bond_arom.push(is_arom);
         self.bond_dirs.push(dir);
+        Some(bi)
     }
 
     fn push_atom_and_connect(&mut self, spec: NewSmilesAtom) {
@@ -288,6 +321,7 @@ impl SmilesBuilder {
         self.atom_aromatic.push(spec.aromatic);
         self.atom_exp_h.push(spec.exp_h);
         self.atom_chiral.push(spec.chiral);
+        self.atom_chiral_ligands.push(Vec::new());
         self.atoms.push(AtomNode {
             id: AtomId((idx + 1) as u64),
             x: 0.0,
@@ -299,7 +333,10 @@ impl SmilesBuilder {
             molecule_id: MoleculeId::new("mol-1"),
         });
         if let Some(prev_idx) = self.current {
-            self.push_bond(prev_idx, idx, self.pending_bond);
+            if let Some(bi) = self.push_bond(prev_idx, idx, self.pending_bond) {
+                self.record_bond_slot(prev_idx, bi);
+                self.record_bond_slot(idx, bi);
+            }
         }
         self.current = Some(idx);
         self.pending_bond = SmilesBondSpec::Implicit;
@@ -339,13 +376,29 @@ impl SmilesBuilder {
                 SmilesBondSpec::Implicit => open.bond_spec,
                 other => other,
             };
-            self.push_bond(open.atom_idx, curr_idx, spec);
+            if let Some(bi) = self.push_bond(open.atom_idx, curr_idx, spec) {
+                if let Some(slot) =
+                    self.atom_chiral_ligands[open.atom_idx].get_mut(open.open_slot_pos)
+                {
+                    *slot = SmilesLigandSlot::Bond(bi);
+                }
+                self.record_bond_slot(curr_idx, bi);
+            }
         } else {
+            let open_slot_pos = self.atom_chiral_ligands[curr_idx].len();
+            self.atom_chiral_ligands[curr_idx].push(SmilesLigandSlot::Bond(usize::MAX));
+            if open_slot_pos == 0
+                && !matches!(self.atom_chiral[curr_idx], SmilesChiral::None)
+                && self.atom_exp_h[curr_idx] == Some(1)
+            {
+                self.atom_chiral_ligands[curr_idx].push(SmilesLigandSlot::ImplicitH);
+            }
             self.ring_closures.insert(
                 ring_num,
                 RingOpen {
                     atom_idx: curr_idx,
                     bond_spec: self.pending_bond,
+                    open_slot_pos,
                 },
             );
         }
@@ -451,8 +504,39 @@ impl SmilesBuilder {
     }
 }
 
+fn det3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+}
+
+fn ligand_unit_vec(
+    slot: SmilesLigandSlot,
+    center_idx: usize,
+    bond_pairs: &[(usize, usize)],
+    atoms: &[AtomNode],
+    wedge_bi: Option<usize>,
+    z_val: f64,
+) -> Option<[f64; 3]> {
+    match slot {
+        SmilesLigandSlot::ImplicitH => Some([0.0, 0.0, 0.0]),
+        SmilesLigandSlot::Bond(bi) => {
+            let &(u, v) = bond_pairs.get(bi)?;
+            let other = if u == center_idx { v } else { u };
+            let dx = atoms[other].x - atoms[center_idx].x;
+            let dy = -(atoms[other].y - atoms[center_idx].y);
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                return None;
+            }
+            let z = if wedge_bi == Some(bi) { z_val } else { 0.0 };
+            Some([dx / len, dy / len, z])
+        }
+    }
+}
+
 fn apply_chiral_wedges(
     atom_chiral: &[SmilesChiral],
+    atom_chiral_ligands: &[Vec<SmilesLigandSlot>],
     bond_pairs: &[(usize, usize)],
     atoms: &[AtomNode],
     bonds: &mut [BondEdge],
@@ -461,18 +545,98 @@ fn apply_chiral_wedges(
         if matches!(chiral, SmilesChiral::None) {
             continue;
         }
-        if let Some((bi, &(u, v))) = bond_pairs.iter().enumerate().find(|(bi, &(a, b))| {
-            (a == center_idx || b == center_idx) && bonds[*bi].order == BondOrder::Single
-        }) {
+        let slots = &atom_chiral_ligands[center_idx];
+        let mut candidates: Vec<usize> = bond_pairs
+            .iter()
+            .enumerate()
+            .filter(|&(bi, &(a, b))| {
+                (a == center_idx || b == center_idx) && bonds[bi].order == BondOrder::Single
+            })
+            .map(|(bi, _)| bi)
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let valid_four = slots.len() == 4
+            && slots
+                .iter()
+                .all(|s| !matches!(s, SmilesLigandSlot::Bond(usize::MAX)));
+
+        let mut best_bi = candidates[0];
+        let mut best_vol = 0.0f64;
+        let mut best_score = (false, false, false, false, -1i64);
+
+        for &bi in &candidates {
+            let (u, v) = bond_pairs[bi];
             let other = if u == center_idx { v } else { u };
-            bonds[bi].a = atoms[center_idx].id;
-            bonds[bi].b = atoms[other].id;
-            bonds[bi].stereo = match chiral {
+            let not_already_stereo = bonds[bi].stereo == BondStereo::None;
+            let is_exocyclic =
+                !bfs_reachable_without_bond(center_idx, bi, atoms.len(), bond_pairs)[other];
+            let other_not_chiral = matches!(atom_chiral[other], SmilesChiral::None);
+
+            let vol = if valid_four {
+                let v0 = ligand_unit_vec(slots[0], center_idx, bond_pairs, atoms, Some(bi), 1.0);
+                let v1 = ligand_unit_vec(slots[1], center_idx, bond_pairs, atoms, Some(bi), 1.0);
+                let v2 = ligand_unit_vec(slots[2], center_idx, bond_pairs, atoms, Some(bi), 1.0);
+                let v3 = ligand_unit_vec(slots[3], center_idx, bond_pairs, atoms, Some(bi), 1.0);
+                if let (Some(a), Some(b), Some(c), Some(d)) = (v0, v1, v2, v3) {
+                    det3(
+                        [a[0] - d[0], a[1] - d[1], a[2] - d[2]],
+                        [b[0] - d[0], b[1] - d[1], b[2] - d[2]],
+                        [c[0] - d[0], c[1] - d[1], c[2] - d[2]],
+                    )
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let score = (
+                not_already_stereo,
+                is_exocyclic,
+                other_not_chiral,
+                vol.abs() > 1e-3,
+                (vol.abs() * 1e6).round() as i64,
+            );
+            if score > best_score {
+                best_score = score;
+                best_bi = bi;
+                best_vol = vol;
+            }
+        }
+        candidates.clear();
+
+        let (u, v) = bond_pairs[best_bi];
+        let other = if u == center_idx { v } else { u };
+        bonds[best_bi].a = atoms[center_idx].id;
+        bonds[best_bi].b = atoms[other].id;
+        bonds[best_bi].stereo = if best_vol.abs() >= 1e-5 {
+            match chiral {
+                SmilesChiral::AtAt => {
+                    if best_vol < 0.0 {
+                        BondStereo::Wedge
+                    } else {
+                        BondStereo::Dash
+                    }
+                }
+                SmilesChiral::At => {
+                    if best_vol > 0.0 {
+                        BondStereo::Wedge
+                    } else {
+                        BondStereo::Dash
+                    }
+                }
+                SmilesChiral::None => BondStereo::None,
+            }
+        } else {
+            match chiral {
                 SmilesChiral::AtAt => BondStereo::Wedge,
                 SmilesChiral::At => BondStereo::Dash,
                 SmilesChiral::None => BondStereo::None,
-            };
-        }
+            }
+        };
     }
 }
 
@@ -650,17 +814,18 @@ pub fn parse_smiles(input: &str) -> Result<SceneSnapshot, CoreError> {
         layout_2d_graph(&mut atoms, &bonds, IMPORT_CENTER_X, IMPORT_CENTER_Y);
     }
 
-    apply_chiral_wedges(
-        &builder.atom_chiral,
-        &builder.bond_pairs,
-        &atoms,
-        &mut bonds,
-    );
     apply_alkene_ez_geometry(
         &mut atoms,
         &builder.bond_pairs,
         &builder.bond_orders,
         &builder.bond_dirs,
+    );
+    apply_chiral_wedges(
+        &builder.atom_chiral,
+        &builder.atom_chiral_ligands,
+        &builder.bond_pairs,
+        &atoms,
+        &mut bonds,
     );
     assign_molecule_ids(&mut atoms, &bonds);
     let next_molecule_seq = count_distinct_molecules(&atoms);

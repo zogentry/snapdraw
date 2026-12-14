@@ -670,6 +670,7 @@ impl DrawerSession {
             if let Some(a) = draft.atoms.iter_mut().find(|a| a.id == atom_id) {
                 a.element = el.to_owned();
                 a.label = None;
+                a.isotope = None;
                 if let Some(ch) = charge {
                     a.charge = ch.clamp(-4, 4);
                 }

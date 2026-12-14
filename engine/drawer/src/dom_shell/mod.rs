@@ -42,7 +42,7 @@ use web_sys::{
 pub type AtomActionCb = Rc<dyn Fn(AtomId, &str)>;
 pub type CanvasActionCb = Rc<dyn Fn(&str, f64, f64)>;
 pub type PointerCb = Rc<dyn Fn(&str, f64, f64, f64, f64, i32, bool, bool, bool)>;
-pub type ExportCb = Rc<dyn Fn(Option<String>, &str, &str)>;
+pub type ExportCb = Rc<dyn Fn(Option<String>, &str, &str) -> bool>;
 pub type ElementSelectCb = Rc<dyn Fn(&str, Option<AtomId>)>;
 pub type TemplateSelectCb = Rc<dyn Fn(&str, Option<f64>, Option<f64>)>;
 pub type TextCommitCb = Rc<dyn Fn(Option<String>, f64, f64, String)>;

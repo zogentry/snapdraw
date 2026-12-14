@@ -1,6 +1,6 @@
 use super::common::{
     assign_molecule_ids, build_bond_edges, count_distinct_molecules, kekulize_aromatic_bonds,
-    normalize_atom_symbol, IMPORT_CENTER_X, IMPORT_CENTER_Y,
+    normalize_atom_symbol_with_iso, IMPORT_CENTER_X, IMPORT_CENTER_Y,
 };
 use crate::elements::element_by_symbol;
 use crate::layout::normalize_scene_scale;
@@ -101,7 +101,7 @@ impl V3000Builder {
         let sym_raw = tokens[1];
         let x: f64 = tokens[2].parse().unwrap_or(0.0);
         let y: f64 = tokens[3].parse().unwrap_or(0.0);
-        let (elem, custom_label) = normalize_atom_symbol(sym_raw);
+        let (elem, custom_label, derived_iso) = normalize_atom_symbol_with_iso(sym_raw, false);
         let mut charge = 0i32;
         let mut isotope: Option<u32> = None;
         for kv in tokens.iter().skip(6) {
@@ -111,6 +111,7 @@ impl V3000Builder {
                 isotope = m.parse().ok();
             }
         }
+        let isotope = isotope.or(derived_iso);
         let aid = AtomId(self.next_atom);
         self.next_atom += 1;
         self.atom_id_map.insert(src_id, aid);
@@ -275,7 +276,7 @@ fn parse_v2000_atoms(
         let x: f64 = slice_cols(line, 0, 10).parse().unwrap_or(0.0);
         let y: f64 = slice_cols(line, 10, 20).parse().unwrap_or(0.0);
         let sym_raw = slice_cols(line, 31, 34);
-        let (elem, label) = normalize_atom_symbol(sym_raw);
+        let (elem, label, iso) = normalize_atom_symbol_with_iso(sym_raw, false);
         let chg_code: i32 = slice_cols(line, 36, 39).parse().unwrap_or(0);
         let charge = map_mol_v2000_charge(chg_code);
         atom_elements.push(element_by_symbol(&elem).map_or("C", |e| e.symbol));
@@ -286,7 +287,7 @@ fn parse_v2000_atoms(
             element: elem,
             label,
             charge,
-            isotope: None,
+            isotope: iso,
             molecule_id: MoleculeId::new("mol-1"),
         });
     }
@@ -386,9 +387,12 @@ fn apply_v2000_alias(
     if alias.is_empty() {
         return;
     }
-    let (elem, lbl) = normalize_atom_symbol(alias);
+    let (elem, lbl, iso) = normalize_atom_symbol_with_iso(alias, true);
     atoms[atom_1based - 1].element = elem.clone();
     atoms[atom_1based - 1].label = lbl.or_else(|| Some(alias.to_owned()));
+    if let Some(m) = iso {
+        atoms[atom_1based - 1].isotope.get_or_insert(m);
+    }
     atom_elements[atom_1based - 1] = element_by_symbol(&elem).map_or("C", |e| e.symbol);
 }
 
@@ -586,6 +590,69 @@ fn recenter_atoms(atoms: &mut [AtomNode]) {
     }
 }
 
+fn parse_sdf_tag_f64(rec: &str, tag_name: &str) -> Option<f64> {
+    let mut expecting_value = false;
+    for line in rec.lines() {
+        let trimmed = line.trim();
+        if expecting_value {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('>') {
+                return None;
+            }
+            return trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
+        }
+        if trimmed.starts_with('>') {
+            if let (Some(open), Some(close)) = (trimmed.find('<'), trimmed.rfind('>')) {
+                if close > open && trimmed[open + 1..close].trim() == tag_name {
+                    expecting_value = true;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn append_sdf_record_at_offset(
+    sub: SceneSnapshot,
+    offset_x: f64,
+    offset_y: f64,
+    next_atom: &mut u64,
+    next_bond: &mut u64,
+    all_atoms: &mut Vec<AtomNode>,
+    all_bonds: &mut Vec<BondEdge>,
+) {
+    if sub.atoms.is_empty() {
+        return;
+    }
+    let n = sub.atoms.len() as f64;
+    let cx = sub.atoms.iter().map(|a| a.x).sum::<f64>() / n;
+    let cy = sub.atoms.iter().map(|a| a.y).sum::<f64>() / n;
+    let dx = offset_x - cx;
+    let dy = offset_y - cy;
+
+    let mut id_remap = HashMap::with_capacity(sub.atoms.len());
+    for mut a in sub.atoms {
+        let new_id = AtomId(*next_atom);
+        *next_atom += 1;
+        id_remap.insert(a.id, new_id);
+        a.id = new_id;
+        a.x += dx;
+        a.y += dy;
+        all_atoms.push(a);
+    }
+    for mut b in sub.bonds {
+        if let (Some(&na), Some(&nb)) = (id_remap.get(&b.a), id_remap.get(&b.b)) {
+            b.id = BondId(*next_bond);
+            *next_bond += 1;
+            b.a = na;
+            b.b = nb;
+            all_bonds.push(b);
+        }
+    }
+}
+
 /// Decode an MDL multi-record `.sdf` file into a unified [`SceneSnapshot`].
 pub fn parse_sdf(input: &str) -> Result<SceneSnapshot, CoreError> {
     let records = split_sdf_records(input);
@@ -595,23 +662,46 @@ pub fn parse_sdf(input: &str) -> Result<SceneSnapshot, CoreError> {
         ));
     }
 
+    let mut parsed_records = Vec::with_capacity(records.len());
+    for rec in &records {
+        let mol_block = rec.split_once("\n>").map_or(*rec, |(head, _)| head);
+        let sub = parse_mol(mol_block)?;
+        let ox = parse_sdf_tag_f64(rec, "SNAPCHEM_OFFSET_X");
+        let oy = parse_sdf_tag_f64(rec, "SNAPCHEM_OFFSET_Y");
+        parsed_records.push((sub, ox, oy));
+    }
+
+    let all_have_offsets = parsed_records
+        .iter()
+        .all(|(_, ox, oy)| ox.is_some() && oy.is_some());
+
     let mut all_atoms = Vec::new();
     let mut all_bonds = Vec::new();
     let mut next_atom = 1u64;
     let mut next_bond = 1u64;
     let mut cursor_x = 0.0f64;
 
-    for rec in records {
-        let mol_block = rec.split_once("\n>").map_or(rec, |(head, _)| head);
-        let sub = parse_mol(mol_block)?;
-        append_sdf_record(
-            sub,
-            &mut cursor_x,
-            &mut next_atom,
-            &mut next_bond,
-            &mut all_atoms,
-            &mut all_bonds,
-        );
+    for (sub, ox, oy) in parsed_records {
+        if all_have_offsets {
+            append_sdf_record_at_offset(
+                sub,
+                ox.unwrap_or(0.0),
+                oy.unwrap_or(0.0),
+                &mut next_atom,
+                &mut next_bond,
+                &mut all_atoms,
+                &mut all_bonds,
+            );
+        } else {
+            append_sdf_record(
+                sub,
+                &mut cursor_x,
+                &mut next_atom,
+                &mut next_bond,
+                &mut all_atoms,
+                &mut all_bonds,
+            );
+        }
     }
 
     if all_atoms.is_empty() {

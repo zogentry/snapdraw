@@ -5,6 +5,7 @@ use crate::render_cache::{
     ATOM_FONT_FAMILY, ATOM_FONT_SIZE, BOND_LENGTH, BOND_SPACING, BOND_THICKNESS, BOND_WEDGE,
     DOUBLE_BOND_SHORTENING,
 };
+use snapdraw_core::abbreviations::{derive_element_from_label, expand_component_for_export};
 use snapdraw_core::elements::{cpk_color, element_by_symbol, is_element_symbol};
 use snapdraw_core::model::{
     AtomId, AtomNode, BondEdge, BondOrder, BondStereo, DoubleOrient, SceneSnapshot, TextNode,
@@ -34,15 +35,12 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Serialize a molecular component into an MDL V2000 MolBlock (compatible with internal
-/// name caching and standard `.mol` export).
-#[must_use]
-pub fn component_to_mol_block(atoms: &[&AtomNode], bonds: &[&BondEdge]) -> String {
+pub(crate) fn expanded_component_to_mol_block(atoms: &[AtomNode], bonds: &[BondEdge]) -> String {
     let mut id_to_idx: HashMap<AtomId, usize> = HashMap::with_capacity(atoms.len());
     for (idx, a) in atoms.iter().enumerate() {
         id_to_idx.insert(a.id, idx + 1);
     }
-    let comp_bonds: Vec<&&BondEdge> = bonds
+    let comp_bonds: Vec<&BondEdge> = bonds
         .iter()
         .filter(|b| id_to_idx.contains_key(&b.a) && id_to_idx.contains_key(&b.b))
         .collect();
@@ -61,6 +59,7 @@ pub fn component_to_mol_block(atoms: &[&AtomNode], bonds: &[&BondEdge]) -> Strin
 
     let mut charged: Vec<(usize, i32)> = Vec::new();
     let mut isotopes: Vec<(usize, u32)> = Vec::new();
+    let mut aliases: Vec<(usize, &str)> = Vec::new();
 
     for (i, a) in atoms.iter().enumerate() {
         let x = a.x * scale;
@@ -74,6 +73,9 @@ pub fn component_to_mol_block(atoms: &[&AtomNode], bonds: &[&BondEdge]) -> Strin
         }
         if let Some(iso) = a.isotope {
             isotopes.push((i + 1, iso));
+        }
+        if let Some(lbl) = a.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            aliases.push((i + 1, lbl));
         }
     }
 
@@ -108,18 +110,87 @@ pub fn component_to_mol_block(atoms: &[&AtomNode], bonds: &[&BondEdge]) -> Strin
             lines.push(row);
         }
     }
+    for (idx, lbl) in aliases {
+        lines.push(format!("A  {idx:>3}"));
+        lines.push(lbl.to_owned());
+    }
 
     lines.push("M  END".to_owned());
     lines.join("\n")
 }
 
-/// Export the entire scene (or a molecule subset) as an MDL V2000 `.mol` string.
+pub(crate) fn component_to_atom_bond_inputs(
+    atoms: &[AtomNode],
+    bonds: &[BondEdge],
+) -> (Vec<AtomInput>, Vec<BondInput>) {
+    let atom_inputs: Vec<AtomInput> = atoms
+        .iter()
+        .map(|a| AtomInput {
+            id: u32::try_from(a.id.0).unwrap_or(u32::MAX),
+            element: a.element.clone(),
+            charge: a.charge,
+            isotope: a.isotope,
+            x: a.x,
+            y: a.y,
+        })
+        .collect();
+    let bond_inputs: Vec<BondInput> = bonds
+        .iter()
+        .map(|b| BondInput {
+            a: u32::try_from(b.a.0).unwrap_or(u32::MAX),
+            b: u32::try_from(b.b.0).unwrap_or(u32::MAX),
+            order: b.order.as_u8(),
+            stereo: match b.stereo {
+                BondStereo::None => 0,
+                BondStereo::Wedge => 1,
+                BondStereo::Dash => 2,
+                BondStereo::Racemic => 3,
+                BondStereo::DoubleEither => 4,
+            },
+        })
+        .collect();
+    (atom_inputs, bond_inputs)
+}
+
+/// Serialize a molecular component into an MDL V2000 MolBlock (expanding any abbreviated
+/// or condensed `atom.label` groups for MOL/name-cache fidelity).
 #[must_use]
-pub fn export_scene_mol_v2000(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> String {
+pub fn component_to_mol_block(atoms: &[&AtomNode], bonds: &[&BondEdge]) -> String {
+    let (exp_atoms, exp_bonds) = expand_component_for_export(atoms, bonds);
+    expanded_component_to_mol_block(&exp_atoms, &exp_bonds)
+}
+
+fn scope_to_subscene(scene: &SceneSnapshot, scope: ExportScope<'_>) -> SceneSnapshot {
+    let atoms: Vec<AtomNode> = scene
+        .atoms
+        .iter()
+        .filter(|a| scope_includes_atom(scope, a))
+        .cloned()
+        .collect();
+    let atom_set: HashSet<AtomId> = atoms.iter().map(|a| a.id).collect();
+    let bonds: Vec<BondEdge> = scene
+        .bonds
+        .iter()
+        .filter(|b| atom_set.contains(&b.a) && atom_set.contains(&b.b))
+        .cloned()
+        .collect();
+    SceneSnapshot {
+        atoms,
+        bonds,
+        next_atom_id: scene.next_atom_id,
+        next_bond_id: scene.next_bond_id,
+        next_molecule_seq: scene.next_molecule_seq,
+        ..SceneSnapshot::empty()
+    }
+}
+
+/// Export the entire scene or an arbitrary [`ExportScope`] as an MDL V2000 `.mol` string.
+#[must_use]
+pub fn export_scene_mol_v2000_scoped(scene: &SceneSnapshot, scope: ExportScope<'_>) -> String {
     let atoms: Vec<&AtomNode> = scene
         .atoms
         .iter()
-        .filter(|a| only_mol_id.is_none_or(|id| a.molecule_id.as_str() == id))
+        .filter(|a| scope_includes_atom(scope, a))
         .collect();
     let atom_set: HashSet<AtomId> = atoms.iter().map(|a| a.id).collect();
     let bonds: Vec<&BondEdge> = scene
@@ -130,46 +201,55 @@ pub fn export_scene_mol_v2000(scene: &SceneSnapshot, only_mol_id: Option<&str>) 
     component_to_mol_block(&atoms, &bonds)
 }
 
-/// Compute pure-Rust SMILES via `snapchem-web-ui::chem_naming` for a whole scene or one molecule.
+/// Export the entire scene (or a molecule subset) as an MDL V2000 `.mol` string.
 #[must_use]
-pub fn export_scene_smiles(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> String {
-    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+pub fn export_scene_mol_v2000(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> String {
+    let scope = match only_mol_id {
+        Some(id) => ExportScope::Molecule(id),
+        None => ExportScope::All,
+    };
+    export_scene_mol_v2000_scoped(scene, scope)
+}
+
+/// Compute pure-Rust isomeric SMILES via `snapchem-web-ui::chem_naming` for an [`ExportScope`],
+/// expanding abbreviated labels and preserving stereochemistry & isotopes.
+#[must_use]
+pub fn export_scene_smiles_scoped(scene: &SceneSnapshot, scope: ExportScope<'_>) -> String {
+    let sub = scope_to_subscene(scene, scope);
+    let by_id: HashMap<AtomId, &AtomNode> = sub.atoms.iter().map(|a| (a.id, a)).collect();
     let mut parts = Vec::new();
-    for comp in connected_components(scene) {
-        let Some(first) = comp.first().and_then(|id| by_id.get(id)) else {
+    for comp in connected_components(&sub) {
+        let comp_atoms: Vec<&AtomNode> = comp
+            .iter()
+            .filter_map(|id| by_id.get(id).copied())
+            .collect();
+        if comp_atoms.is_empty() {
             continue;
-        };
-        if let Some(target_mol) = only_mol_id {
-            if first.molecule_id.as_str() != target_mol {
-                continue;
-            }
         }
         let comp_set: HashSet<AtomId> = comp.iter().copied().collect();
-        let atom_inputs: Vec<AtomInput> = comp
-            .iter()
-            .filter_map(|id| by_id.get(id))
-            .map(|a| AtomInput {
-                id: u32::try_from(a.id.0).unwrap_or(u32::MAX),
-                element: a.element.clone(),
-                charge: a.charge,
-            })
-            .collect();
-        let bond_inputs: Vec<BondInput> = scene
+        let comp_bonds: Vec<&BondEdge> = sub
             .bonds
             .iter()
             .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
-            .map(|b| BondInput {
-                a: u32::try_from(b.a.0).unwrap_or(u32::MAX),
-                b: u32::try_from(b.b.0).unwrap_or(u32::MAX),
-                order: b.order.as_u8(),
-            })
             .collect();
+        let (exp_atoms, exp_bonds) = expand_component_for_export(&comp_atoms, &comp_bonds);
+        let (atom_inputs, bond_inputs) = component_to_atom_bond_inputs(&exp_atoms, &exp_bonds);
         let analysis = analyze_molecule(atom_inputs, bond_inputs);
         if !analysis.smiles.is_empty() {
             parts.push(analysis.smiles);
         }
     }
     parts.join(".")
+}
+
+/// Compute pure-Rust SMILES via `snapchem-web-ui::chem_naming` for a whole scene or one molecule.
+#[must_use]
+pub fn export_scene_smiles(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> String {
+    let scope = match only_mol_id {
+        Some(id) => ExportScope::Molecule(id),
+        None => ExportScope::All,
+    };
+    export_scene_smiles_scoped(scene, scope)
 }
 
 /// Standard publication dark-zinc stroke hex used for light-mode PNG exports.
@@ -1118,12 +1198,13 @@ pub fn export_scene_svg(
     export_scene_svg_scoped(scene, cache, is_dark, bond_color, bg_color, scope)
 }
 
-/// Export all connected components (or a single `only_mol_id`) as a `$$$$`-delimited
-/// MDL SDF document with `SNAPCHEM_OFFSET_X` / `SNAPCHEM_OFFSET_Y` relative positioning
-/// data fields matching SnapDraw.
+/// Export all connected components (or an [`ExportScope`]) as a `$$$$`-delimited
+/// MDL SDF document with expanded labels, isomeric SMILES, and `SNAPCHEM_OFFSET_X` / `SNAPCHEM_OFFSET_Y`
+/// relative positioning data fields matching SnapDraw.
 #[must_use]
-pub fn export_scene_sdf(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> String {
-    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+pub fn export_scene_sdf_scoped(scene: &SceneSnapshot, scope: ExportScope<'_>) -> String {
+    let sub = scope_to_subscene(scene, scope);
+    let by_id: HashMap<AtomId, &AtomNode> = sub.atoms.iter().map(|a| (a.id, a)).collect();
     struct SdfRecord {
         mol_block: String,
         formula: String,
@@ -1134,15 +1215,7 @@ pub fn export_scene_sdf(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> Str
     }
     let mut records: Vec<SdfRecord> = Vec::new();
 
-    for comp in connected_components(scene) {
-        let Some(first) = comp.first().and_then(|id| by_id.get(id)) else {
-            continue;
-        };
-        if let Some(target) = only_mol_id {
-            if first.molecule_id.as_str() != target {
-                continue;
-            }
-        }
+    for comp in connected_components(&sub) {
         let comp_atoms: Vec<&AtomNode> = comp
             .iter()
             .filter_map(|id| by_id.get(id))
@@ -1152,34 +1225,20 @@ pub fn export_scene_sdf(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> Str
             continue;
         }
         let comp_set: HashSet<AtomId> = comp.iter().copied().collect();
-        let comp_bonds: Vec<&BondEdge> = scene
+        let comp_bonds: Vec<&BondEdge> = sub
             .bonds
             .iter()
             .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
             .collect();
 
-        let props = compute_component_properties(scene, &comp);
-        let atom_inputs: Vec<AtomInput> = comp_atoms
-            .iter()
-            .map(|a| AtomInput {
-                id: u32::try_from(a.id.0).unwrap_or(u32::MAX),
-                element: a.element.clone(),
-                charge: a.charge,
-            })
-            .collect();
-        let bond_inputs: Vec<BondInput> = comp_bonds
-            .iter()
-            .map(|b| BondInput {
-                a: u32::try_from(b.a.0).unwrap_or(u32::MAX),
-                b: u32::try_from(b.b.0).unwrap_or(u32::MAX),
-                order: b.order.as_u8(),
-            })
-            .collect();
+        let props = compute_component_properties(&sub, &comp);
+        let (exp_atoms, exp_bonds) = expand_component_for_export(&comp_atoms, &comp_bonds);
+        let (atom_inputs, bond_inputs) = component_to_atom_bond_inputs(&exp_atoms, &exp_bonds);
         let analysis = analyze_molecule(atom_inputs, bond_inputs);
 
         let cx = comp_atoms.iter().map(|a| a.x).sum::<f64>() / comp_atoms.len() as f64;
         let cy = comp_atoms.iter().map(|a| a.y).sum::<f64>() / comp_atoms.len() as f64;
-        let mol_block = component_to_mol_block(&comp_atoms, &comp_bonds);
+        let mol_block = expanded_component_to_mol_block(&exp_atoms, &exp_bonds);
         records.push(SdfRecord {
             mol_block,
             formula: props.formula,
@@ -1213,6 +1272,18 @@ pub fn export_scene_sdf(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> Str
     out
 }
 
+/// Export all connected components (or a single `only_mol_id`) as a `$$$$`-delimited
+/// MDL SDF document with `SNAPCHEM_OFFSET_X` / `SNAPCHEM_OFFSET_Y` relative positioning
+/// data fields matching SnapDraw.
+#[must_use]
+pub fn export_scene_sdf(scene: &SceneSnapshot, only_mol_id: Option<&str>) -> String {
+    let scope = match only_mol_id {
+        Some(id) => ExportScope::Molecule(id),
+        None => ExportScope::All,
+    };
+    export_scene_sdf_scoped(scene, scope)
+}
+
 fn cdxml_fmt(v: f64) -> String {
     if v.is_finite() {
         format!("{v:.2}")
@@ -1230,18 +1301,22 @@ fn resolve_cdxml_atom(atom: &AtomNode) -> (u8, Option<&str>, Option<u32>) {
         .unwrap_or(atom.element.as_str());
     let upper = raw.to_ascii_uppercase();
     if upper == "D" {
-        return (1, None, Some(atom.isotope.unwrap_or(2)));
+        return (1, Some("D"), Some(atom.isotope.unwrap_or(2)));
     }
     if upper == "T" {
-        return (1, None, Some(atom.isotope.unwrap_or(3)));
+        return (1, Some("T"), Some(atom.isotope.unwrap_or(3)));
     }
-    if atom.label.is_none() || is_element_symbol(raw) {
+    if atom.label.is_none() || (is_element_symbol(raw) && atom.element == raw) {
         let num = element_by_symbol(raw)
             .or_else(|| element_by_symbol(&atom.element))
             .map_or(6, |e| e.atomic_number);
         return (num, None, atom.isotope);
     }
-    (6, Some(raw), atom.isotope)
+    let derived = derive_element_from_label(raw);
+    let num = element_by_symbol(derived)
+        .or_else(|| element_by_symbol(&atom.element))
+        .map_or(6, |e| e.atomic_number);
+    (num, Some(raw), atom.isotope)
 }
 
 fn cdxml_bond_attrs(bond: &BondEdge) -> (&'static str, Option<&'static str>) {
@@ -1257,24 +1332,18 @@ fn cdxml_bond_attrs(bond: &BondEdge) -> (&'static str, Option<&'static str>) {
     }
 }
 
-/// Export the scene (or a single `only_mol_id` molecule) as a ChemDraw-compatible CDXML XML document
-/// matching SnapDraw (`CdxmlExport.service.ts`).
-pub fn export_scene_cdxml(
+/// Export an [`ExportScope`] (with optional selected arrow/rect filters) as a ChemDraw-compatible CDXML XML document.
+pub fn export_scene_cdxml_scoped(
     scene: &SceneSnapshot,
-    only_mol_id: Option<&str>,
+    scope: ExportScope<'_>,
+    arrow_filter: Option<&HashSet<String>>,
+    rect_filter: Option<&HashSet<String>>,
 ) -> Result<String, String> {
-    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let sub = scope_to_subscene(scene, scope);
+    let by_id: HashMap<AtomId, &AtomNode> = sub.atoms.iter().map(|a| (a.id, a)).collect();
     let mut fragments: Vec<(Vec<&AtomNode>, Vec<&BondEdge>)> = Vec::new();
 
-    for comp in connected_components(scene) {
-        let Some(first) = comp.first().and_then(|id| by_id.get(id)) else {
-            continue;
-        };
-        if let Some(target) = only_mol_id {
-            if first.molecule_id.as_str() != target {
-                continue;
-            }
-        }
+    for comp in connected_components(&sub) {
         let comp_atoms: Vec<&AtomNode> = comp
             .iter()
             .filter_map(|id| by_id.get(id))
@@ -1284,7 +1353,7 @@ pub fn export_scene_cdxml(
             continue;
         }
         let comp_set: HashSet<AtomId> = comp.iter().copied().collect();
-        let comp_bonds: Vec<&BondEdge> = scene
+        let comp_bonds: Vec<&BondEdge> = sub
             .bonds
             .iter()
             .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
@@ -1292,21 +1361,28 @@ pub fn export_scene_cdxml(
         fragments.push((comp_atoms, comp_bonds));
     }
 
-    let include_annotations = only_mol_id.is_none();
-    let texts = if include_annotations {
-        scene.texts.as_slice()
-    } else {
-        &[]
+    let texts: Vec<&TextNode> = scene
+        .texts
+        .iter()
+        .filter(|t| scope_includes_text(scope, t))
+        .collect();
+    let arrows: Vec<&snapdraw_core::model::ArrowNode> = match scope {
+        ExportScope::All => scene.arrows.iter().collect(),
+        ExportScope::Molecule(_) => Vec::new(),
+        ExportScope::Selection { .. } => scene
+            .arrows
+            .iter()
+            .filter(|r| arrow_filter.is_some_and(|set| set.contains(&r.id)))
+            .collect(),
     };
-    let arrows = if include_annotations {
-        scene.arrows.as_slice()
-    } else {
-        &[]
-    };
-    let rects = if include_annotations {
-        scene.rects.as_slice()
-    } else {
-        &[]
+    let rects: Vec<&snapdraw_core::model::VisualRectNode> = match scope {
+        ExportScope::All => scene.rects.iter().collect(),
+        ExportScope::Molecule(_) => Vec::new(),
+        ExportScope::Selection { .. } => scene
+            .rects
+            .iter()
+            .filter(|rect| rect_filter.is_some_and(|set| set.contains(&rect.id)))
+            .collect(),
     };
 
     if fragments.is_empty() && texts.is_empty() && arrows.is_empty() && rects.is_empty() {
@@ -1342,15 +1418,15 @@ pub fn export_scene_cdxml(
             }
         }
     }
-    for r in arrows {
+    for r in &arrows {
         push_pt(r.x1, r.y1);
         push_pt(r.x2, r.y2);
     }
-    for rect in rects {
+    for rect in &rects {
         push_pt(rect.x, rect.y);
         push_pt(rect.x + rect.width, rect.y + rect.height);
     }
-    for t in texts {
+    for t in &texts {
         push_pt(t.x, t.y);
     }
 
@@ -1423,10 +1499,23 @@ pub fn export_scene_cdxml(
                 let _ = write!(node, " Isotope=\"{iso}\"");
             }
             if let Some(lbl) = label_opt {
-                let _ = write!(node, " Label=\"{}\"", xml_escape(lbl));
+                if !matches!(lbl, "D" | "T") {
+                    node.push_str(" NodeType=\"Nickname\"");
+                }
+                node.push('>');
+                lines.push(node);
+                let tid = alloc_id();
+                lines.push(format!(
+                    "    <t id=\"{tid}\" p=\"{} {}\" Justification=\"Left\"><s font=\"{font_id}\" size=\"10\" color=\"1\">{}</s></t>",
+                    cdxml_fmt(atom.x),
+                    cdxml_fmt(atom.y),
+                    xml_escape(lbl)
+                ));
+                lines.push("   </n>".to_owned());
+            } else {
+                node.push_str(" />");
+                lines.push(node);
             }
-            node.push_str(" />");
-            lines.push(node);
         }
         for bond in bonds {
             let (Some(&b_id), Some(&e_id)) = (atom_xml_ids.get(&bond.a), atom_xml_ids.get(&bond.b))
@@ -1505,6 +1594,19 @@ pub fn export_scene_cdxml(
     lines.push(" </page>".to_owned());
     lines.push("</CDXML>".to_owned());
     Ok(lines.join("\n"))
+}
+
+/// Export the scene (or a single `only_mol_id` molecule) as a ChemDraw-compatible CDXML XML document
+/// matching SnapDraw (`CdxmlExport.service.ts`).
+pub fn export_scene_cdxml(
+    scene: &SceneSnapshot,
+    only_mol_id: Option<&str>,
+) -> Result<String, String> {
+    let scope = match only_mol_id {
+        Some(id) => ExportScope::Molecule(id),
+        None => ExportScope::All,
+    };
+    export_scene_cdxml_scoped(scene, scope, None, None)
 }
 
 /// Count `(atoms, molecules, extra_annotations)` covered by `scope` for copy/export toast feedback.

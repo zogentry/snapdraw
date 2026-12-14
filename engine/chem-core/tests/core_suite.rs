@@ -3540,3 +3540,185 @@ fn free_first_shell_chain_and_spiro_rotation_and_template_planners() {
     assert_eq!(scene.atoms.len(), 6);
     assert!(scene.atoms.iter().any(|a| a.element == "N"));
 }
+
+#[test]
+fn condensed_expansion_isotopes_l_alanine_cdxml_superatoms_and_sdf_offsets() {
+    // 1. Charged oxygen valence (H3O+, R2OH+, R3O+)
+    assert_eq!(implicit_hydrogens("O", 0, 1), 3);
+    assert_eq!(implicit_hydrogens("O", 2, 1), 1);
+    assert_eq!(implicit_hydrogens("O", 3, 1), 0);
+
+    // 2. Linear formula / parenthesized / alkyl / ester / isotope expansion
+    let c2h5 = expand_label_composition("C2H5", 1, 0).expect("C2H5");
+    assert_eq!(c2h5.element_counts.get("C"), Some(&2));
+    assert_eq!(c2h5.element_counts.get("H"), Some(&5));
+
+    let co2tbu = expand_label_composition("CO2tBu", 1, 0).expect("CO2tBu");
+    assert_eq!(co2tbu.element_counts.get("C"), Some(&5));
+    assert_eq!(co2tbu.element_counts.get("O"), Some(&2));
+    assert_eq!(co2tbu.element_counts.get("H"), Some(&9));
+
+    let boh2 = expand_label_composition("B(OH)2", 1, 0).expect("B(OH)2");
+    assert_eq!(boh2.element_counts.get("B"), Some(&1));
+    assert_eq!(boh2.element_counts.get("O"), Some(&2));
+    assert_eq!(boh2.element_counts.get("H"), Some(&2));
+
+    let nme2 = expand_label_composition("N(Me)2", 1, 0).expect("N(Me)2");
+    assert_eq!(nme2.element_counts.get("N"), Some(&1));
+    assert_eq!(nme2.element_counts.get("C"), Some(&2));
+    assert_eq!(nme2.element_counts.get("H"), Some(&6));
+
+    let c3h7o = expand_label_composition("CH2(CH2)2OH", 1, 0).expect("CH2(CH2)2OH");
+    assert_eq!(c3h7o.element_counts.get("C"), Some(&3));
+    assert_eq!(c3h7o.element_counts.get("O"), Some(&1));
+    assert_eq!(c3h7o.element_counts.get("H"), Some(&7));
+
+    // 3. D / T / 13CH3 label metadata & Ph-D / Ph-CO2Et expansion & exact mass
+    let (d_el, d_lbl, d_iso) = normalize_atom_label_meta("D");
+    assert_eq!(d_el, "H");
+    assert_eq!(d_lbl.as_deref(), Some("D"));
+    assert_eq!(d_iso, Some(2));
+    let (ac_el, ac_lbl, _) = normalize_atom_label_meta("Ac");
+    assert_eq!(ac_el, "C");
+    assert_eq!(ac_lbl.as_deref(), Some("Ac"));
+
+    let mut ph_d = parse_smiles("c1ccccc1").unwrap();
+    let d_id = AtomId(100);
+    ph_d.atoms.push(AtomNode {
+        id: d_id,
+        x: ph_d.atoms[0].x + 27.0,
+        y: ph_d.atoms[0].y,
+        element: "H".to_owned(),
+        label: Some("D".to_owned()),
+        charge: 0,
+        isotope: Some(2),
+        molecule_id: MoleculeId::new("mol-1"),
+    });
+    ph_d.bonds.push(BondEdge::new(
+        BondId(100),
+        ph_d.atoms[0].id,
+        d_id,
+        BondOrder::Single,
+        BondStereo::None,
+        None,
+    ));
+    let ph_d_props =
+        compute_molecule_properties(&ph_d, &MoleculeId::new("mol-1")).expect("ph-d props");
+    assert_eq!(ph_d_props.formula, "C6H6");
+    assert!(
+        (ph_d_props.exact_mass - 79.053_227).abs() < 1e-4,
+        "Ph-D exact mass = {}",
+        ph_d_props.exact_mass
+    );
+    let ph_d_exp = expand_abbreviated_labels_for_export(&ph_d);
+    assert!(ph_d_exp
+        .atoms
+        .iter()
+        .any(|a| a.element == "H" && a.isotope == Some(2) && a.label.is_none()));
+
+    // Ph-CO2Et expands to 11 heavy atoms with original AtomId preserved
+    let mut ph_co2et = parse_smiles("c1ccccc1").unwrap();
+    let c_att = AtomId(200);
+    ph_co2et.atoms.push(AtomNode {
+        id: c_att,
+        x: ph_co2et.atoms[0].x + 27.0,
+        y: ph_co2et.atoms[0].y,
+        element: "C".to_owned(),
+        label: Some("CO2Et".to_owned()),
+        charge: 0,
+        isotope: None,
+        molecule_id: MoleculeId::new("mol-1"),
+    });
+    ph_co2et.bonds.push(BondEdge::new(
+        BondId(200),
+        ph_co2et.atoms[0].id,
+        c_att,
+        BondOrder::Single,
+        BondStereo::None,
+        None,
+    ));
+    let exp = expand_abbreviated_labels_for_export(&ph_co2et);
+    assert_eq!(exp.atoms.len(), 11);
+    assert!(exp.atoms.iter().any(|a| a.id == c_att && a.label.is_none()));
+
+    // 4. L-alanine SMILES import stereochemistry (must perceive (S) across equivalent SMILES)
+    for l_ala in ["N[C@@H](C)C(=O)O", "C[C@H](N)C(=O)O", "O=C(O)[C@@H](N)C"] {
+        let sc = parse_smiles(l_ala).unwrap();
+        let st = perceive_stereochemistry(&sc);
+        assert_eq!(st.len(), 1, "expected 1 stereocenter for {l_ala}");
+        assert_eq!(st[0].label, "(S)", "L-alanine {l_ala} must perceive (S)");
+    }
+    let d_ala = parse_smiles("N[C@H](C)C(=O)O").unwrap();
+    let d_st = perceive_stereochemistry(&d_ala);
+    assert_eq!(d_st.len(), 1);
+    assert_eq!(d_st[0].label, "(R)");
+
+    // Ring chiral center avoids wedging ring bonds when an exocyclic single bond exists
+    let ring_chiral = parse_smiles("C[C@@H]1CCCCO1").unwrap();
+    let wedged = ring_chiral
+        .bonds
+        .iter()
+        .find(|b| b.stereo != BondStereo::None)
+        .expect("wedged bond");
+    assert!(
+        wedged.a == ring_chiral.atoms[0].id || wedged.b == ring_chiral.atoms[0].id,
+        "exocyclic methyl bond should be wedged instead of a ring bond"
+    );
+
+    // 5. CDXML case-insensitive <cdxml> + nested <fragment> superatom skipping
+    let superatom_cdxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<cdxml BondLength="14.40">
+ <page id="1">
+  <fragment id="2">
+   <n id="3" p="100 100"/>
+   <n id="4" p="114.4 100" NodeType="Fragment">
+    <t p="114.4 100"><s>CO2Et</s></t>
+    <fragment id="5">
+     <n id="6" p="100 100" NodeType="ExternalConnectionPoint"/>
+     <n id="7" p="114.4 100"/>
+     <n id="8" p="128.8 100" Element="8"/>
+     <b id="9" B="6" E="7" Order="1"/>
+     <b id="10" B="7" E="8" Order="2"/>
+    </fragment>
+   </n>
+   <b id="11" B="3" E="4" Order="1"/>
+  </fragment>
+ </page>
+</cdxml>"#;
+    let cdxml_scene = parse_cdxml(superatom_cdxml).expect("parse lowercase superatom cdxml");
+    assert_eq!(
+        cdxml_scene.atoms.len(),
+        2,
+        "nested superatom <fragment> must be skipped"
+    );
+    assert_eq!(cdxml_scene.bonds.len(), 1);
+    assert_eq!(cdxml_scene.atoms[1].label.as_deref(), Some("CO2Et"));
+
+    // 6. SDF preserves vertical SNAPCHEM_OFFSET_X / SNAPCHEM_OFFSET_Y layout
+    let stacked_sdf = format!(
+        "{}\n> <SNAPCHEM_OFFSET_X>\n0.0000\n\n> <SNAPCHEM_OFFSET_Y>\n-90.0000\n\n$$$$\n{}\n> <SNAPCHEM_OFFSET_X>\n0.0000\n\n> <SNAPCHEM_OFFSET_Y>\n90.0000\n\n$$$$\n",
+        r#"
+  SnapChem-Rust
+
+  2  1  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0
+M  END"#.trim_start_matches('\n'),
+        r#"
+  SnapChem-Rust
+
+  2  1  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0
+M  END"#.trim_start_matches('\n'),
+    );
+    let sdf_scene = parse_sdf(&stacked_sdf).expect("parse vertical SDF");
+    let m1_y = 0.5 * (sdf_scene.atoms[0].y + sdf_scene.atoms[1].y);
+    let m2_y = 0.5 * (sdf_scene.atoms[2].y + sdf_scene.atoms[3].y);
+    assert!(
+        m2_y - m1_y > 150.0,
+        "expected vertical SDF offset ~180px preserved, got m1_y={m1_y}, m2_y={m2_y}"
+    );
+}

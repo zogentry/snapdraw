@@ -2,9 +2,11 @@
 //! planners, transforms, larger-fragment split/merge ownership, formula/MW/exact-mass
 //! calculation, and atomic undo/redo history.
 
-use crate::abbreviations::{condensed_attachment_max_valence, expand_label_composition};
+use crate::abbreviations::{
+    condensed_attachment_max_valence, expand_label_composition, expand_label_to_graph,
+};
 use crate::elements::{
-    effective_max_valence, element_by_symbol, implicit_hydrogens, ELECTRON_MASS,
+    effective_max_valence, element_by_symbol, implicit_hydrogens, nuclide_mass, ELECTRON_MASS,
 };
 use crate::model::{
     ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, DoubleOrient,
@@ -3197,6 +3199,20 @@ pub fn compute_molecular_properties(
     let mut exact = 0.0;
     let mut total_charge = 0i32;
 
+    let add_atom_mass = |sym: &str, iso: Option<u32>, mw: &mut f64, exact: &mut f64| {
+        if let Some(m) = iso.filter(|&v| v > 0) {
+            let nm = nuclide_mass(sym, m);
+            *mw += nm;
+            *exact += nm;
+        } else {
+            let (avg, mono) = element_by_symbol(sym)
+                .map(|el| (el.atomic_mass, el.monoisotopic_mass))
+                .unwrap_or((12.011, 12.0));
+            *mw += avg;
+            *exact += mono;
+        }
+    };
+
     let add_element_mass = |sym: &str, count: u32, mw: &mut f64, exact: &mut f64| {
         let (avg, mono) = element_by_symbol(sym)
             .map(|el| (el.atomic_mass, el.monoisotopic_mass))
@@ -3213,6 +3229,32 @@ pub fn compute_molecular_properties(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if let Some(expanded) =
+                expand_label_to_graph(raw_label, used, atom.charge, atom.isotope)
+            {
+                let mut int_bo = vec![0i32; expanded.atoms.len()];
+                int_bo[expanded.root_idx] += used;
+                for b in &expanded.bonds {
+                    let ord = b.order.as_i32();
+                    int_bo[b.a] += ord;
+                    int_bo[b.b] += ord;
+                }
+                for (idx, ea) in expanded.atoms.iter().enumerate() {
+                    total_charge += ea.charge;
+                    *counts.entry(ea.element.to_owned()).or_insert(0) += 1;
+                    add_atom_mass(ea.element, ea.isotope, &mut mw, &mut exact);
+                    let h = if ea.has_explicit_h {
+                        ea.explicit_h
+                    } else {
+                        implicit_hydrogens(ea.element, int_bo[idx], ea.charge)
+                    };
+                    if h > 0 {
+                        *counts.entry("H".to_owned()).or_insert(0) += h;
+                        add_element_mass("H", h, &mut mw, &mut exact);
+                    }
+                }
+                continue;
+            }
             if let Some(expanded) = expand_label_composition(raw_label, used, atom.charge) {
                 total_charge += expanded.total_charge;
                 for (sym, count) in expanded.element_counts {
@@ -3223,10 +3265,17 @@ pub fn compute_molecular_properties(
             }
         }
 
+        let (eff_el, eff_iso) = if atom.element == "D" {
+            ("H", atom.isotope.or(Some(2)))
+        } else if atom.element == "T" {
+            ("H", atom.isotope.or(Some(3)))
+        } else {
+            (atom.element.as_str(), atom.isotope)
+        };
         total_charge += atom.charge;
-        *counts.entry(atom.element.clone()).or_insert(0) += 1;
-        add_element_mass(&atom.element, 1, &mut mw, &mut exact);
-        let h = implicit_hydrogens(&atom.element, used, atom.charge);
+        *counts.entry(eff_el.to_owned()).or_insert(0) += 1;
+        add_atom_mass(eff_el, eff_iso, &mut mw, &mut exact);
+        let h = implicit_hydrogens(eff_el, used, atom.charge);
         if h > 0 {
             *counts.entry("H".to_owned()).or_insert(0) += h;
             add_element_mass("H", h, &mut mw, &mut exact);

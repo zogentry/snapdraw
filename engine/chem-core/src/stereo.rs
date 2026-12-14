@@ -72,6 +72,13 @@ struct CipNode {
 }
 
 fn atom_cip_key(atom: &AtomNode) -> (u8, u32) {
+    let lbl = atom.label.as_deref().map(str::trim);
+    if lbl == Some("D") {
+        return (1, 2000);
+    }
+    if lbl == Some("T") {
+        return (1, 3000);
+    }
     let raw_sym = atom.element.trim();
     if raw_sym == "D" {
         return (1, 2000);
@@ -82,10 +89,10 @@ fn atom_cip_key(atom: &AtomNode) -> (u8, u32) {
     let Some(el) = element_by_symbol(raw_sym) else {
         return (0, 0);
     };
-    let mass_milli = atom.isotope.map_or_else(
-        || (el.atomic_mass * 1000.0).round() as u32,
-        |m| m.saturating_mul(1000),
-    );
+    let mass_milli = match (el.atomic_number, atom.isotope) {
+        (1, Some(1)) | (_, None) => (el.atomic_mass * 1000.0).round() as u32,
+        (_, Some(m)) => m.saturating_mul(1000),
+    };
     (el.atomic_number, mass_milli)
 }
 
@@ -552,6 +559,18 @@ pub fn perceive_stereochemistry(scene: &SceneSnapshot) -> Vec<StereoAnnotation> 
     if scene.atoms.is_empty() {
         return Vec::new();
     }
+    let needs_expand = scene.atoms.iter().any(|a| {
+        a.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || a.element == "D"
+            || a.element == "T"
+    });
+    let expanded_owned;
+    let scene = if needs_expand {
+        expanded_owned = crate::abbreviations::expand_abbreviated_labels_for_export(scene);
+        &expanded_owned
+    } else {
+        scene
+    };
 
     let by_id: HashMap<AtomId, usize> = scene
         .atoms

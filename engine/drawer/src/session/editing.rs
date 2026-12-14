@@ -1,9 +1,7 @@
 use super::{BondStyleName, DrawerError, DrawerSession};
 use crate::render_cache::estimate_text_box_size_styled;
 use serde_json::{json, Value};
-use snapdraw_core::abbreviations::derive_element_from_label;
 use snapdraw_core::codec::ChemicalFormat;
-use snapdraw_core::elements::is_element_symbol;
 use snapdraw_core::ionic::{
     counterion_key, next_counterion, parent_charge_for_counterion, preferred_charge_mode,
     ChargeMode, COUNTERION_CYCLE,
@@ -1058,16 +1056,36 @@ impl DrawerSession {
             return Err(DrawerError::NotFound(format!("Atom {atom_id} not found.")));
         }
         self.clear_selection();
-        let is_el = is_element_symbol(trimmed);
+        let (el, display_lbl, iso) = snapdraw_core::normalize_atom_label_meta(trimmed);
         self.commit_mutation(|draft| {
             if let Some(target) = draft.atoms.iter_mut().find(|a| a.id == atom_id) {
-                if is_el {
-                    target.element = trimmed.to_owned();
-                    target.label = None;
-                } else {
-                    target.element = derive_element_from_label(trimmed).to_owned();
-                    target.label = Some(trimmed.to_owned());
-                }
+                target.element = el.to_owned();
+                target.label = display_lbl.clone();
+                target.isotope = iso;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn apply_atom_element(
+        &mut self,
+        atom_id: AtomId,
+        element: &str,
+    ) -> Result<(), DrawerError> {
+        let trimmed = element.trim();
+        let Some(el) = snapdraw_core::element_by_symbol(trimmed) else {
+            return Err(DrawerError::InvalidInput(format!(
+                "Unknown element symbol: {trimmed}"
+            )));
+        };
+        if !self.scene.atoms.iter().any(|a| a.id == atom_id) {
+            return Err(DrawerError::NotFound(format!("Atom {atom_id} not found.")));
+        }
+        self.clear_selection();
+        self.commit_mutation(|draft| {
+            if let Some(target) = draft.atoms.iter_mut().find(|a| a.id == atom_id) {
+                target.element = el.symbol.to_owned();
+                target.label = None;
                 target.isotope = None;
             }
         });

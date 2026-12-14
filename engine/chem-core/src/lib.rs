@@ -22,8 +22,9 @@ pub mod stereo;
 
 pub use abbreviations::{
     abbreviation_by_symbol, all_abbreviations, condensed_attachment_max_valence,
-    derive_element_from_label, expand_label_composition, filter_label_suggestions,
-    get_all_label_suggestions, Abbreviation, CondensedExpansion, LabelSuggestion, SuggestionKind,
+    derive_element_from_label, expand_abbreviated_labels_for_export, expand_component_for_export,
+    expand_label_composition, filter_label_suggestions, get_all_label_suggestions,
+    normalize_atom_label_meta, Abbreviation, CondensedExpansion, LabelSuggestion, SuggestionKind,
     ABBREVIATIONS,
 };
 pub use codec::{
@@ -32,8 +33,8 @@ pub use codec::{
 };
 pub use elements::{
     all_elements, cpk_color, effective_max_valence, element_by_atomic_number, element_by_symbol,
-    implicit_hydrogens, is_element_symbol, should_use_cpk, ChemicalElement, ELECTRON_MASS,
-    ELEMENTS,
+    implicit_hydrogens, is_element_symbol, nuclide_mass, should_use_cpk, ChemicalElement,
+    ELECTRON_MASS, ELEMENTS,
 };
 pub use experiment::{
     compute_line_diff, format_reagent_chip_text, insert_into_protocol_section,

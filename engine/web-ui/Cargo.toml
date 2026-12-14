@@ -1,6 +1,6 @@
 [package]
 name = "snapdraw-web-ui"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 publish = false
 
@@ -8,6 +8,7 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
+snapdraw-core = { path = "../chem-core" }
 snapdraw-rotation-gesture = { path = "../rotation-gesture" }
 snapdraw-bond-geometry = { path = "../bond-geometry" }
 wasm-bindgen = "0.2"

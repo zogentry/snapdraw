@@ -3,9 +3,10 @@ use super::helpers::{
 };
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
-    count_scene_scope, export_scene_cdxml, export_scene_mol_v2000,
-    export_scene_png_svg_with_shapes_and_stereo, export_scene_sdf, export_scene_smiles,
-    export_scene_svg_with_shapes_and_stereo, format_copy_toast, ExportScope,
+    count_scene_scope, export_scene_cdxml_scoped, export_scene_mol_v2000_scoped,
+    export_scene_png_svg_with_shapes_and_stereo, export_scene_sdf_scoped,
+    export_scene_smiles_scoped, export_scene_svg_with_shapes_and_stereo, format_copy_toast,
+    ExportScope,
 };
 use crate::session::{BondStyleName, DrawerSession, OverlayRequest};
 use js_sys::{Array, Function, Object, Reflect};
@@ -986,7 +987,7 @@ impl DomShell {
         mol_id: Option<String>,
         fmt: &str,
         act: &str,
-    ) {
+    ) -> bool {
         let is_dark = session.theme_registry.active().is_dark;
         let bond_color = session.theme_registry.active().canvas.bond.clone();
         let bg_color = session.theme_registry.active().canvas.bg.clone();
@@ -1017,7 +1018,7 @@ impl DomShell {
             annots += sel_arrows.len() + sel_rects.len();
         }
 
-        match fmt {
+        let exported = match fmt {
             "svg" => {
                 let svg = export_scene_svg_with_shapes_and_stereo(
                     &session.scene,
@@ -1038,6 +1039,7 @@ impl DomShell {
                     "image/svg+xml",
                     &svg,
                 );
+                true
             }
             "png" => {
                 let svg = export_scene_png_svg_with_shapes_and_stereo(
@@ -1057,31 +1059,51 @@ impl DomShell {
                     act == "copy",
                     &toast,
                 );
+                true
             }
             "mol" => {
-                let mol = export_scene_mol_v2000(&session.scene, only);
-                let toast = format_copy_toast("Copied", atoms, mols, annots, "MOL");
-                self.deliver_text_export(
-                    act,
-                    &toast,
-                    "snapdraw-structure.mol",
-                    "chemical/x-mdl-molfile",
-                    &mol,
-                );
+                if atoms == 0 {
+                    false
+                } else {
+                    let mol = export_scene_mol_v2000_scoped(&session.scene, scope);
+                    let toast = format_copy_toast("Copied", atoms, mols, annots, "MOL");
+                    self.deliver_text_export(
+                        act,
+                        &toast,
+                        "snapdraw-structure.mol",
+                        "chemical/x-mdl-molfile",
+                        &mol,
+                    );
+                    true
+                }
             }
             "smiles" => {
-                let smiles = export_scene_smiles(&session.scene, only);
-                let toast = format_copy_toast("Copied", atoms, mols, annots, "SMILES");
-                self.deliver_text_export(
-                    act,
-                    &toast,
-                    "snapdraw-structure.smi",
-                    "chemical/x-daylight-smiles",
-                    &smiles,
-                );
+                if atoms == 0 {
+                    false
+                } else {
+                    let smiles = export_scene_smiles_scoped(&session.scene, scope);
+                    if smiles.is_empty() {
+                        false
+                    } else {
+                        let toast = format_copy_toast("Copied", atoms, mols, annots, "SMILES");
+                        self.deliver_text_export(
+                            act,
+                            &toast,
+                            "snapdraw-structure.smi",
+                            "chemical/x-daylight-smiles",
+                            &smiles,
+                        );
+                        true
+                    }
+                }
             }
             "cdxml" => {
-                if let Ok(cdxml) = export_scene_cdxml(&session.scene, only) {
+                if let Ok(cdxml) = export_scene_cdxml_scoped(
+                    &session.scene,
+                    scope,
+                    Some(&sel_arrows),
+                    Some(&sel_rects),
+                ) {
                     let toast = format_copy_toast("Copied", atoms, mols, annots, "CDXML");
                     self.deliver_text_export(
                         act,
@@ -1090,19 +1112,29 @@ impl DomShell {
                         "chemical/x-cdxml",
                         &cdxml,
                     );
+                    true
+                } else {
+                    false
                 }
             }
             "sdf" => {
-                let sdf = export_scene_sdf(&session.scene, only);
-                if !sdf.is_empty() {
-                    let toast = format_copy_toast("Copied", atoms, mols, annots, "SDF");
-                    self.deliver_text_export(
-                        act,
-                        &toast,
-                        "snapdraw-structures.sdf",
-                        "chemical/x-mdl-sdfile",
-                        &sdf,
-                    );
+                if atoms == 0 {
+                    false
+                } else {
+                    let sdf = export_scene_sdf_scoped(&session.scene, scope);
+                    if !sdf.is_empty() {
+                        let toast = format_copy_toast("Copied", atoms, mols, annots, "SDF");
+                        self.deliver_text_export(
+                            act,
+                            &toast,
+                            "snapdraw-structures.sdf",
+                            "chemical/x-mdl-sdfile",
+                            &sdf,
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
             _ => {
@@ -1115,10 +1147,16 @@ impl DomShell {
                         "application/json",
                         &v3,
                     );
+                    true
+                } else {
+                    false
                 }
             }
+        };
+        if exported {
+            self.set_export_feedback(Some(fmt), Some(act));
         }
-        self.set_export_feedback(Some(fmt), Some(act));
+        exported
     }
 
     fn deliver_text_export(

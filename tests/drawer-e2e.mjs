@@ -2507,11 +2507,161 @@ try {
   assert.ok(recentered.atomsIn, 'recenter-button must bring off-origin atoms into padded viewport');
   assert.ok(recentered.arrowX >= 44 && recentered.arrowX <= recentered.w - 44, 'recenter-button must keep off-origin arrow visible');
 
+  // 19. PR #22: Condensed expansion exports, selection-scoped Copy/Save, isomeric stereo roundtrip, D/T/ions, naming & Bicyclo[3.2.1]octane
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    // Add an arrow only (0 atoms) so the Copy menu button is enabled while SDF export is an atom-empty no-op.
+    window.snapdraw.execute('arrow.insertDefault', { x: 240, y: 240 });
+  });
+  await page.getByTestId('drawer-copy-btn').click();
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-copy-fmt-sdf').click();
+  const emptySdfCheckDisplay = await page.evaluate(() => {
+    const btn = document.querySelector('[data-testid="drawer-copy-fmt-sdf"]');
+    const spans = btn ? Array.from(btn.querySelectorAll('span')) : [];
+    const chk = spans.find(s => s.textContent?.trim() === '✓');
+    return chk ? window.getComputedStyle(chk).display : 'missing';
+  });
+  assert.equal(emptySdfCheckDisplay, 'none', 'empty-atom SDF click must not flash checkmark');
+  await page.keyboard.press('Escape');
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
+
+  // 19a. Ph-CO2Et expands in MOL, SMILES, SDF & SMARTS while CDXML keeps <t><s>CO2Et</s></t>
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'Cc1ccccc1', replace: true });
+    const s = window.snapdraw.snapshot();
+    const degMap = new Map(s.atoms.map(a => [a.id, 0]));
+    for (const b of s.bonds) {
+      degMap.set(b.a, (degMap.get(b.a) || 0) + 1);
+      degMap.set(b.b, (degMap.get(b.b) || 0) + 1);
+    }
+    const me = s.atoms.find(a => degMap.get(a.id) === 1);
+    window.snapdraw.execute('atom.setLabel', { atomId: me.id, label: 'CO2Et' });
+  });
+  const co2etSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(co2etSnap.molecules.length, 1);
+  assert.equal(co2etSnap.molecules[0].name, 'ethyl benzoate');
+  assert.equal(co2etSnap.molecules[0].formula, 'C9H10O2');
+  assert.ok(Math.abs(co2etSnap.molecules[0].molecularWeight - 150.177) < 0.05);
+
+  const phCo2etSmarts = await page.evaluate(() =>
+    window.snapdraw.execute('search.substructure', { query: 'C(=O)O' }),
+  );
+  assert.equal(phCo2etSmarts.result.matchCount, 1);
+  await page.evaluate(() => window.snapdraw.execute('selection.set', { clear: true }));
+
+  async function saveTextFromCopyMenu(fmt) {
+    const menu = page.getByTestId('drawer-copy-menu');
+    if (!(await menu.isVisible())) {
+      await page.getByTestId('drawer-copy-btn').click();
+      await menu.waitFor({ state: 'visible', timeout: 5000 });
+    }
+    const dlPromise = page.waitForEvent('download');
+    await page.getByTestId(`drawer-save-fmt-${fmt}`).click();
+    return readFile(await (await dlPromise).path(), 'utf8');
+  }
+
+  const dlMolText = await saveTextFromCopyMenu('mol');
+  assert.ok(/ 11 11\s+0\s+0/.test(dlMolText), `expected 11-atom ethyl benzoate MOL, got:\n${dlMolText}`);
+
+  const dlSmiText = (await saveTextFromCopyMenu('smiles')).trim();
+  assert.ok(dlSmiText.includes('O=C(OCC)') || dlSmiText.includes('CCOC(=O)'), `expected ethyl benzoate SMILES, got: ${dlSmiText}`);
+
+  const dlCdxmlText = await saveTextFromCopyMenu('cdxml');
+  assert.ok(dlCdxmlText.includes('>CO2Et</s>') && dlCdxmlText.includes('NodeType="Nickname"'));
+  assert.ok(!dlCdxmlText.includes('Label="CO2Et"'));
+  if (await page.getByTestId('drawer-copy-menu').isVisible()) {
+    await page.keyboard.press('Escape');
+    await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
+  }
+
+  // 19b. Selection-scoped MOL / SMILES / CDXML / SDF exports only selected 1 of 2 molecules
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'c1ccccc1', replace: true });
+    window.snapdraw.execute('io.importSmiles', { smiles: 'c1ccc2ccccc2c1', replace: false });
+    const s = window.snapdraw.snapshot();
+    const benz = s.molecules.find(m => m.atomIds.length === 6);
+    window.snapdraw.execute('selection.set', { atomIds: benz.atomIds });
+  });
+
+  const selMolTxt = await saveTextFromCopyMenu('mol');
+  assert.ok(/  6  6\s+0/.test(selMolTxt), `expected 6-atom selected MOL, got:\n${selMolTxt}`);
+
+  const selSmiTxt = (await saveTextFromCopyMenu('smiles')).trim();
+  assert.equal(selSmiTxt, 'c1ccccc1');
+
+  const selCdxmlTxt = await saveTextFromCopyMenu('cdxml');
+  assert.equal((selCdxmlTxt.match(/<fragment /g) || []).length, 1);
+
+  const selSdfTxt = await saveTextFromCopyMenu('sdf');
+  assert.equal((selSdfTxt.match(/\$\$\$\$/g) || []).length, 1);
+  if (await page.getByTestId('drawer-copy-menu').isVisible()) {
+    await page.keyboard.press('Escape');
+    await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
+  }
+
+  // 19c. L-alanine stereo roundtrip, D/T isotopes, charged ions, naming & Bicyclo[3.2.1]octane
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'N[C@@H](C)C(=O)O', replace: true });
+    window.snapdraw.execute('view.setStereoLabels', { show: true });
+  });
+  const alaSnap1 = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(alaSnap1.stereoLabels?.length, 1);
+  assert.equal(alaSnap1.stereoLabels[0].label, '(S)');
+  const alaExportedSmi = (await saveTextFromCopyMenu('smiles')).trim();
+  if (await page.getByTestId('drawer-copy-menu').isVisible()) {
+    await page.keyboard.press('Escape');
+    await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
+  }
+  await page.evaluate(smi => {
+    window.snapdraw.execute('io.importSmiles', { smiles: smi, replace: true });
+  }, alaExportedSmi);
+  const alaSnap2 = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(alaSnap2.stereoLabels?.length, 1);
+  assert.equal(alaSnap2.stereoLabels[0].label, '(S)');
+
+  const namingChecks = await page.evaluate(() => {
+    const out = {};
+    for (const [k, smi] of [
+      ['ether', 'CCOCC'],
+      ['amine', 'CNC'],
+      ['ester', 'CC(=O)OCC'],
+      ['py4', 'Nc1ccncc1'],
+      ['bh4', '[BH4-]'],
+      ['h3o', '[OH3+]'],
+    ]) {
+      window.snapdraw.execute('io.importSmiles', { smiles: smi, replace: true });
+      const m = window.snapdraw.snapshot().molecules[0];
+      out[k] = { name: m.name, formula: m.formula };
+    }
+    return out;
+  });
+  assert.equal(namingChecks.ether.name, 'diethyl ether');
+  assert.equal(namingChecks.amine.name, 'dimethylamine');
+  assert.equal(namingChecks.ester.name, 'ethyl acetate');
+  assert.equal(namingChecks.py4.name, '4-aminopyridine');
+  assert.equal(namingChecks.bh4.name, 'borohydride');
+  assert.equal(namingChecks.bh4.formula, 'BH4');
+  assert.equal(namingChecks.h3o.name, 'hydronium');
+  assert.equal(namingChecks.h3o.formula, 'H3O');
+
+  // Bicyclo[3.2.1]octane template SVG distinct from Bicyclo[2.2.2]octane
+  await page.locator('[data-action="ring-templates"]').click();
+  await page.getByTestId('ring-template-dialog').waitFor({ state: 'visible', timeout: 5000 });
+  const tplSvgs = await page.evaluate(() => {
+    const b222 = document.querySelector('[data-template-name="Bicyclo[2.2.2]octane"] svg')?.innerHTML;
+    const b321 = document.querySelector('[data-template-name="Bicyclo[3.2.1]octane"] svg')?.innerHTML;
+    return { b222, b321 };
+  });
+  assert.ok(tplSvgs.b222 && tplSvgs.b321 && tplSvgs.b222 !== tplSvgs.b321, 'Bicyclo[3.2.1]octane must be distinct from Bicyclo[2.2.2]octane');
+  await page.keyboard.press('Escape');
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

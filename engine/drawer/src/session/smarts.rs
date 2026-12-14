@@ -77,7 +77,11 @@ impl PreparedSubstructureQuery {
                 .iter()
                 .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
                 .collect();
-            let target = build_smarts_target_graph(&comp_atoms, &comp_bonds);
+            let (exp_atoms, exp_bonds) =
+                snapdraw_core::abbreviations::expand_component_for_export(&comp_atoms, &comp_bonds);
+            let exp_atom_refs: Vec<&AtomNode> = exp_atoms.iter().collect();
+            let exp_bond_refs: Vec<&BondEdge> = exp_bonds.iter().collect();
+            let target = build_smarts_target_graph(&exp_atom_refs, &exp_bond_refs);
             sq.find_first(&target).is_some()
         })
     }
