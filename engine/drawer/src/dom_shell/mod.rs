@@ -54,6 +54,8 @@ pub type ImportAutoCb = Rc<dyn Fn(&str, Option<&str>, bool) -> Result<String, St
 pub type PasteTextCb = Rc<dyn Fn(Option<&str>) -> Result<String, String>>;
 /// Callback handling native copy (`false`) or cut (`true`), returning plain-text clipboard payload.
 pub type CopyOrCutCb = Rc<dyn Fn(bool) -> Option<String>>;
+pub type WheelCb = Rc<dyn Fn(f64, f64, f64, f64, bool)>;
+pub type ProjectSelectCb = Rc<dyn Fn(&str, bool, bool)>;
 
 /// Callback dispatch table handed into [`DomShell::mount`] so all UI events route
 /// straight back to [`crate::SnapChemDrawer`] safely without reentrant `RefCell` borrows.
@@ -63,7 +65,7 @@ pub struct DomActions {
     pub on_double_click: Rc<dyn Fn(f64, f64)>,
     pub on_text_commit: TextCommitCb,
     pub on_text_cancel: Rc<dyn Fn()>,
-    pub on_wheel: Rc<dyn Fn(f64, f64, f64, f64)>,
+    pub on_wheel: WheelCb,
     pub on_context_menu: Rc<dyn Fn(f64, f64, f64, f64)>,
     pub on_key_down: Rc<dyn Fn(&KeyboardEvent)>,
     pub on_key_up: Rc<dyn Fn(&KeyboardEvent)>,
@@ -90,7 +92,7 @@ pub struct DomActions {
     pub on_zoom_fit: Rc<dyn Fn()>,
     pub on_toggle_sidebar: Rc<dyn Fn()>,
     pub on_transform: Rc<dyn Fn(u32, f64)>,
-    pub on_project_select: Rc<dyn Fn(&str)>,
+    pub on_project_select: ProjectSelectCb,
     pub on_project_hover: Rc<dyn Fn(Option<String>)>,
     pub on_project_toggle_vis: Rc<dyn Fn(&str)>,
     pub on_project_delete: Rc<dyn Fn(&str)>,

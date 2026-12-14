@@ -565,14 +565,16 @@ try {
   assert.equal(afterN.atoms.length, 2);
   assert.equal(afterN.atoms[1].element, 'N');
 
-  // Carbon tool -> no preview and no placement on empty canvas
+  // Carbon tool -> previews CH4 and places C on empty canvas
   await page.locator('[data-tool="atom-C"]').click();
   await page.mouse.move(canvasBox.x + 400, canvasBox.y + 220);
   const cHover = await page.evaluate(() => window.snapdraw.hover());
-  assert.equal(cHover.mode, 'none');
-  assert.equal(cHover.previewLabel, undefined);
+  assert.equal(cHover.mode, 'blank');
+  assert.equal(cHover.previewLabel, 'CH4');
   await page.mouse.click(canvasBox.x + 400, canvasBox.y + 220);
-  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 2, 'atom-C must not place on empty canvas');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 3, 'atom-C must place CH4 on empty canvas');
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 2);
 
   // Empty-canvas drag in atom-O mode selects enclosed O & N without placing a new atom
   await page.locator('[data-tool="atom-O"]').click();
@@ -2657,11 +2659,308 @@ try {
   assert.ok(tplSvgs.b222 && tplSvgs.b321 && tplSvgs.b222 !== tplSvgs.b321, 'Bicyclo[3.2.1]octane must be distinct from Bicyclo[2.2.2]octane');
   await page.keyboard.press('Escape');
 
+  // === 20. Interactions, Shortcuts, Cursors, Wheel Pan/Zoom & Outward Ring Fusion Parity (PR #23) ===
+  // 20a. Plain wheel scroll pans (-dx, -dy) without zooming; Ctrl+Wheel zooms around cursor clamped [0.25, 4.0]
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.chain', { length: 1, x: 240, y: 240, angleDeg: 0 });
+  });
+  const wStage = await page.locator('[data-testid="rust-canvas-stage"] canvas').first().boundingBox();
+  const wheelCx = wStage.x + 260;
+  const wheelCy = wStage.y + 220;
+  await page.mouse.move(wheelCx, wheelCy);
+  await page.mouse.wheel(32, -48);
+  const afterPlainWheel = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(Math.abs(afterPlainWheel.viewport.panX - (-32)) < 1e-3, `plain wheel panX=${afterPlainWheel.viewport.panX}`);
+  assert.ok(Math.abs(afterPlainWheel.viewport.panY - 48) < 1e-3, `plain wheel panY=${afterPlainWheel.viewport.panY}`);
+  assert.ok(Math.abs(afterPlainWheel.viewport.scale - 1.0) < 1e-6);
+
+  await page.keyboard.down('Control');
+  await page.mouse.wheel(0, -120);
+  await page.keyboard.up('Control');
+  const afterCtrlWheel = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(afterCtrlWheel.viewport.scale > 1.05, `Ctrl+wheel must zoom in, got ${afterCtrlWheel.viewport.scale}`);
+  await page.keyboard.down('Control');
+  for (let i = 0; i < 40; i++) await page.mouse.wheel(0, -120);
+  await page.keyboard.up('Control');
+  const maxZoomSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(Math.abs(maxZoomSnap.viewport.scale - 4.0) < 1e-6, `Ctrl+wheel upper clamp=${maxZoomSnap.viewport.scale}`);
+  await page.keyboard.down('Control');
+  for (let i = 0; i < 60; i++) await page.mouse.wheel(0, 120);
+  await page.keyboard.up('Control');
+  const minZoomSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(Math.abs(minZoomSnap.viewport.scale - 0.25) < 1e-6, `Ctrl+wheel lower clamp=${minZoomSnap.viewport.scale}`);
+
+  // 20b. Alt/Ctrl+Drag duplicate-and-move in 1 atomic Undo step + static Ctrl/Cmd+click toggle
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.chain', { length: 1, x: 240, y: 240, angleDeg: 0 });
+  });
+  await page.keyboard.press(`${mod}+a`);
+  const dupBase = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(dupBase.atoms.length, 2);
+  const dA0 = dupBase.atoms[0];
+  await page.keyboard.down('Alt');
+  await page.mouse.move(dA0.screenX, dA0.screenY);
+  await page.mouse.down();
+  await page.mouse.move(dA0.screenX + 48, dA0.screenY + 32, { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.up('Alt');
+  const afterAltDrag = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterAltDrag.atoms.length, 4, 'Alt+drag must duplicate selection in-place and move clones');
+  assert.ok(Math.abs(afterAltDrag.atoms[0].x - dA0.x) < 1e-3);
+  assert.ok(Math.abs(afterAltDrag.atoms[2].x - (dA0.x + 48)) < 1e-3);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 2, '1-step Undo must remove Alt+drag clones');
+
+  // Static Ctrl/Cmd+click (< 6px) toggles selected atom off; Ctrl/Cmd+drag (>= 6px) duplicates
+  await page.keyboard.press(`${mod}+a`);
+  await page.keyboard.down(mod);
+  await page.mouse.click(dA0.screenX, dA0.screenY);
+  await page.keyboard.up(mod);
+  const afterCtrlClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterCtrlClick.selectedAtomIds.length, 1, 'static Ctrl/Cmd+click must toggle atom off selection');
+  const dA1 = afterCtrlClick.atoms[1];
+  await page.keyboard.down(mod);
+  await page.mouse.move(dA1.screenX, dA1.screenY);
+  await page.mouse.down();
+  await page.mouse.move(dA1.screenX, dA1.screenY + 40, { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.up(mod);
+  const afterCtrlDrag = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterCtrlDrag.atoms.length, 3, 'Ctrl/Cmd+drag >= 6px must duplicate selected atom');
+
+  // 20c. Eraser drag Marquee & Lasso bulk delete in 1 atomic Undo step
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, x: 180, y: 200 });
+    window.snapdraw.execute('draw.text', { content: 'EtOH', x: 170, y: 245 });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 380, y: 200, angleDeg: 0 });
+  });
+  await page.locator('[data-tool="eraser"]').click();
+  const erTopLeft = await toScreen(120, 140);
+  const erBotRight = await toScreen(250, 290);
+  await page.mouse.move(erTopLeft.x, erTopLeft.y);
+  await page.mouse.down();
+  await page.mouse.move(erBotRight.x, erBotRight.y, { steps: 5 });
+  await page.mouse.up();
+  const afterErMarquee = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterErMarquee.atoms.length, 2, 'eraser marquee must delete enclosed 6-ring and keep right chain');
+  assert.equal(afterErMarquee.textCount, 0, 'eraser marquee must delete enclosed text');
+  await page.keyboard.press(`${mod}+z`);
+  const afterErUndo = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterErUndo.atoms.length, 8);
+  assert.equal(afterErUndo.textCount, 1);
+
+  // 20d. Bond tools (double orient cycle, 180-deg triple extend, wedge flip) & keyboard 1/2/Space/Enter/+/-/=/Shift+R
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.chain', { length: 1, x: 240, y: 240, angleDeg: 0 });
+  });
+  const bSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  const bmX = 0.5 * (bSnap.atoms[0].screenX + bSnap.atoms[1].screenX);
+  const bmY = 0.5 * (bSnap.atoms[0].screenY + bSnap.atoms[1].screenY);
+  await page.locator('[data-tool="double"]').click();
+  await page.mouse.click(bmX, bmY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).bonds[0].order, 2);
+  await page.mouse.click(bmX, bmY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).bonds[0].order, 2, 'double tool stays Double');
+
+  await page.locator('[data-tool="triple"]').click();
+  await page.mouse.click(bmX, bmY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).bonds[0].order, 3);
+  await page.mouse.click(bSnap.atoms[1].screenX, bSnap.atoms[1].screenY);
+  const afterTriExt = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterTriExt.atoms.length, 3);
+  assert.equal(afterTriExt.bonds[1].order, 3);
+  assert.ok(Math.abs(afterTriExt.atoms[2].y - bSnap.atoms[1].y) < 1e-3, 'triple click on 1-neighbor atom extends 180 deg linearly');
+
+  await page.locator('[data-tool="wedge"]').click();
+  await page.mouse.click(bmX, bmY);
+  const w1 = (await page.evaluate(() => window.snapdraw.snapshot())).bonds[0];
+  assert.equal(w1.stereo, 1);
+  await page.mouse.click(bmX, bmY);
+  const w2 = (await page.evaluate(() => window.snapdraw.snapshot())).bonds[0];
+  assert.equal(w2.stereo, 1);
+  assert.equal(w2.a, w1.b, 'second wedge click must flip bond direction');
+
+  // Keyboard 1/2 on hovered bond/atom without switching active tool
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.move(bmX, bmY);
+  await page.keyboard.press('1');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).bonds[0].order, 1);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).activeTool, 'ring-6');
+  await page.keyboard.press('2');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).bonds[0].order, 2);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).activeTool, 'ring-6');
+
+  // Keyboard +, = (+1) and - (-1) over hovered atom + 5 ring hotkey + Space/Enter context menu vs off-atom Space pan cursor
+  await page.mouse.move(bSnap.atoms[0].screenX, bSnap.atoms[0].screenY);
+  await page.keyboard.press('Shift+Equal');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].charge, 1);
+  await page.keyboard.press('Equal');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].charge, 2);
+  await page.keyboard.press('Minus');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].charge, 1);
+  await page.keyboard.press('Minus');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].charge, 0);
+
+  await page.keyboard.press('5');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 7, 'pressing 5 over hovered atom immediately places 5-ring');
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 3);
+  await page.mouse.move(bSnap.atoms[0].screenX, bSnap.atoms[0].screenY);
+
+  await page.keyboard.press('Space');
+  await page.getByTestId('context-label-input').waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await page.getByTestId('context-label-input').waitFor({ state: 'hidden', timeout: 5000 });
+  await page.mouse.move(bSnap.atoms[0].screenX, bSnap.atoms[0].screenY);
+  await page.keyboard.press('Enter');
+  await page.getByTestId('context-label-input').waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await page.getByTestId('context-label-input').waitFor({ state: 'hidden', timeout: 5000 });
+
+  const offPt = await toScreen(480, 360);
+  await page.mouse.move(offPt.x, offPt.y);
+  await page.keyboard.down('Space');
+  assert.equal(await page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor), 'grab');
+  await page.keyboard.up('Space');
+
+  // Verify recenter-button tooltip removes (C)
+  assert.equal(await page.getByTestId('recenter-button').getAttribute('title'), 'Center View');
+
+  // Shift+R rotates -15°
+  await page.keyboard.press(`${mod}+a`);
+  const beforeRotE2E = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[0];
+  await page.keyboard.press('Shift+KeyR');
+  const afterRotCCW = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[0];
+  assert.ok(Math.hypot(afterRotCCW.x - beforeRotE2E.x, afterRotCCW.y - beforeRotE2E.y) > 0.5);
+
+  // 20e. Double-click component select + Sidebar Ctrl/Shift multi-select + dynamic cursors + empty click clears selection
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, x: 180, y: 200 });
+    window.snapdraw.execute('draw.chain', { length: 2, x: 380, y: 200, angleDeg: 0 });
+    window.snapdraw.execute('draw.text', { content: 'MeCN', x: 250, y: 280 });
+  });
+  await page.locator('[data-action="selection"]').click(); // ensure selection mode
+  const selSetup = await page.evaluate(() => window.snapdraw.snapshot());
+  await page.mouse.dblclick(selSetup.atoms[0].screenX, selSetup.atoms[0].screenY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 6, 'dblclick atom selects whole 6-ring');
+  const cMid = {
+    x: 0.5 * (selSetup.atoms[6].screenX + selSetup.atoms[7].screenX),
+    y: 0.5 * (selSetup.atoms[6].screenY + selSetup.atoms[7].screenY),
+  };
+  await page.mouse.dblclick(cMid.x, cMid.y);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 3, 'dblclick bond selects whole chain');
+
+  // Empty click clears selection, shows default cursor in select mode, highlights sidebar row on hover, and clears on mouseleave
+  await page.mouse.move(offPt.x, offPt.y);
+  assert.equal(await page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor), 'default');
+  await page.mouse.click(offPt.x, offPt.y);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 0);
+
+  await page.mouse.move(selSetup.atoms[0].screenX, selSetup.atoms[0].screenY);
+  const row0DotShadow = await page.locator('[data-testid^="canvas-item-row-"]').first().locator('.rounded-full').first().evaluate(el => el.style.boxShadow);
+  assert.ok(row0DotShadow && row0DotShadow !== 'none', `expected sidebar row hover dot glow on canvas hover, got ${row0DotShadow}`);
+  await page.mouse.move(5, 5);
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).mode, 'none', 'mouseleave must clear hover state');
+
+  // Sidebar multi-select: click row 0, Ctrl+Click row 2 -> both selected; Shift+Click row 2 from row 0 -> 0, 1, 2 selected
+  const rows = page.locator('[data-testid^="canvas-item-row-"]');
+  await rows.nth(0).click();
+  await rows.nth(2).click({ modifiers: [mod] });
+  const afterSidebarCtrl = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterSidebarCtrl.selectedAtomIds.length, 6);
+  assert.equal(afterSidebarCtrl.selectedTextIds.length, 1);
+  await rows.nth(0).click();
+  await rows.nth(2).click({ modifiers: ['Shift'] });
+  const afterSidebarShift = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterSidebarShift.selectedAtomIds.length, 9);
+  assert.equal(afterSidebarShift.selectedTextIds.length, 1);
+
+  // Empty-canvas click in eraser mode deletes active selection
+  await page.locator('[data-tool="eraser"]').click();
+  await page.mouse.click(offPt.x, offPt.y);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 0, 'empty click in eraser mode must delete active selection');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).textCount, 0);
+
+  // 20f. Outward-only ring fusion on benzene vs unbiased 2-sided shared central bond of naphthalene
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, aromatic: true, x: 240, y: 240 });
+  });
+  await page.locator('[data-tool="phenyl"]').click();
+  const bzSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  const bzB0 = bzSnap.bonds[0];
+  const bzA1 = bzSnap.atoms.find(a => a.id === bzB0.a);
+  const bzA2 = bzSnap.atoms.find(a => a.id === bzB0.b);
+  const bzCen = {
+    x: bzSnap.atoms.reduce((s, a) => s + a.x, 0) / 6,
+    y: bzSnap.atoms.reduce((s, a) => s + a.y, 0) / 6,
+  };
+  const inwardWorld = {
+    x: 0.5 * (bzA1.x + bzA2.x) + (bzCen.x - 0.5 * (bzA1.x + bzA2.x)) * 0.25,
+    y: 0.5 * (bzA1.y + bzA2.y) + (bzCen.y - 0.5 * (bzA1.y + bzA2.y)) * 0.25,
+  };
+  const inwardScr = await toScreen(inwardWorld.x, inwardWorld.y);
+  await page.mouse.move(inwardScr.x, inwardScr.y);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'fused');
+  await page.mouse.click(inwardScr.x, inwardScr.y);
+  const napSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(napSnap.atoms.length, 10, 'inward click on benzene edge must fuse outward into naphthalene');
+  for (let i = 0; i < napSnap.atoms.length; i++) {
+    for (let j = i + 1; j < napSnap.atoms.length; j++) {
+      const d = Math.hypot(napSnap.atoms[i].x - napSnap.atoms[j].x, napSnap.atoms[i].y - napSnap.atoms[j].y);
+      assert.ok(d > 10, `outward naphthalene atoms must not overlap: d=${d}`);
+    }
+  }
+  // Shared central bond of naphthalene flips freely when hovering/clicking left vs right
+  await page.locator('[data-tool="ring-5"]').click();
+  const napMid = { x: 0.5 * (bzA1.x + bzA2.x), y: 0.5 * (bzA1.y + bzA2.y) };
+  const napDx = bzA2.x - bzA1.x;
+  const napDy = bzA2.y - bzA1.y;
+  const napLen = Math.hypot(napDx, napDy);
+  const napNx = -napDy / napLen;
+  const napNy = napDx / napLen;
+  const leftScr = await toScreen(napMid.x + napNx * 5.5, napMid.y + napNy * 5.5);
+  const rightScr = await toScreen(napMid.x - napNx * 5.5, napMid.y - napNy * 5.5);
+  await page.mouse.move(leftScr.x, leftScr.y);
+  const hovLeft = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(hovLeft.mode, 'fused');
+  await page.mouse.click(leftScr.x, leftScr.y);
+  const napLeftCen = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const added = s.atoms.slice(10);
+    return { x: added.reduce((a, b) => a + b.x, 0) / added.length, y: added.reduce((a, b) => a + b.y, 0) / added.length };
+  });
+  await page.keyboard.press(`${mod}+z`);
+  await page.mouse.move(rightScr.x, rightScr.y);
+  const hovRight = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(hovRight.mode, 'fused');
+  await page.mouse.click(rightScr.x, rightScr.y);
+  const napRightCen = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const added = s.atoms.slice(10);
+    return { x: added.reduce((a, b) => a + b.x, 0) / added.length, y: added.reduce((a, b) => a + b.y, 0) / added.length };
+  });
+  assert.ok(
+    Math.hypot(napLeftCen.x - napRightCen.x, napLeftCen.y - napRightCen.y) > 35,
+    `shared central naphthalene bond must flip cleanly between sides: left=${JSON.stringify(napLeftCen)} right=${JSON.stringify(napRightCen)}`,
+  );
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

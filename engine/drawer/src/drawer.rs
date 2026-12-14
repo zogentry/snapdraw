@@ -675,6 +675,14 @@ impl SnapChemDrawer {
         self.flush_sync_and_notify(true);
     }
 
+    pub fn handle_wheel(&self, sx: f64, sy: f64, dx: f64, dy: f64, ctrl_or_meta: bool) {
+        self.inner
+            .session
+            .borrow_mut()
+            .handle_wheel(sx, sy, dx, dy, ctrl_or_meta);
+        self.flush_sync_and_notify(true);
+    }
+
     pub fn reset_view(&self) {
         self.inner.session.borrow_mut().camera.reset();
         self.flush_sync_and_notify(true);
@@ -1074,7 +1082,7 @@ impl SnapChemDrawer {
         shift: bool,
         ctrl_or_meta: bool,
     ) {
-        self.inner.session.borrow_mut().handle_pointer(
+        self.handle_pointer_with_modifiers(
             kind,
             sx,
             sy,
@@ -1083,7 +1091,27 @@ impl SnapChemDrawer {
             button,
             shift,
             ctrl_or_meta,
+            false,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_pointer_with_modifiers(
+        &self,
+        kind: PointerKind,
+        sx: f64,
+        sy: f64,
+        wx: f64,
+        wy: f64,
+        button: i32,
+        shift: bool,
+        ctrl_or_meta: bool,
+        alt: bool,
+    ) {
+        self.inner
+            .session
+            .borrow_mut()
+            .handle_pointer_with_modifiers(kind, sx, sy, wx, wy, button, shift, ctrl_or_meta, alt);
         self.flush_sync_and_notify(true);
     }
 
@@ -1187,9 +1215,10 @@ impl SnapChemDrawer {
         let d_tour = self.clone();
 
         DomActions {
-            on_pointer: Rc::new(move |kind_str, sx, sy, wx, wy, btn, shift, ctrl, _alt| {
+            on_pointer: Rc::new(move |kind_str, sx, sy, wx, wy, btn, shift, ctrl, alt| {
                 if let Some(kind) = PointerKind::parse(kind_str) {
-                    d_ptr.handle_pointer(kind, sx, sy, wx, wy, btn, shift, ctrl);
+                    d_ptr
+                        .handle_pointer_with_modifiers(kind, sx, sy, wx, wy, btn, shift, ctrl, alt);
                 }
             }),
             on_double_click: Rc::new(move |sx, sy| {
@@ -1232,8 +1261,8 @@ impl SnapChemDrawer {
                 }
                 d_tcan.flush_sync_and_notify(true);
             }),
-            on_wheel: Rc::new(move |sx, sy, factor, _dy| {
-                d_wheel.zoom_at(sx, sy, factor);
+            on_wheel: Rc::new(move |sx, sy, dx, dy, ctrl| {
+                d_wheel.handle_wheel(sx, sy, dx, dy, ctrl);
             }),
             on_context_menu: Rc::new(move |sx, sy, client_x, client_y| {
                 let mut sess = d_ctx.inner.session.borrow_mut();
@@ -1641,28 +1670,12 @@ impl SnapChemDrawer {
                 }
                 _ => {}
             }),
-            on_project_select: Rc::new(move |id| {
-                {
-                    let mut sess = d_psel.inner.session.borrow_mut();
-                    let ids: Vec<AtomId> = sess
-                        .scene
-                        .atoms
-                        .iter()
-                        .filter(|a| a.molecule_id.as_str() == id)
-                        .map(|a| a.id)
-                        .collect();
-                    if !ids.is_empty() {
-                        sess.select_atoms(&ids);
-                    } else if sess.scene.texts.iter().any(|t| t.id == id) {
-                        sess.select_texts(&[id.to_owned()]);
-                    } else if sess.scene.arrows.iter().any(|a| a.id == id) {
-                        sess.select_arrows(&[id.to_owned()]);
-                    } else if sess.scene.rects.iter().any(|r| r.id == id) {
-                        sess.select_rects(&[id.to_owned()]);
-                    } else {
-                        sess.clear_selection();
-                    }
-                }
+            on_project_select: Rc::new(move |id, shift, ctrl_or_meta| {
+                d_psel
+                    .inner
+                    .session
+                    .borrow_mut()
+                    .select_sidebar_item(id, shift, ctrl_or_meta);
                 d_psel.flush_sync_and_notify(true);
             }),
             on_project_hover: Rc::new(move |id| {

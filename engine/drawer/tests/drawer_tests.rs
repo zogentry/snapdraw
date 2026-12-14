@@ -15,7 +15,8 @@ use snapdraw_core::scene::FlipAxis;
 use snapdraw_drawer::session::{DrawerSession, ShapeFieldValue, ShapeStylePatch};
 use snapdraw_drawer::{
     export_scene_png_svg, export_scene_svg_scoped, resolve_svg_export_scope, BondStyleName,
-    DrawerOptions, ExportScope, PointerKind, SnapChemDrawer, BOND_LENGTH, PNG_EXPORT_STROKE_HEX,
+    DrawerOptions, ExportScope, OverlayRequest, PointerKind, SnapChemDrawer, BOND_LENGTH,
+    PNG_EXPORT_STROKE_HEX,
 };
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
 use std::cell::Cell;
@@ -2611,7 +2612,9 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     sess.select_all();
     sess.handle_pointer(PointerKind::Down, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     sess.handle_pointer(PointerKind::Up, 20.0, 20.0, 20.0, 20.0, 0, false, false);
-    assert!(sess.selected_atom_ids.is_empty());
+    assert!(sess.selected_atom_ids.is_empty() && sess.selected_text_ids.is_empty());
+    assert!(sess.scene.atoms.is_empty() && sess.scene.texts.is_empty());
+    assert!(sess.undo());
 
     // 5. Arrow tool clears selection even if the 1-reaction-arrow limit is already reached.
     sess.select_all();
@@ -3376,7 +3379,7 @@ fn non_carbon_element_places_h_capped_atom_with_preview_and_undo_while_carbon_st
     assert_eq!(sess.scene.atoms.len(), 5);
     assert_eq!(sess.scene.atoms[4].element, "H");
 
-    // 3. Carbon tool on empty canvas shows no preview and places nothing.
+    // 3. Carbon tool on empty canvas previews CH4 and places single C on click.
     sess.set_tool("atom-C").unwrap();
     sess.handle_pointer(
         PointerKind::Move,
@@ -3388,8 +3391,8 @@ fn non_carbon_element_places_h_capped_atom_with_preview_and_undo_while_carbon_st
         false,
         false,
     );
-    assert_eq!(sess.hover_summary().mode, "none");
-    assert_eq!(sess.hover_summary().preview_label, None);
+    assert_eq!(sess.hover_summary().mode, "blank");
+    assert_eq!(sess.hover_summary().preview_label.as_deref(), Some("CH4"));
     sess.handle_pointer(
         PointerKind::Down,
         120.0,
@@ -3403,9 +3406,12 @@ fn non_carbon_element_places_h_capped_atom_with_preview_and_undo_while_carbon_st
     sess.handle_pointer(PointerKind::Up, 120.0, 240.0, 120.0, 240.0, 0, false, false);
     assert_eq!(
         sess.scene.atoms.len(),
-        5,
-        "atom-C must not place on empty canvas"
+        6,
+        "atom-C must place single C on empty canvas"
     );
+    assert_eq!(sess.scene.atoms[5].element, "C");
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 5);
 
     // 4. Empty-canvas drag (>= 6px) with atom-O still runs box selection without placing an atom.
     sess.set_tool("atom-O").unwrap();
@@ -5925,4 +5931,833 @@ fn pr22_chem_export_abbreviations_stereo_selection_and_cdxml_fidelity() {
         "Ph-D mass={ph_d_mass}",
     );
     assert!(drawer.export_smiles().contains("[2H]"));
+}
+
+#[test]
+fn wheel_scroll_pan_vs_ctrl_wheel_zoom_clamps_to_slider_bounds() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+
+    // Plain wheel pans by (-dx, -dy) without changing zoom
+    sess.handle_wheel(300.0, 220.0, 24.0, -36.0, false);
+    assert!((sess.camera.tx - (-24.0)).abs() < 1e-9);
+    assert!((sess.camera.ty - 36.0).abs() < 1e-9);
+    assert!((sess.camera.scale - 1.0).abs() < 1e-9);
+
+    // Ctrl/Meta+wheel zooms around cursor while keeping cursor world point stationary
+    let before = sess.camera.screen_to_world(300.0, 220.0);
+    sess.handle_wheel(300.0, 220.0, 0.0, -100.0, true);
+    let after = sess.camera.screen_to_world(300.0, 220.0);
+    assert!(sess.camera.scale > 1.0);
+    assert!((before.x - after.x).abs() < 1e-9 && (before.y - after.y).abs() < 1e-9);
+
+    // Clamp upper bound at 4.0 and lower bound at 0.25
+    for _ in 0..40 {
+        sess.handle_wheel(300.0, 220.0, 0.0, -100.0, true);
+    }
+    assert!((sess.camera.scale - 4.0).abs() < 1e-9);
+    for _ in 0..60 {
+        sess.handle_wheel(300.0, 220.0, 0.0, 100.0, true);
+    }
+    assert!((sess.camera.scale - 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn alt_and_ctrl_drag_duplicate_move_atomic_undo_and_static_toggle() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 200.0, "y": 200.0, "angleDeg": 0.0 }),
+    );
+    sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "Et3N", "x": 205.0, "y": 225.0 }),
+    );
+    sess.select_all();
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    assert_eq!(sess.selected_text_ids.len(), 1);
+    let a0 = sess.scene.atoms[0].pos();
+    let undo_base = sess.history.undo_depth();
+
+    // 1. Alt+click (< 6px) leaves selection intact and commits 0 undo frames
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Down,
+        a0.x,
+        a0.y,
+        a0.x,
+        a0.y,
+        0,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(sess.interaction.kind_name(), "pending-duplicate-drag");
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Move,
+        a0.x + 3.0,
+        a0.y,
+        a0.x + 3.0,
+        a0.y,
+        0,
+        false,
+        false,
+        true,
+    );
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Up,
+        a0.x + 3.0,
+        a0.y,
+        a0.x + 3.0,
+        a0.y,
+        0,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(sess.scene.atoms.len(), 2);
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    assert_eq!(sess.history.undo_depth(), undo_base);
+
+    // 2. Alt+drag (>= 6px) duplicates in-place and transitions into SelectionDrag on clones in 1 atomic undo step
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Down,
+        a0.x,
+        a0.y,
+        a0.x,
+        a0.y,
+        0,
+        false,
+        false,
+        true,
+    );
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Move,
+        a0.x + 40.0,
+        a0.y + 30.0,
+        a0.x + 40.0,
+        a0.y + 30.0,
+        0,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(sess.interaction.kind_name(), "selection-drag");
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.scene.texts.len(), 2);
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    assert!(!sess.selected_atom_ids.contains(&AtomId(1)));
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Up,
+        a0.x + 40.0,
+        a0.y + 30.0,
+        a0.x + 40.0,
+        a0.y + 30.0,
+        0,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(sess.history.undo_depth(), undo_base + 1);
+    assert!((sess.scene.atoms[0].x - a0.x).abs() < 1e-6);
+    assert!((sess.scene.atoms[2].x - (a0.x + 40.0)).abs() < 1e-6);
+    assert!((sess.scene.atoms[2].y - (a0.y + 30.0)).abs() < 1e-6);
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 2);
+    assert_eq!(sess.scene.texts.len(), 1);
+    assert!(sess.redo());
+    assert_eq!(sess.scene.atoms.len(), 4);
+
+    // 3. Escape during Ctrl/Cmd+drag duplicate cleanly rolls back clones and restores pre-drag selection
+    sess.select_atoms(&[AtomId(1), AtomId(2)]);
+    let undo_before_cancel = sess.history.undo_depth();
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Down,
+        a0.x,
+        a0.y,
+        a0.x,
+        a0.y,
+        0,
+        false,
+        true,
+        false,
+    );
+    sess.handle_pointer_with_modifiers(
+        PointerKind::Move,
+        a0.x + 25.0,
+        a0.y,
+        a0.x + 25.0,
+        a0.y,
+        0,
+        false,
+        true,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), 6);
+    assert!(sess.handle_key_down("Escape", false, false, false));
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.history.undo_depth(), undo_before_cancel);
+    assert!(sess.selected_atom_ids.contains(&AtomId(1)));
+
+    // 4. Static Ctrl/Cmd+click (< 6px) on selected atom still toggles it OFF selection
+    sess.handle_pointer(PointerKind::Down, a0.x, a0.y, a0.x, a0.y, 0, false, true);
+    sess.handle_pointer(PointerKind::Up, a0.x, a0.y, a0.x, a0.y, 0, false, true);
+    assert!(!sess.selected_atom_ids.contains(&AtomId(1)));
+    assert!(sess.selected_atom_ids.contains(&AtomId(2)));
+
+    // 5. Ctrl/Cmd+drag (>= 6px) duplicates & moves in 1 atomic undo step
+    let a1 = sess.scene.atoms[1].pos();
+    let undo_before_ctrl_drag = sess.history.undo_depth();
+    sess.handle_pointer(PointerKind::Down, a1.x, a1.y, a1.x, a1.y, 0, false, true);
+    sess.handle_pointer(
+        PointerKind::Move,
+        a1.x,
+        a1.y + 35.0,
+        a1.x,
+        a1.y + 35.0,
+        0,
+        false,
+        true,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        a1.x,
+        a1.y + 35.0,
+        a1.x,
+        a1.y + 35.0,
+        0,
+        false,
+        true,
+    );
+    assert_eq!(sess.scene.atoms.len(), 5);
+    assert_eq!(sess.history.undo_depth(), undo_before_ctrl_drag + 1);
+}
+
+#[test]
+fn eraser_drag_marquee_and_lasso_delete_enclosed_items_atomically() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 6, "x": 160.0, "y": 160.0 }));
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 380.0, "y": 160.0, "angleDeg": 0.0 }),
+    );
+    sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "DCM", "x": 150.0, "y": 210.0 }),
+    );
+    sess.execute_drawer_command("arrow.insertDefault", &json!({ "x": 130.0, "y": 110.0 }));
+    sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 120.0, "y": 100.0, "width": 95.0, "height": 135.0 }),
+    );
+    // Also place a hidden atom inside the marquee area — must NOT be erased while hidden
+    let _ = sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 160.0, "y": 160.0, "angleDeg": 90.0 }),
+    );
+    let hidden_mol = sess.scene.atoms.last().unwrap().molecule_id.0.clone();
+    sess.hidden_molecules.insert(hidden_mol.clone());
+
+    sess.set_tool("eraser").unwrap();
+    let undo_before = sess.history.undo_depth();
+
+    // Drag Box marquee over left region (enclosing 6-ring + text + arrow + rect, NOT right chain)
+    sess.handle_pointer(PointerKind::Down, 100.0, 90.0, 100.0, 90.0, 0, false, false);
+    sess.handle_pointer(
+        PointerKind::Move,
+        250.0,
+        260.0,
+        250.0,
+        260.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "marquee");
+    assert_eq!(sess.atoms_inside_drag_selection().len(), 6);
+    sess.handle_pointer(PointerKind::Up, 250.0, 260.0, 250.0, 260.0, 0, false, false);
+
+    assert_eq!(sess.history.undo_depth(), undo_before + 1);
+    assert_eq!(sess.scene.atoms.len(), 4); // 2 from right chain + 2 from hidden chain
+    assert!(sess.scene.texts.is_empty());
+    assert!(sess.scene.arrows.is_empty());
+    assert!(sess.scene.rects.is_empty());
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 10);
+    assert_eq!(sess.scene.texts.len(), 1);
+    assert_eq!(sess.scene.arrows.len(), 1);
+    assert_eq!(sess.scene.rects.len(), 1);
+
+    // Switch to Lasso preference while keeping Eraser tool -> lasso erase remaining right chain
+    sess.set_tool("lasso").unwrap();
+    sess.set_tool("eraser").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        350.0,
+        120.0,
+        350.0,
+        120.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        440.0,
+        120.0,
+        440.0,
+        120.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        440.0,
+        220.0,
+        440.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        350.0,
+        220.0,
+        350.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "lasso");
+    sess.handle_pointer(PointerKind::Up, 350.0, 120.0, 350.0, 120.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 8);
+
+    // Empty-area eraser marquee enclosing 0 items adds 0 undo frames
+    let undo_empty = sess.history.undo_depth();
+    sess.handle_pointer(
+        PointerKind::Down,
+        600.0,
+        400.0,
+        600.0,
+        400.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        650.0,
+        440.0,
+        650.0,
+        440.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 650.0, 440.0, 650.0, 440.0, 0, false, false);
+    assert_eq!(sess.history.undo_depth(), undo_empty);
+}
+
+#[test]
+fn bond_tools_keyboard_1_2_charge_enter_space_shift_r_and_carbon_guard() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 200.0, "y": 200.0, "angleDeg": 0.0 }),
+    );
+    let a0 = sess.scene.atoms[0].pos();
+    let a1 = sess.scene.atoms[1].pos();
+    let mid = Point::new(0.5 * (a0.x + a1.x), 0.5 * (a0.y + a1.y));
+
+    // 1. Tool clicks: double sets/cycles Double; triple sets Triple & extends 180° linearly; mixed-double sets DoubleEither
+    sess.set_tool("double").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(sess.scene.bonds[0].order, BondOrder::Double);
+
+    sess.set_tool("mixed-double").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(sess.scene.bonds[0].order, BondOrder::Double);
+    assert_eq!(sess.scene.bonds[0].stereo, BondStereo::DoubleEither);
+
+    sess.set_tool("triple").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, mid.x, mid.y, mid.x, mid.y, 0, false, false);
+    assert_eq!(sess.scene.bonds[0].order, BondOrder::Triple);
+    // Clicking single-neighbor atom a1 with triple tool extends 180° linearly
+    sess.handle_pointer(PointerKind::Down, a1.x, a1.y, a1.x, a1.y, 0, false, false);
+    sess.handle_pointer(PointerKind::Up, a1.x, a1.y, a1.x, a1.y, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 3);
+    assert_eq!(sess.scene.bonds[1].order, BondOrder::Triple);
+    assert!((sess.scene.atoms[2].y - a1.y).abs() < 1e-6);
+
+    // 2. Keyboard `1` / `2` on bond & atom keeps active tool intact; on empty canvas switches tool
+    sess.set_tool("ring-6").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.handle_key_down("1", false, false, false));
+    assert_eq!(sess.scene.bonds[0].order, BondOrder::Single);
+    assert_eq!(sess.active_tool, "ring-6");
+    assert!(sess.handle_key_down("2", false, false, false));
+    assert_eq!(sess.scene.bonds[0].order, BondOrder::Double);
+    assert_eq!(sess.active_tool, "ring-6");
+
+    sess.handle_pointer(PointerKind::Move, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    assert!(sess.handle_key_down("1", false, false, false));
+    assert_eq!(sess.scene.atoms.len(), 4);
+    assert_eq!(sess.scene.bonds.last().unwrap().order, BondOrder::Single);
+    assert_eq!(sess.active_tool, "ring-6");
+
+    // Empty canvas `2` switches tool to "double"
+    sess.handle_pointer(
+        PointerKind::Move,
+        450.0,
+        350.0,
+        450.0,
+        350.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_key_down("2", false, false, false);
+    assert_eq!(sess.active_tool, "double");
+
+    // 3. +, = (+1) and - (-1) on hovered atom, Space & Enter atom context menu vs off-atom Space pan
+    sess.handle_pointer(PointerKind::Move, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    assert!(sess.handle_key_down("+", false, true, false));
+    assert_eq!(sess.scene.atoms[0].charge, 1);
+    assert!(sess.handle_key_down("=", false, false, false));
+    assert_eq!(sess.scene.atoms[0].charge, 2);
+    assert!(sess.handle_key_down("-", false, false, false));
+    assert_eq!(sess.scene.atoms[0].charge, 1);
+    assert!(sess.handle_key_down("-", false, false, false));
+    assert_eq!(sess.scene.atoms[0].charge, 0);
+
+    // 3b. Immediate ring placement/fusion on `0` and `3`-`8` over hovered atom/bond
+    let atoms_before_ring_key = sess.scene.atoms.len();
+    assert!(sess.handle_key_down("5", false, false, false));
+    assert_eq!(sess.scene.atoms.len(), atoms_before_ring_key + 4);
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), atoms_before_ring_key);
+
+    assert!(sess.handle_key_down(" ", false, false, false));
+    assert!(!sess.space_held);
+    assert!(matches!(
+        sess.pending_overlay,
+        OverlayRequest::ContextMenu {
+            atom_id: Some(_),
+            ..
+        }
+    ));
+    sess.pending_overlay = OverlayRequest::None;
+    assert!(sess.handle_key_down("Enter", false, false, false));
+    assert!(matches!(
+        sess.pending_overlay,
+        OverlayRequest::ContextMenu {
+            atom_id: Some(_),
+            ..
+        }
+    ));
+    sess.pending_overlay = OverlayRequest::None;
+
+    // Off-atom Space arms panning cursor
+    sess.handle_pointer(
+        PointerKind::Move,
+        450.0,
+        350.0,
+        450.0,
+        350.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.handle_key_down(" ", false, false, false));
+    assert!(sess.space_held);
+    assert_eq!(sess.canvas_cursor(), "grab");
+    sess.handle_key_up(" ", false);
+    assert!(!sess.space_held);
+
+    // 4. Shift+R rotates -15° when selected, R rotates +15°
+    sess.select_all();
+    let before_rot = sess.scene.atoms[0].pos();
+    assert!(sess.handle_key_down("R", false, true, false));
+    let after_ccw = sess.scene.atoms[0].pos();
+    assert!((after_ccw.x - before_rot.x).hypot(after_ccw.y - before_rot.y) > 0.5);
+    assert!(sess.handle_key_down("r", false, false, false));
+    let after_cw = sess.scene.atoms[0].pos();
+    assert!((after_cw.x - before_rot.x).hypot(after_cw.y - before_rot.y) < 1e-6);
+
+    // 5. Ctrl+ +/-/0 zoom shortcuts
+    assert!(sess.handle_key_down("+", true, true, false));
+    assert_eq!(sess.zoom_percent(), 125);
+    assert!(sess.handle_key_down("-", true, false, false));
+    assert_eq!(sess.zoom_percent(), 100);
+    assert!(sess.handle_key_down("+", true, false, false));
+    assert!(sess.handle_key_down("0", true, false, false));
+    assert_eq!(sess.zoom_percent(), 100);
+
+    // 6. atom-C converts heteroatom back to C AND places standalone C on empty canvas
+    sess.set_tool("atom-O").unwrap();
+    sess.handle_pointer(PointerKind::Down, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    sess.handle_pointer(PointerKind::Up, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    assert_eq!(sess.scene.atoms[0].element, "O");
+    sess.set_tool("atom-C").unwrap();
+    sess.handle_pointer(PointerKind::Down, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    sess.handle_pointer(PointerKind::Up, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    assert_eq!(sess.scene.atoms[0].element, "C");
+    let count_before_blank_c = sess.scene.atoms.len();
+    sess.handle_pointer(
+        PointerKind::Down,
+        500.0,
+        350.0,
+        500.0,
+        350.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 500.0, 350.0, 500.0, 350.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), count_before_blank_c + 1);
+    assert_eq!(sess.scene.atoms.last().unwrap().element, "C");
+
+    // 7. Ionic tool does NOT preview/grow covalent C-C chains and does NOT overwrite Double bond with Single
+    sess.set_tool("ionic").unwrap();
+    sess.handle_pointer(PointerKind::Move, a0.x, a0.y, a0.x, a0.y, 0, false, false);
+    assert_eq!(sess.hover_summary().mode, "none");
+    let double_idx = sess
+        .scene
+        .bonds
+        .iter()
+        .position(|b| b.order == BondOrder::Double)
+        .unwrap();
+    let da = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == sess.scene.bonds[double_idx].a)
+        .unwrap()
+        .pos();
+    let db = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == sess.scene.bonds[double_idx].b)
+        .unwrap()
+        .pos();
+    let dmid = Point::new(0.5 * (da.x + db.x), 0.5 * (da.y + db.y));
+    sess.handle_pointer(
+        PointerKind::Down,
+        dmid.x,
+        dmid.y,
+        dmid.x,
+        dmid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        dmid.x,
+        dmid.y,
+        dmid.x,
+        dmid.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.bonds[double_idx].order, BondOrder::Double);
+
+    // 8. Clicking empty canvas in eraser mode while items are selected deletes active selection
+    sess.select_all();
+    assert!(sess.has_any_selection());
+    sess.set_tool("eraser").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        550.0,
+        400.0,
+        550.0,
+        400.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 550.0, 400.0, 550.0, 400.0, 0, false, false);
+    assert!(sess.scene.atoms.is_empty());
+}
+
+#[test]
+fn double_click_component_select_sidebar_multi_select_and_dynamic_cursors() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 6, "x": 160.0, "y": 160.0 }));
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 2, "x": 360.0, "y": 160.0, "angleDeg": 0.0 }),
+    );
+    sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "THF", "x": 240.0, "y": 260.0 }),
+    );
+    let txt_id = sess.scene.texts[0].id.clone();
+    sess.execute_drawer_command("arrow.insertDefault", &json!({ "x": 240.0, "y": 160.0 }));
+    let arr_id = sess.scene.arrows[0].id.clone();
+
+    // 1. Double-clicking an atom or bond selects the entire connected component; text opens inline editor
+    let r_atom = sess.scene.atoms[0].pos();
+    assert!(sess.handle_double_click(r_atom.x, r_atom.y));
+    assert_eq!(sess.selected_atom_ids.len(), 6);
+
+    let c_b0 = &sess.scene.bonds[6];
+    let ca1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == c_b0.a)
+        .unwrap()
+        .pos();
+    let ca2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == c_b0.b)
+        .unwrap()
+        .pos();
+    assert!(sess.handle_double_click(0.5 * (ca1.x + ca2.x), 0.5 * (ca1.y + ca2.y)));
+    assert_eq!(sess.selected_atom_ids.len(), 3);
+
+    assert!(sess.handle_double_click(250.0, 268.0));
+    assert!(matches!(
+        sess.pending_overlay,
+        OverlayRequest::TextEditor { text_id: Some(ref id), .. } if id == &txt_id
+    ));
+    sess.pending_overlay = OverlayRequest::None;
+    sess.text_editor_open = false;
+    sess.active_editing_text_id = None;
+
+    // 2. Sidebar multi-select: single, Ctrl/Cmd toggle, Shift range select across molecules + shapes
+    let frags = sess.fragment_summaries();
+    let mol1 = frags[0].id.0.clone();
+    let mol2 = frags[1].id.0.clone();
+    assert_ne!(mol1, mol2);
+    sess.select_sidebar_item(&mol1, false, false);
+    assert_eq!(sess.selected_atom_ids.len(), 6);
+    sess.select_sidebar_item(&txt_id, false, true);
+    assert_eq!(sess.selected_atom_ids.len(), 6);
+    assert!(sess.selected_text_ids.contains(&txt_id));
+    sess.select_sidebar_item(&mol1, false, true);
+    assert!(sess.selected_atom_ids.is_empty());
+    assert!(sess.selected_text_ids.contains(&txt_id));
+
+    // Range select from mol1 to txt_id includes mol1, mol2, arr_id, txt_id
+    sess.select_sidebar_item(&mol1, false, false);
+    sess.select_sidebar_item(&txt_id, true, false);
+    assert_eq!(sess.selected_atom_ids.len(), 9);
+    assert!(sess.selected_arrow_ids.contains(&arr_id));
+    assert!(sess.selected_text_ids.contains(&txt_id));
+
+    // 3. Dynamic cursor checks, canvas-to-sidebar hover sync, and PointerKind::Leave cleanup
+    assert_eq!(sess.canvas_cursor(), "crosshair");
+    sess.set_tool("text").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        450.0,
+        350.0,
+        450.0,
+        350.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.canvas_cursor(), "text");
+    sess.handle_pointer(
+        PointerKind::Move,
+        250.0,
+        268.0,
+        250.0,
+        268.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.canvas_cursor(), "grab");
+
+    sess.set_tool("select").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        450.0,
+        350.0,
+        450.0,
+        350.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.canvas_cursor(), "default");
+    sess.select_sidebar_item(&mol1, false, false);
+    sess.handle_pointer(
+        PointerKind::Move,
+        r_atom.x,
+        r_atom.y,
+        r_atom.x,
+        r_atom.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.canvas_cursor(), "grab");
+    assert!(sess.hovered_mol_id.is_none());
+    assert_eq!(
+        sess.hovered_canvas_mol_id().as_ref().map(|m| m.0.as_str()),
+        Some(mol1.as_str())
+    );
+    sess.handle_pointer(PointerKind::Leave, 0.0, 0.0, 0.0, 0.0, 0, false, false);
+    assert!(sess.hovered_canvas_mol_id().is_none());
+    assert_eq!(sess.hover.mode, snapdraw_core::scene::HoverMode::None);
+    sess.handle_pointer(
+        PointerKind::Down,
+        r_atom.x,
+        r_atom.y,
+        r_atom.x,
+        r_atom.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.canvas_cursor(), "grabbing");
+    sess.handle_pointer(
+        PointerKind::Up,
+        r_atom.x,
+        r_atom.y,
+        r_atom.x,
+        r_atom.y,
+        0,
+        false,
+        false,
+    );
+
+    // 4. Empty-canvas click in select mode clears selection AND clears stale hover IDs
+    sess.hovered_mol_id = Some(MoleculeId::new(&mol1));
+    sess.hovered_text_id = Some(txt_id);
+    sess.handle_pointer(
+        PointerKind::Down,
+        500.0,
+        380.0,
+        500.0,
+        380.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 500.0, 380.0, 500.0, 380.0, 0, false, false);
+    assert!(!sess.has_any_selection());
+    assert!(sess.hovered_mol_id.is_none());
+    assert!(sess.hovered_text_id.is_none());
+}
+
+#[test]
+fn outward_only_ring_fusion_drawer_session_never_overlaps_single_benzene() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command(
+        "draw.ring",
+        &json!({ "sides": 6, "aromatic": true, "x": 220.0, "y": 220.0 }),
+    );
+    let b0 = sess.scene.bonds[0].clone();
+    let a1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.a)
+        .unwrap()
+        .pos();
+    let a2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.b)
+        .unwrap()
+        .pos();
+    let mid = Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y));
+    let bz_cen = Point::new(
+        sess.scene.atoms.iter().map(|a| a.x).sum::<f64>() / 6.0,
+        sess.scene.atoms.iter().map(|a| a.y).sum::<f64>() / 6.0,
+    );
+    let inward_x = mid.x + (bz_cen.x - mid.x) * 0.25;
+    let inward_y = mid.y + (bz_cen.y - mid.y) * 0.25;
+
+    sess.set_tool("phenyl").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        inward_x,
+        inward_y,
+        inward_x,
+        inward_y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "fused");
+    sess.handle_pointer(
+        PointerKind::Down,
+        inward_x,
+        inward_y,
+        inward_x,
+        inward_y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        inward_x,
+        inward_y,
+        inward_x,
+        inward_y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), 10);
+    for i in 0..sess.scene.atoms.len() {
+        for j in (i + 1)..sess.scene.atoms.len() {
+            let d = (sess.scene.atoms[i].x - sess.scene.atoms[j].x)
+                .hypot(sess.scene.atoms[i].y - sess.scene.atoms[j].y);
+            assert!(d > 10.0, "fused benzene atoms must not overlap: dist={d}");
+        }
+    }
 }

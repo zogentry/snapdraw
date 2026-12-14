@@ -14,10 +14,11 @@ mod types;
 
 pub use types::{
     BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
-    DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
-    SelectionDragSession, SelectionMode, ShapeFieldValue, ShapeHandleDragSession,
-    ShapeHandleTarget, ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary,
-    TextDragSession, TextStylePatch, TextTuningState,
+    DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PendingDuplicateDragSession,
+    PendingDuplicateTarget, PointerKind, RotateSession, SavedSelection, SelectionDragSession,
+    SelectionMode, ShapeFieldValue, ShapeHandleDragSession, ShapeHandleTarget, ShapeStylePatch,
+    ShapeTuningState, StoichiometricFragmentSummary, TextDragSession, TextStylePatch,
+    TextTuningState,
 };
 
 use crate::export::{
@@ -43,7 +44,8 @@ use snapdraw_core::registries::{
 use snapdraw_core::scene::{
     compute_component_properties, connected_components, dist_to_segment,
     reconcile_fragment_ownership, validate_scene_valences, DrawingTool, HoverKind, HoverMode,
-    HoverPlan, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_RECT_BORDER_DISTANCE,
+    HoverPlan, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS,
+    HIT_BOND_DISTANCE, HIT_RECT_BORDER_DISTANCE,
 };
 use snapdraw_web_ui::chem_naming::{analyze_molecule, MoleculeAnalysis};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
@@ -62,6 +64,7 @@ pub struct DrawerSession {
     pub selected_text_ids: BTreeSet<String>,
     pub selected_arrow_ids: BTreeSet<String>,
     pub selected_rect_ids: BTreeSet<String>,
+    pub sidebar_select_anchor: Option<String>,
     pub selection_version: u32,
     pub bond_cycle_start: HashMap<BondId, DoubleOrient>,
     pub hover: HoverPlan,
@@ -153,6 +156,7 @@ impl DrawerSession {
             selected_text_ids: BTreeSet::new(),
             selected_arrow_ids: BTreeSet::new(),
             selected_rect_ids: BTreeSet::new(),
+            sidebar_select_anchor: None,
             selection_version: 0,
             bond_cycle_start: HashMap::new(),
             hover: HoverPlan::empty(),
@@ -515,6 +519,7 @@ impl DrawerSession {
             InteractionState::Idle => false,
             InteractionState::Panning { .. }
             | InteractionState::PendingEmptyCanvasDrag { .. }
+            | InteractionState::PendingDuplicateDrag(_)
             | InteractionState::Marquee { .. }
             | InteractionState::Lasso { .. }
             | InteractionState::PendingTextCreate { .. } => true,
@@ -527,10 +532,18 @@ impl DrawerSession {
                 true
             }
             InteractionState::SelectionDrag(sd) => {
-                if sd.moved {
+                if sd.moved || sd.cancel_selection.is_some() {
                     self.scene = self.history.current().clone();
                     self.scene_revision = self.scene_revision.wrapping_add(1);
                     self.render_cache = None;
+                }
+                if let Some(saved) = sd.cancel_selection {
+                    self.selected_atom_ids = saved.atom_ids.into_iter().collect();
+                    self.selected_text_ids = saved.text_ids.into_iter().collect();
+                    self.selected_arrow_ids = saved.arrow_ids.into_iter().collect();
+                    self.selected_rect_ids = saved.rect_ids.into_iter().collect();
+                    self.custom_pivot = None;
+                    self.selection_version = self.selection_version.wrapping_add(1);
                 }
                 true
             }
@@ -586,6 +599,7 @@ impl DrawerSession {
         self.selected_text_ids.clear();
         self.selected_arrow_ids.clear();
         self.selected_rect_ids.clear();
+        self.sidebar_select_anchor = None;
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
         self.selection_version = self.selection_version.wrapping_add(1);
@@ -704,12 +718,12 @@ impl DrawerSession {
     #[must_use]
     pub fn core_drawing_tool(&self) -> Option<DrawingTool> {
         match self.active_tool.as_str() {
-            "single" | "ionic" => Some(DrawingTool::SingleBond),
+            "single" => Some(DrawingTool::SingleBond),
             "double" => Some(DrawingTool::DoubleBond),
             "triple" => Some(DrawingTool::TripleBond),
             "wedge" => Some(DrawingTool::WedgeBond),
             "dash" => Some(DrawingTool::DashBond),
-            "mixed-double" => Some(DrawingTool::RacemicBond),
+            "mixed-double" => Some(DrawingTool::DoubleEitherBond),
             "ring-3" => Some(DrawingTool::Ring {
                 sides: 3,
                 aromatic: false,
@@ -760,7 +774,7 @@ impl DrawerSession {
     fn is_bond_tool(&self) -> bool {
         matches!(
             self.active_tool.as_str(),
-            "single" | "double" | "triple" | "wedge" | "dash" | "mixed-double" | "ionic"
+            "single" | "double" | "triple" | "wedge" | "dash" | "mixed-double"
         )
     }
 
@@ -790,13 +804,38 @@ impl DrawerSession {
     }
 
     pub fn zoom_in(&mut self) {
+        let next = (self.camera.scale * 1.25).clamp(0.25, 4.0);
+        let adj = next / self.camera.scale.max(1e-6);
         self.camera
-            .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, 1.25);
+            .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, adj);
     }
 
     pub fn zoom_out(&mut self) {
+        let next = (self.camera.scale * 0.8).clamp(0.25, 4.0);
+        let adj = next / self.camera.scale.max(1e-6);
         self.camera
-            .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, 0.8);
+            .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, adj);
+    }
+
+    /// Handle canvas wheel input:
+    /// - `ctrl_or_meta == true`: zoom around screen point `(sx, sy)` clamped `[0.25, 4.0]`
+    /// - `ctrl_or_meta == false`: pan via `camera.pan_by(-dx, -dy)`
+    pub fn handle_wheel(&mut self, sx: f64, sy: f64, dx: f64, dy: f64, ctrl_or_meta: bool) {
+        if ctrl_or_meta {
+            if dy.is_finite() && dy.abs() > 1e-9 {
+                let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
+                let next = (self.camera.scale * factor).clamp(0.25, 4.0);
+                let adj = next / self.camera.scale.max(1e-6);
+                self.camera.zoom_at(sx, sy, adj);
+            }
+        } else {
+            self.camera.pan_by(-dx, -dy);
+        }
+        let world = self.camera.screen_to_world(sx, sy);
+        self.last_pointer_world = Some(world);
+        if self.interaction.is_idle() {
+            self.hover = self.compute_hover_at(world.x, world.y);
+        }
     }
 
     pub fn zoom_reset(&mut self) {
@@ -806,6 +845,317 @@ impl DrawerSession {
     #[must_use]
     pub fn zoom_percent(&self) -> i32 {
         (self.camera.scale * 100.0).round() as i32
+    }
+
+    /// Resolve CSS cursor name for the current interaction, tool, modifier, and hover state.
+    #[must_use]
+    pub fn canvas_cursor(&self) -> &'static str {
+        if matches!(
+            self.interaction,
+            InteractionState::Panning { .. }
+                | InteractionState::SelectionDrag(_)
+                | InteractionState::TextDrag(_)
+                | InteractionState::ShapeHandleDrag(_)
+        ) {
+            return "grabbing";
+        }
+        if !self.interaction.is_idle() {
+            return "crosshair";
+        }
+        if self.space_held || self.active_tool == "pan" {
+            return "grab";
+        }
+        if matches!(self.active_tool.as_str(), "select" | "lasso") {
+            let hovering_selected_atom = self
+                .hover
+                .target_atom_id
+                .is_some_and(|aid| self.selected_atom_ids.contains(&aid));
+            let hovering_selected_bond = self.hover.target_bond_id.is_some_and(|bid| {
+                self.scene.bonds.iter().any(|b| {
+                    b.id == bid
+                        && self.selected_atom_ids.contains(&b.a)
+                        && self.selected_atom_ids.contains(&b.b)
+                })
+            });
+            let hovering_selected_text = self
+                .hovered_text_id
+                .as_ref()
+                .is_some_and(|id| self.selected_text_ids.contains(id));
+            let hovering_selected_arrow = self
+                .hovered_arrow_id
+                .as_ref()
+                .is_some_and(|id| self.selected_arrow_ids.contains(id));
+            let hovering_selected_rect = self
+                .hovered_rect_id
+                .as_ref()
+                .is_some_and(|id| self.selected_rect_ids.contains(id));
+            if hovering_selected_atom
+                || hovering_selected_bond
+                || hovering_selected_text
+                || hovering_selected_arrow
+                || hovering_selected_rect
+                || self.hovered_text_id.is_some()
+                || self.hovered_arrow_id.is_some()
+            {
+                return "grab";
+            }
+            return "default";
+        }
+        if self.active_tool == "text" {
+            if self.hovered_text_id.is_some() {
+                return "grab";
+            }
+            return "text";
+        }
+        "crosshair"
+    }
+
+    /// Resolve the visible hovered atom under the pointer, including when `Shift` suppresses ghost hover.
+    #[must_use]
+    pub(super) fn hovered_atom_for_key(&self) -> Option<AtomId> {
+        self.hover
+            .target_atom_id
+            .filter(|aid| {
+                self.scene.atoms.iter().any(|a| {
+                    a.id == *aid && !self.hidden_molecules.contains(a.molecule_id.as_str())
+                })
+            })
+            .or_else(|| {
+                self.last_pointer_world.and_then(|p| {
+                    pointer::hit_visible_atom(
+                        &self.scene,
+                        &self.hidden_molecules,
+                        p.x,
+                        p.y,
+                        HIT_ATOM_RADIUS,
+                        &[],
+                    )
+                    .map(|a| a.id)
+                })
+            })
+    }
+
+    /// Resolve the visible hovered bond under the pointer (when no atom is closer).
+    #[must_use]
+    pub(super) fn hovered_bond_for_key(&self) -> Option<BondId> {
+        if self.hovered_atom_for_key().is_some() {
+            return None;
+        }
+        self.hover
+            .target_bond_id
+            .filter(|bid| self.scene.bonds.iter().any(|b| b.id == *bid))
+            .or_else(|| {
+                self.last_pointer_world.and_then(|p| {
+                    pointer::hit_visible_bond(
+                        &self.scene,
+                        &self.hidden_molecules,
+                        p.x,
+                        p.y,
+                        HIT_BOND_DISTANCE,
+                        None,
+                        None,
+                    )
+                    .map(|b| b.id)
+                })
+            })
+    }
+
+    /// Resolve molecule ID for an atom or bond currently hovered on canvas (for sidebar row highlight).
+    #[must_use]
+    pub fn hovered_canvas_mol_id(&self) -> Option<MoleculeId> {
+        if !self.interaction.is_idle() {
+            return None;
+        }
+        if let Some(aid) = self.hover.target_atom_id {
+            return self
+                .scene
+                .atoms
+                .iter()
+                .find(|a| a.id == aid)
+                .map(|a| a.molecule_id.clone());
+        }
+        if let Some(bid) = self.hover.target_bond_id {
+            return self
+                .scene
+                .bonds
+                .iter()
+                .find(|b| b.id == bid)
+                .and_then(|b| self.scene.atoms.iter().find(|a| a.id == b.a))
+                .map(|a| a.molecule_id.clone());
+        }
+        None
+    }
+
+    pub(super) fn request_context_menu_for(
+        &mut self,
+        atom_id: Option<AtomId>,
+        bond_id: Option<BondId>,
+    ) -> bool {
+        if !self.overlay_registry.is_enabled(OverlayId::ContextMenu) {
+            return false;
+        }
+        let (wx, wy) = if let Some(aid) = atom_id {
+            let Some(a) = self.scene.atoms.iter().find(|a| a.id == aid) else {
+                return false;
+            };
+            (a.x, a.y)
+        } else if let Some(bid) = bond_id {
+            let Some(b) = self.scene.bonds.iter().find(|b| b.id == bid) else {
+                return false;
+            };
+            let (Some(a1), Some(a2)) = (
+                self.scene.atoms.iter().find(|a| a.id == b.a),
+                self.scene.atoms.iter().find(|a| a.id == b.b),
+            ) else {
+                return false;
+            };
+            (0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y))
+        } else if let Some(p) = self.last_pointer_world {
+            (p.x, p.y)
+        } else {
+            (220.0, 180.0)
+        };
+        let scr = self.camera.world_to_screen(wx, wy);
+        self.overlay_registry.set_open(OverlayId::ContextMenu, true);
+        self.pending_overlay = OverlayRequest::ContextMenu {
+            atom_id,
+            bond_id,
+            wx,
+            wy,
+            client_x: scr.x,
+            client_y: scr.y,
+        };
+        true
+    }
+
+    fn sidebar_ordered_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .fragment_summaries()
+            .into_iter()
+            .map(|f| f.id.0)
+            .collect();
+        for arr in &self.scene.arrows {
+            ids.push(arr.id.clone());
+        }
+        for txt in &self.scene.texts {
+            ids.push(txt.id.clone());
+        }
+        for rect in &self.scene.rects {
+            ids.push(rect.id.clone());
+        }
+        ids
+    }
+
+    fn is_sidebar_item_selected(&self, id: &str) -> bool {
+        if self
+            .scene
+            .atoms
+            .iter()
+            .any(|a| a.molecule_id.as_str() == id)
+        {
+            return self
+                .scene
+                .atoms
+                .iter()
+                .any(|a| a.molecule_id.as_str() == id && self.selected_atom_ids.contains(&a.id));
+        }
+        self.selected_arrow_ids.contains(id)
+            || self.selected_text_ids.contains(id)
+            || self.selected_rect_ids.contains(id)
+    }
+
+    fn set_sidebar_item_selected(&mut self, id: &str, selected: bool) {
+        let atom_ids: Vec<AtomId> = self
+            .scene
+            .atoms
+            .iter()
+            .filter(|a| a.molecule_id.as_str() == id)
+            .map(|a| a.id)
+            .collect();
+        if !atom_ids.is_empty() {
+            for aid in atom_ids {
+                if selected {
+                    self.selected_atom_ids.insert(aid);
+                } else {
+                    self.selected_atom_ids.remove(&aid);
+                }
+            }
+            return;
+        }
+        if self.scene.arrows.iter().any(|a| a.id == id) {
+            if selected {
+                self.selected_arrow_ids.insert(id.to_owned());
+            } else {
+                self.selected_arrow_ids.remove(id);
+            }
+            return;
+        }
+        if self.scene.texts.iter().any(|t| t.id == id) {
+            if selected {
+                self.selected_text_ids.insert(id.to_owned());
+            } else {
+                self.selected_text_ids.remove(id);
+            }
+            return;
+        }
+        if self.scene.rects.iter().any(|r| r.id == id) {
+            if selected {
+                self.selected_rect_ids.insert(id.to_owned());
+            } else {
+                self.selected_rect_ids.remove(id);
+            }
+        }
+    }
+
+    /// Select, toggle (`ctrl_or_meta`), or range-select (`shift`) a sidebar row matching `ProjectTableList`.
+    pub fn select_sidebar_item(&mut self, id: &str, shift: bool, ctrl_or_meta: bool) {
+        if ctrl_or_meta {
+            if self.is_sidebar_item_selected(id) {
+                self.set_sidebar_item_selected(id, false);
+            } else {
+                self.set_sidebar_item_selected(id, true);
+                self.sidebar_select_anchor = Some(id.to_owned());
+            }
+            if !self.has_any_selection() {
+                self.clear_selection();
+            } else {
+                self.custom_pivot = None;
+                self.selection_version = self.selection_version.wrapping_add(1);
+            }
+            return;
+        }
+        if shift {
+            let ordered = self.sidebar_ordered_ids();
+            let anchor_pos = self
+                .sidebar_select_anchor
+                .as_deref()
+                .and_then(|aid| ordered.iter().position(|x| x == aid))
+                .or_else(|| {
+                    ordered
+                        .iter()
+                        .position(|x| self.is_sidebar_item_selected(x))
+                });
+            let target_pos = ordered.iter().position(|x| x == id);
+            if let (Some(a_idx), Some(t_idx)) = (anchor_pos, target_pos) {
+                let (lo, hi) = (a_idx.min(t_idx), a_idx.max(t_idx));
+                self.selected_atom_ids.clear();
+                self.selected_text_ids.clear();
+                self.selected_arrow_ids.clear();
+                self.selected_rect_ids.clear();
+                self.custom_pivot = None;
+                for row_id in &ordered[lo..=hi] {
+                    self.set_sidebar_item_selected(row_id, true);
+                }
+                self.selection_version = self.selection_version.wrapping_add(1);
+                return;
+            }
+        }
+        self.clear_selection();
+        self.set_sidebar_item_selected(id, true);
+        if self.has_any_selection() {
+            self.sidebar_select_anchor = Some(id.to_owned());
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
     }
 
     pub fn set_show_stereo_labels(&mut self, show: bool) {
