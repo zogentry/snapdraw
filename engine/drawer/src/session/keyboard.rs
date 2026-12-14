@@ -115,6 +115,9 @@ impl DrawerSession {
         }
         if self.active_tool != "single" {
             let _ = self.set_tool("single");
+            if let Some(p) = self.last_pointer_world {
+                self.hover = self.compute_hover_at(p.x, p.y);
+            }
             return true;
         }
         true

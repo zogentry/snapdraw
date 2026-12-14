@@ -722,6 +722,16 @@ impl ChemistryToolbar {
     }
 }
 impl ChemistryToolbar {
+    pub fn set_template_active(&self, active: bool) -> UiResult<()> {
+        for btn in &self.overflow.borrow().items {
+            if btn.get_attribute("data-action").as_deref() == Some("ring-templates") {
+                mark(btn, active)?;
+            }
+        }
+        self.overflow.borrow().sync_overflow_highlight()?;
+        Ok(())
+    }
+
     fn color_label(&self, label: &Element, symbol: &str, dark: bool) -> UiResult<()> {
         let css = self
             .color

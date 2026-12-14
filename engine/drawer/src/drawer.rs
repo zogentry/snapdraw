@@ -681,6 +681,11 @@ impl SnapChemDrawer {
         self.flush_sync_and_notify(true);
     }
 
+    pub fn recenter_view(&self) {
+        self.inner.session.borrow_mut().recenter_view();
+        self.flush_sync_and_notify(true);
+    }
+
     pub fn zoom_in(&self) {
         self.inner.session.borrow_mut().zoom_in();
         self.flush_sync_and_notify(true);
@@ -1416,7 +1421,7 @@ impl SnapChemDrawer {
                 d_clr.clear_canvas();
             }),
             on_recenter: Rc::new(move || {
-                d_rec.reset_view();
+                d_rec.recenter_view();
             }),
             on_zoom_slider: Rc::new(move |target_scale| {
                 {
@@ -1708,9 +1713,16 @@ impl SnapChemDrawer {
                     let _ = d_esel.set_tool(&format!("atom-{sym}"));
                 }
             }),
-            on_template_select: Rc::new(move |name, x, y| {
+            on_template_select: Rc::new(move |name, _x, _y| {
                 d_tsel.close_all_overlays();
-                let _ = d_tsel.place_ring_template(name, x, y);
+                let _ = d_tsel.set_tool(&format!("template:{name}"));
+                {
+                    let mut sess = d_tsel.inner.session.borrow_mut();
+                    if let Some(p) = sess.last_pointer_world {
+                        sess.hover = sess.compute_hover_at(p.x, p.y);
+                    }
+                }
+                d_tsel.flush_sync_and_notify(false);
             }),
             on_atom_context_action: Rc::new(move |aid, act| {
                 d_actx.close_all_overlays();

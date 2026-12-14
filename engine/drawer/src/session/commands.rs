@@ -127,6 +127,7 @@ impl DrawerSession {
             | "view.zoomOut"
             | "view.zoomReset"
             | "view.zoomFit"
+            | "view.recenter"
             | "settings.get"
             | "settings.update"
             | "settings.reset"
@@ -1136,6 +1137,10 @@ impl DrawerSession {
             }
             "view.zoomFit" => {
                 self.zoom_to_fit();
+                Ok(json!({ "zoomPercent": self.zoom_percent(), "scale": self.camera.scale }))
+            }
+            "view.recenter" => {
+                self.recenter_view();
                 Ok(json!({ "zoomPercent": self.zoom_percent(), "scale": self.camera.scale }))
             }
             "settings.get" => Ok(self.settings_payload()),

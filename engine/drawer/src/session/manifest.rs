@@ -553,6 +553,14 @@ fn view_settings_tour_commands() -> Vec<CommandDescriptor> {
             None,
         ),
         cmd(
+            "view.recenter",
+            "Center View",
+            "Center and fit all visible atoms, arrows, texts, and shapes cleanly inside the viewport (capped at 100%).",
+            CommandCategory::View,
+            None,
+            None,
+        ),
+        cmd(
             "overlay.toggleHelp",
             "Toggle Keyboard Shortcuts & Help",
             "Open or close the drawer keyboard shortcuts and gestures reference modal.",

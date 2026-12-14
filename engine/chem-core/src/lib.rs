@@ -70,13 +70,15 @@ pub use scene::{
     hit_rect_corner_within, lasso_select, nudge_atoms, optimal_extension_angle,
     pick_surviving_fragment, place_ring_blank, place_ring_fused, place_ring_spiro,
     plan_bridge_edge_to_edge, plan_bridge_vertex_to_edge, plan_bridge_vertex_to_vertex,
-    plan_drag_grow_bond, plan_drag_grow_ring, plan_hover, plan_hover_with_cycle_state,
-    reconcile_fragment_ownership, regular_polygon_blank, resolve_transform_plan, rotate_atoms,
-    segments_properly_intersect, shortest_cycle_centroid, spiro_polygon_points,
-    validate_scene_valences, ArrowEndpoint, DrawingTool, FlipAxis, HoverKind, HoverMode, HoverPlan,
-    MolecularProperties, PlannedBond, PlannedEndpoint, RectCorner, TransformPlan, UndoHistory,
+    plan_drag_grow_bond, plan_drag_grow_bond_with_options, plan_drag_grow_ring,
+    plan_drag_grow_ring_with_snap, plan_hover, plan_hover_with_cycle_state,
+    plan_template_drag_grow, plan_template_hover, reconcile_fragment_ownership,
+    regular_polygon_blank, resolve_transform_plan, rotate_atoms, segments_properly_intersect,
+    shortest_cycle_centroid, spiro_polygon_points, validate_scene_valences, ArrowEndpoint,
+    DrawingTool, FlipAxis, HoverKind, HoverMode, HoverPlan, MolecularProperties, PlannedBond,
+    PlannedEndpoint, RectCorner, RingTemplateGeometry, TransformPlan, UndoHistory,
     DEFAULT_BOND_LENGTH, HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
-    HIT_HANDLE_DISTANCE, HIT_RECT_BORDER_DISTANCE,
+    HIT_HANDLE_DISTANCE, HIT_RECT_BORDER_DISTANCE, PROXIMITY_MERGE_FACTOR,
 };
 
 pub use import::{parse_cdxml, parse_formula_mw, parse_mol, parse_sdf, parse_smiles};
