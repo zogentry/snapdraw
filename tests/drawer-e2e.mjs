@@ -3269,11 +3269,95 @@ try {
   await page.keyboard.press('Escape');
   await settingsPanel.waitFor({ state: 'hidden', timeout: 5000 });
 
+  // 21. PR #25: Hidden structures cannot be canvas-selected (marquee, lasso, Ctrl+A, hover Delete); clicking hidden project-table row unhides + selects
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, aromatic: true, x: 200, y: 240 });
+    window.snapdraw.execute('draw.chain', { length: 2, x: 420, y: 240, angleDeg: 0 });
+    window.snapdraw.execute('draw.addRect', { x: 150, y: 175, width: 100, height: 130 });
+  });
+  const hidSetup = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    const toScr = (wx, wy) => ({
+      x: cb.left + wx * s.viewport.scale + s.viewport.panX,
+      y: cb.top + wy * s.viewport.scale + s.viewport.panY,
+    });
+    return {
+      benzeneId: s.molecules.find(m => m.atomIds.length === 6).id,
+      propaneId: s.molecules.find(m => m.atomIds.length === 3).id,
+      rectId: s.rects[0].id,
+      benzeneA0: { x: s.atoms[0].screenX, y: s.atoms[0].screenY },
+      topLeft: toScr(110, 130),
+      bottomRight: toScr(520, 350),
+      bzTL: toScr(130, 155),
+      bzBR: toScr(270, 325),
+    };
+  });
+
+  // Select all first, then hide benzene and rect via eye buttons -> must immediately deselect hidden items
+  await page.keyboard.press(`${mod}+a`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 9);
+  await page.getByTestId(`visibility-item-${hidSetup.benzeneId}`).click();
+  await page.getByTestId(`visibility-item-${hidSetup.rectId}`).click();
+  assert.equal(await page.getByTestId(`canvas-item-row-${hidSetup.benzeneId}`).getAttribute('data-visible'), 'false');
+  assert.equal(await page.getByTestId(`canvas-item-row-${hidSetup.rectId}`).getAttribute('data-visible'), 'false');
+  const afterHideSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterHideSnap.selectedAtomIds.length, 3, 'hiding selected benzene must deselect its 6 atoms immediately');
+  assert.equal(afterHideSnap.selectedRectIds.length, 0, 'hiding selected rect must deselect it immediately');
+
+  // Box marquee drag over entire canvas (covering hidden benzene + hidden rect + visible propane) must select ONLY visible propane
+  const selBtn21 = page.locator('[data-action="selection"]');
+  if ((await selBtn21.getAttribute('data-method')) !== 'box') {
+    await selBtn21.click();
+  }
+  await page.mouse.move(hidSetup.topLeft.x, hidSetup.topLeft.y);
+  await page.mouse.down();
+  await page.mouse.move(hidSetup.bottomRight.x, hidSetup.bottomRight.y, { steps: 6 });
+  await page.mouse.up();
+  const afterMarquee = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterMarquee.selectedAtomIds.length, 3, 'marquee over hidden benzene must only select visible propane');
+  assert.equal(afterMarquee.selectedRectIds.length, 0, 'marquee over hidden rect must not select it');
+
+  // Lasso drag directly over hidden benzene must select nothing
+  await selBtn21.click(); // switch to lasso
+  assert.equal(await selBtn21.getAttribute('data-method'), 'lasso');
+  await page.mouse.move(hidSetup.bzTL.x, hidSetup.bzTL.y);
+  await page.mouse.down();
+  await page.mouse.move(hidSetup.bzBR.x, hidSetup.bzTL.y, { steps: 4 });
+  await page.mouse.move(hidSetup.bzBR.x, hidSetup.bzBR.y, { steps: 4 });
+  await page.mouse.move(hidSetup.bzTL.x, hidSetup.bzBR.y, { steps: 4 });
+  await page.mouse.up();
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 0, 'lasso over hidden benzene must select nothing');
+
+  // Ctrl+A selects ONLY visible propane
+  await page.keyboard.press(`${mod}+a`);
+  const afterCtrlA = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterCtrlA.selectedAtomIds.length, 3, 'Ctrl+A must skip hidden benzene');
+  assert.equal(afterCtrlA.selectedRectIds.length, 0, 'Ctrl+A must skip hidden rect');
+
+  // Hovering over hidden benzene coordinates + pressing Delete must NOT delete hidden benzene
+  await page.keyboard.press('Escape');
+  await page.mouse.move(hidSetup.benzeneA0.x, hidSetup.benzeneA0.y);
+  await page.keyboard.press('Delete');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 9, 'hover Delete over hidden benzene must not delete it');
+
+  // Clicking the hidden benzene row in the project table must BOTH unhide AND select it simultaneously
+  await page.getByTestId(`canvas-item-row-${hidSetup.benzeneId}`).click();
+  assert.equal(await page.getByTestId(`canvas-item-row-${hidSetup.benzeneId}`).getAttribute('data-visible'), 'true', 'clicking hidden row must unhide molecule');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 6, 'clicking hidden row must also select all 6 benzene atoms');
+
+  // Clicking the hidden rect row unhides + selects the rect
+  await page.getByTestId(`canvas-item-row-${hidSetup.rectId}`).click();
+  assert.equal(await page.getByTestId(`canvas-item-row-${hidSetup.rectId}`).getAttribute('data-visible'), 'true', 'clicking hidden rect row must unhide rect');
+  assert.deepEqual((await page.evaluate(() => window.snapdraw.snapshot())).selectedRectIds, [hidSetup.rectId]);
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

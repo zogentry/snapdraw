@@ -413,21 +413,45 @@ impl DrawerSession {
     }
 
     fn prune_selection(&mut self) {
-        let valid: HashSet<AtomId> = self.scene.atoms.iter().map(|a| a.id).collect();
+        let valid: HashSet<AtomId> = self
+            .scene
+            .atoms
+            .iter()
+            .filter(|a| !self.hidden_molecules.contains(a.molecule_id.as_str()))
+            .map(|a| a.id)
+            .collect();
         let before = self.selected_atom_ids.len();
         self.selected_atom_ids.retain(|id| valid.contains(id));
 
-        let valid_texts: HashSet<&str> = self.scene.texts.iter().map(|t| t.id.as_str()).collect();
+        let valid_texts: HashSet<&str> = self
+            .scene
+            .texts
+            .iter()
+            .filter(|t| !self.hidden_molecules.contains(&t.id))
+            .map(|t| t.id.as_str())
+            .collect();
         let before_texts = self.selected_text_ids.len();
         self.selected_text_ids
             .retain(|id| valid_texts.contains(id.as_str()));
 
-        let valid_arrows: HashSet<&str> = self.scene.arrows.iter().map(|a| a.id.as_str()).collect();
+        let valid_arrows: HashSet<&str> = self
+            .scene
+            .arrows
+            .iter()
+            .filter(|a| !self.hidden_molecules.contains(&a.id))
+            .map(|a| a.id.as_str())
+            .collect();
         let before_arrows = self.selected_arrow_ids.len();
         self.selected_arrow_ids
             .retain(|id| valid_arrows.contains(id.as_str()));
 
-        let valid_rects: HashSet<&str> = self.scene.rects.iter().map(|r| r.id.as_str()).collect();
+        let valid_rects: HashSet<&str> = self
+            .scene
+            .rects
+            .iter()
+            .filter(|r| !self.hidden_molecules.contains(&r.id))
+            .map(|r| r.id.as_str())
+            .collect();
         let before_rects = self.selected_rect_ids.len();
         self.selected_rect_ids
             .retain(|id| valid_rects.contains(id.as_str()));
@@ -453,11 +477,10 @@ impl DrawerSession {
         {
             self.hovered_rect_id = None;
         }
-        if self
-            .hovered_mol_id
-            .as_ref()
-            .is_some_and(|mid| !self.scene.atoms.iter().any(|a| &a.molecule_id == mid))
-        {
+        if self.hovered_mol_id.as_ref().is_some_and(|mid| {
+            self.hidden_molecules.contains(mid.as_str())
+                || !self.scene.atoms.iter().any(|a| &a.molecule_id == mid)
+        }) {
             self.hovered_mol_id = None;
         }
         if self
@@ -466,6 +489,7 @@ impl DrawerSession {
             .is_some_and(|id| !valid_texts.contains(id))
         {
             self.active_editing_text_id = None;
+            self.text_editor_open = false;
         }
 
         if self.selected_atom_ids.len() != before
@@ -596,6 +620,7 @@ impl DrawerSession {
         self.scene = scene.clone();
         if clear_history {
             self.history.reset(scene);
+            self.hidden_molecules.clear();
         }
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
@@ -1066,6 +1091,37 @@ impl DrawerSession {
             || self.selected_rect_ids.contains(id)
     }
 
+    /// Explicitly show or hide a molecule/arrow/text/rect by its sidebar row ID.
+    /// Hiding immediately deselects the item, clears any stale canvas hover on it, and refreshes hover.
+    pub fn set_item_visible(&mut self, id: &str, visible: bool) {
+        let changed = if visible {
+            self.hidden_molecules.remove(id)
+        } else {
+            self.hidden_molecules.insert(id.to_owned())
+        };
+        if !changed {
+            return;
+        }
+        if !visible {
+            if self.sidebar_select_anchor.as_deref() == Some(id) {
+                self.sidebar_select_anchor = None;
+            }
+            self.prune_selection();
+        }
+        if let Some(p) = self.last_pointer_world {
+            self.hover = self.compute_hover_at(p.x, p.y);
+        } else if !visible {
+            self.hover = HoverPlan::empty();
+        }
+    }
+
+    /// Toggle visibility for a sidebar row ID, returning `true` when the item is now visible.
+    pub fn toggle_item_visibility(&mut self, id: &str) -> bool {
+        let next_visible = self.hidden_molecules.contains(id);
+        self.set_item_visible(id, next_visible);
+        next_visible
+    }
+
     fn set_sidebar_item_selected(&mut self, id: &str, selected: bool) {
         let atom_ids: Vec<AtomId> = self
             .scene
@@ -1075,6 +1131,9 @@ impl DrawerSession {
             .map(|a| a.id)
             .collect();
         if !atom_ids.is_empty() {
+            if selected {
+                self.hidden_molecules.remove(id);
+            }
             for aid in atom_ids {
                 if selected {
                     self.selected_atom_ids.insert(aid);
@@ -1086,6 +1145,7 @@ impl DrawerSession {
         }
         if self.scene.arrows.iter().any(|a| a.id == id) {
             if selected {
+                self.hidden_molecules.remove(id);
                 self.selected_arrow_ids.insert(id.to_owned());
             } else {
                 self.selected_arrow_ids.remove(id);
@@ -1094,6 +1154,7 @@ impl DrawerSession {
         }
         if self.scene.texts.iter().any(|t| t.id == id) {
             if selected {
+                self.hidden_molecules.remove(id);
                 self.selected_text_ids.insert(id.to_owned());
             } else {
                 self.selected_text_ids.remove(id);
@@ -1102,6 +1163,7 @@ impl DrawerSession {
         }
         if self.scene.rects.iter().any(|r| r.id == id) {
             if selected {
+                self.hidden_molecules.remove(id);
                 self.selected_rect_ids.insert(id.to_owned());
             } else {
                 self.selected_rect_ids.remove(id);

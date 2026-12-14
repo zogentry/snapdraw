@@ -167,6 +167,11 @@ impl RowNodes {
         } else {
             "h-7 px-2 flex items-center gap-2 border-b border-frame cursor-pointer bg-surface relative hover:bg-muted/40"
         });
+        self.row
+            .set_attribute("data-visible", if visible { "true" } else { "false" })?;
+        let _ = self
+            .label_slot
+            .set_attribute("style", if visible { "" } else { "opacity: 0.55;" });
 
         // Indicator
         if render_as_text {

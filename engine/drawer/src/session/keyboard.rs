@@ -511,7 +511,7 @@ impl DrawerSession {
         };
     }
 
-    fn hit_visible_atom_id(&self, wx: f64, wy: f64) -> Option<AtomId> {
+    pub(super) fn hit_visible_atom_id(&self, wx: f64, wy: f64) -> Option<AtomId> {
         let mut best: Option<AtomId> = None;
         let mut best_dist = HIT_ATOM_RADIUS;
         for atom in &self.scene.atoms {
@@ -527,7 +527,7 @@ impl DrawerSession {
         best
     }
 
-    fn hit_visible_bond_id(&self, wx: f64, wy: f64) -> Option<BondId> {
+    pub(super) fn hit_visible_bond_id(&self, wx: f64, wy: f64) -> Option<BondId> {
         let by_id: HashMap<AtomId, &AtomNode> =
             self.scene.atoms.iter().map(|a| (a.id, a)).collect();
         let mut best: Option<BondId> = None;
@@ -550,7 +550,7 @@ impl DrawerSession {
         best
     }
 
-    fn visible_bond_at_id(&self, bid: BondId) -> Option<Point> {
+    pub(super) fn visible_bond_at_id(&self, bid: BondId) -> Option<Point> {
         let bond: &BondEdge = self.scene.bonds.iter().find(|b| b.id == bid)?;
         let a1 = self.scene.atoms.iter().find(|a| a.id == bond.a)?;
         let a2 = self.scene.atoms.iter().find(|a| a.id == bond.b)?;
