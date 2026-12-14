@@ -399,6 +399,7 @@ pub(super) fn export_svg_as_png(
     svg: &str,
     filename: &str,
     copy_to_clipboard: bool,
+    copied_toast: &str,
 ) {
     let blob_promise = svg_to_png_blob_promise(doc, svg);
     if copy_to_clipboard {
@@ -406,8 +407,9 @@ pub(super) fn export_svg_as_png(
             Ok(write_promise) => {
                 let doc_ok = doc.clone();
                 let win_ok = win.clone();
+                let ok_msg = copied_toast.to_owned();
                 let on_ok = Closure::once(move |_: JsValue| {
-                    show_toast(&doc_ok, &win_ok, "Copied PNG image to clipboard");
+                    show_toast(&doc_ok, &win_ok, &ok_msg);
                 });
                 let doc_err = doc.clone();
                 let win_err = win.clone();

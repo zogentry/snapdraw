@@ -2826,3 +2826,76 @@ fn context_aware_pendant_ring_pivot_fused_flip_and_stereo_parity() {
         "flipping whole molecule must swap Wedge<->Dash so CIP stereochemistry stays {expected_label}"
     );
 }
+
+#[test]
+fn cdxml_chemdraw_compat_arrows_rects_nested_fragments_stereo_and_bond_length() {
+    let cdxml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE CDXML SYSTEM "https://static.chemistry.revvitycloud.com/cdxml/CDXML.dtd">
+<!-- ChemDraw 22.2 fixture with nested fragment, arrow, rect, stereo variants & 14.4pt bonds -->
+<CDXML CreationProgram="ChemDraw 22.2" BondLength="14.40">
+<colortable><color r="0" g="0" b="0"/><color r="1" g="0" b="0"/></colortable>
+<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>
+<page id="1" BoundingBox="0 0 600 400">
+  <fragment id="2">
+    <n id="3" p="100.00 100.00"/>
+    <n id="4" p="114.40 100.00"/>
+    <n id="5" p="128.80 100.00" NodeType="Fragment">
+      <fragment id="6">
+        <n id="7" p="128.80 100.00" Element="8"/>
+        <n id="8" p="143.20 100.00"/>
+        <b id="9" B="7" E="8" Order="1"/>
+      </fragment>
+    </n>
+    <n id="10" p="100.00 114.40" Element="7"/>
+    <b id="11" B="3" E="4" Order="2" DoublePosition="Left"/>
+    <b id="12" B="4" E="5" Order="1" Display="WedgeEnd"/>
+    <b id="13" B="3" E="10" Order="1" Display="WedgedHashEnd"/>
+    <b id="14" B="4" E="10" Order="1" Display="Wavy"/>
+  </fragment>
+  <arrow id="15" BoundingBox="180.00 105.00 240.00 105.00" Tail3D="180.00 105.00 0" Head3D="240.00 105.00 0" ArrowheadHead="Full"/>
+  <graphic id="16" GraphicType="Line" ArrowType="FullHead" BoundingBox="250.00 130.00 190.00 130.00"/>
+  <graphic id="17" GraphicType="Rectangle" BoundingBox="90.00 85.00 155.00 135.00" LineType="Dashed"/>
+  <t id="18" p="200.00 120.00"><s>Pd(OAc)</s><s>2, 80 C</s></t>
+</page>
+</CDXML>"#;
+
+    let scene = parse_cdxml(cdxml).expect("parse ChemDraw CDXML");
+    // BondLength="14.40" rescales to CANONICAL_BOND_LENGTH (27.0)
+    let len_3_4 = {
+        let a = &scene.atoms[0];
+        let b = &scene.atoms[1];
+        (a.x - b.x).hypot(a.y - b.y)
+    };
+    assert!(
+        (len_3_4 - CANONICAL_BOND_LENGTH).abs() < 0.8,
+        "expected BondLength=14.40 rescaled to {CANONICAL_BOND_LENGTH}, got {len_3_4}"
+    );
+    // All outer fragment bonds must remain connected after closing nested <fragment>
+    assert_eq!(
+        scene.bonds.len(),
+        5,
+        "expected 4 outer bonds + 1 nested fragment bond"
+    );
+    assert_eq!(scene.bonds[1].double_orient, Some(DoubleOrient::Left));
+    // WedgeEnd from 4->5 swaps endpoints to a=5 (atoms[2]), b=4 (atoms[1]) with BondStereo::Wedge
+    assert_eq!(scene.bonds[2].stereo, BondStereo::Wedge);
+    assert_eq!(scene.bonds[2].a, scene.atoms[2].id);
+    assert_eq!(scene.bonds[2].b, scene.atoms[1].id);
+    assert_eq!(scene.bonds[3].stereo, BondStereo::Dash);
+    assert_eq!(scene.bonds[3].a, scene.atoms[5].id);
+    assert_eq!(scene.bonds[4].stereo, BondStereo::Racemic);
+
+    assert_eq!(
+        scene.arrows.len(),
+        2,
+        "must parse both <arrow> and <graphic ArrowType>"
+    );
+    assert_eq!(
+        scene.rects.len(),
+        1,
+        "must parse <graphic GraphicType=\"Rectangle\">"
+    );
+    assert!(scene.rects[0].dashed);
+    assert_eq!(scene.texts.len(), 1);
+    assert_eq!(scene.texts[0].content, "Pd(OAc)2, 80 C");
+}

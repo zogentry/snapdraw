@@ -834,14 +834,14 @@ fn cdxml_and_multi_molecule_sdf_export_and_commands() {
     assert!(cdxml.contains(
         "<!DOCTYPE CDXML SYSTEM \"https://static.chemistry.revvitycloud.com/cdxml/CDXML.dtd\">"
     ));
-    assert!(cdxml.contains("<CDXML CreationProgram=\"SnapChem\""));
+    assert!(cdxml.contains("<CDXML CreationProgram=\"SnapDraw\""));
     assert!(cdxml.contains("<fragment "));
     assert!(cdxml.contains("Display=\"WedgeBegin\""));
     assert!(cdxml.contains("Isotope=\"2\""));
     assert!(cdxml.contains("<t "));
     assert!(cdxml.contains("rt, 12 h &amp; &lt;cat&gt;"));
-    assert!(cdxml.contains("<graphic "));
-    assert!(cdxml.contains("ArrowType=\"FullHead\""));
+    assert!(cdxml.contains("<arrow "));
+    assert!(cdxml.contains("ArrowheadHead=\"Full\""));
 
     // io.exportCdxml command
     let cdxml_cmd = drawer.execute_drawer_command("io.exportCdxml", json!({}));
@@ -3708,6 +3708,76 @@ fn hover_delete_removes_hovered_atom_bond_or_text_and_respects_selection() {
 }
 
 #[test]
+fn cdxml_export_schema_ids_rects_double_orient_and_roundtrip() {
+    let mut sess = DrawerSession::default();
+    sess.import_text_auto("CC=CC", None, true).unwrap();
+    let double_id = sess
+        .scene
+        .bonds
+        .iter()
+        .find(|b| b.order == BondOrder::Double)
+        .unwrap()
+        .id;
+    sess.set_bond_style(double_id, BondStyleName::DoubleLeft)
+        .unwrap();
+    let _ = sess.create_default_reaction_arrow(Some(220.0), Some(140.0));
+    let _ = sess.add_visual_rect(60.0, 60.0, 120.0, 80.0, true, None);
+
+    let cdxml = snapdraw_drawer::export_scene_cdxml(&sess.scene, None).unwrap();
+    assert!(cdxml.contains("CreationProgram=\"SnapDraw\""));
+    assert!(cdxml.contains("<colortable>"));
+    assert!(cdxml.contains("<fonttable>"));
+    assert!(cdxml.contains("DoublePosition=\"Left\""));
+    assert!(cdxml.contains("<arrow "));
+    assert!(cdxml.contains("Tail3D=\""));
+    assert!(cdxml.contains("Head3D=\""));
+    assert!(cdxml.contains("GraphicType=\"Rectangle\""));
+
+    // Verify zero duplicate id="N" attributes across the entire CDXML document
+    let mut seen_ids = HashSet::new();
+    for part in cdxml.split(" id=\"").skip(1) {
+        let id_val = part.split('"').next().unwrap();
+        assert!(
+            seen_ids.insert(id_val.to_owned()),
+            "duplicate id=\"{id_val}\" in exported CDXML:\n{cdxml}"
+        );
+    }
+
+    let parsed = snapdraw_core::parse_cdxml(&cdxml).unwrap();
+    assert_eq!(parsed.atoms.len(), sess.scene.atoms.len());
+    assert_eq!(parsed.arrows.len(), 1);
+    assert_eq!(parsed.rects.len(), 1);
+    assert!(parsed
+        .bonds
+        .iter()
+        .any(|b| b.double_orient == Some(DoubleOrient::Left)));
+}
+
+#[test]
+fn copy_toast_formatting_includes_counts_grammar_and_format() {
+    assert_eq!(
+        snapdraw_drawer::format_copy_toast("Copied", 6, 1, 0, "SMILES"),
+        "Copied 6 atoms (1 molecule) as SMILES"
+    );
+    assert_eq!(
+        snapdraw_drawer::format_copy_toast("Copied", 8, 2, 0, "PNG"),
+        "Copied 8 atoms (2 molecules) as PNG"
+    );
+    assert_eq!(
+        snapdraw_drawer::format_copy_toast("Copied", 1, 1, 0, "CDXML"),
+        "Copied 1 atom (1 molecule) as CDXML"
+    );
+    assert_eq!(
+        snapdraw_drawer::format_copy_toast("Cut", 4, 1, 0, "SnapDraw"),
+        "Cut 4 atoms (1 molecule) as SnapDraw"
+    );
+    assert_eq!(
+        snapdraw_drawer::format_copy_toast("Copied", 0, 0, 2, "SnapDraw"),
+        "Copied 2 annotations as SnapDraw"
+    );
+}
+
+#[test]
 fn stereo_labels_build_collision_free_cache_placements_and_svg() {
     fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
         a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
@@ -3804,4 +3874,66 @@ fn stereo_labels_build_collision_free_cache_placements_and_svg() {
     assert!(
         svg.contains("(2R)") || svg.contains("(R)") || svg.contains("(S)") || svg.contains("(2S)")
     );
+}
+
+#[test]
+fn paste_clipboard_positions_at_top_left_viewport_and_auto_selects() {
+    let mut sess = DrawerSession::default();
+    sess.camera.width = 900.0;
+    sess.camera.height = 600.0;
+    sess.import_text_auto("CCO", None, true).unwrap();
+    // Move original far toward bottom-right so top-left paste differs cleanly from centroid offset
+    sess.select_all();
+    assert!(sess.nudge_selected(420.0, 260.0));
+    assert!(sess.copy_selection());
+    sess.clear_selection();
+
+    let pasted1 = sess.paste_clipboard().unwrap();
+    assert_eq!(pasted1.len(), 3);
+    assert_eq!(
+        sess.selected_atom_ids.len(),
+        3,
+        "pasted atoms must be auto-selected immediately"
+    );
+    for aid in &pasted1 {
+        assert!(sess.selected_atom_ids.contains(aid));
+    }
+
+    let min_x1 = sess
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| pasted1.contains(&a.id))
+        .map(|a| a.x)
+        .fold(f64::INFINITY, f64::min);
+    let min_y1 = sess
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| pasted1.contains(&a.id))
+        .map(|a| a.y)
+        .fold(f64::INFINITY, f64::min);
+    let expected_tl = sess.camera.screen_to_world(48.0, 64.0);
+    assert!(
+        (min_x1 - expected_tl.x).abs() < 2.0 && (min_y1 - expected_tl.y).abs() < 2.0,
+        "first paste should place top-left at visible viewport {:?}, got ({min_x1:.1}, {min_y1:.1})",
+        (expected_tl.x, expected_tl.y)
+    );
+
+    // Second paste cascades cleanly without stacking on the exact same pixel
+    let pasted2 = sess.paste_clipboard().unwrap();
+    let min_x2 = sess
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| pasted2.contains(&a.id))
+        .map(|a| a.x)
+        .fold(f64::INFINITY, f64::min);
+    assert!((min_x2 - (expected_tl.x + 18.0)).abs() < 2.0);
+    for aid in &pasted2 {
+        assert!(sess.selected_atom_ids.contains(aid));
+    }
+    for aid in &pasted1 {
+        assert!(!sess.selected_atom_ids.contains(aid));
+    }
 }

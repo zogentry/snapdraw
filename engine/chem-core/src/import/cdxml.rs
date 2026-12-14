@@ -3,10 +3,10 @@ use super::common::{
     normalize_atom_symbol, IMPORT_CENTER_X, IMPORT_CENTER_Y,
 };
 use crate::elements::{element_by_atomic_number, element_by_symbol};
-use crate::layout::normalize_scene_scale;
+use crate::layout::{normalize_scene_scale, CANONICAL_BOND_LENGTH};
 use crate::model::{
-    ArrowNode, AtomId, AtomNode, BondEdge, BondOrder, BondStereo, CoreError, MoleculeId,
-    SceneSnapshot, TextNode,
+    ArrowNode, AtomId, AtomNode, BondEdge, BondOrder, BondStereo, CoreError, DoubleOrient,
+    MoleculeId, SceneSnapshot, TextNode, VisualRectNode,
 };
 use std::collections::HashMap;
 
@@ -27,6 +27,7 @@ struct RawBond {
     is_arom: bool,
     stereo: BondStereo,
     swap_dir: bool,
+    double_orient: Option<DoubleOrient>,
 }
 
 struct OpenText {
@@ -116,7 +117,9 @@ struct CdxmlParseState {
     raw_atoms: Vec<RawAtom>,
     raw_bonds: Vec<RawBond>,
     raw_arrows: Vec<(f64, f64, f64, f64)>,
+    raw_rects: Vec<(f64, f64, f64, f64, bool)>,
     raw_texts: Vec<(f64, f64, String)>,
+    cdxml_bond_length: Option<f64>,
     node_stack: Vec<usize>,
     text_stack: Vec<OpenText>,
     in_s_tag: bool,
@@ -209,14 +212,20 @@ impl CdxmlParseState {
             };
             let disp = attrs.get("Display").map(String::as_str).unwrap_or("");
             let (stereo, swap_dir) = match disp {
-                "WedgeBegin" => (BondStereo::Wedge, false),
+                "WedgeBegin" | "Bold" => (BondStereo::Wedge, false),
                 "WedgeEnd" => (BondStereo::Wedge, true),
-                "WedgedHashBegin" | "HashBegin" => (BondStereo::Dash, false),
+                "WedgedHashBegin" | "HashBegin" | "Hash" => (BondStereo::Dash, false),
                 "WedgedHashEnd" | "HashEnd" => (BondStereo::Dash, true),
                 "Wavy" if order == BondOrder::Double => (BondStereo::DoubleEither, false),
                 "Wavy" => (BondStereo::Racemic, false),
                 _ => (BondStereo::None, false),
             };
+            let double_orient = attrs.get("DoublePosition").and_then(|v| match v.as_str() {
+                "Left" => Some(DoubleOrient::Left),
+                "Right" => Some(DoubleOrient::Right),
+                "Center" => Some(DoubleOrient::Center),
+                _ => None,
+            });
             self.raw_bonds.push(RawBond {
                 b_xml,
                 e_xml,
@@ -224,6 +233,7 @@ impl CdxmlParseState {
                 is_arom,
                 stereo,
                 swap_dir,
+                double_orient,
             });
         }
         if !self_closing {
@@ -231,23 +241,65 @@ impl CdxmlParseState {
         }
     }
 
+    fn push_arrow_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
+        if let (Some(tail), Some(head)) = (
+            attrs.get("Tail3D").and_then(|v| parse_pair_f64(v)),
+            attrs.get("Head3D").and_then(|v| parse_pair_f64(v)),
+        ) {
+            self.raw_arrows.push((tail.0, tail.1, head.0, head.1));
+        } else if let Some(bb) = attrs.get("BoundingBox") {
+            let nums: Vec<f64> = bb
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .collect();
+            if nums.len() >= 4 {
+                self.raw_arrows.push((nums[0], nums[1], nums[2], nums[3]));
+            }
+        }
+        if !self_closing {
+            self.tag_stack.push("arrow".to_owned());
+        }
+    }
+
     fn push_graphic_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
-        let has_arrow = attrs.contains_key("ArrowType")
-            || attrs.get("GraphicType").is_some_and(|v| v == "Line");
-        if has_arrow {
-            if let (Some(tail), Some(head)) = (
-                attrs.get("Tail3D").and_then(|v| parse_pair_f64(v)),
-                attrs.get("Head3D").and_then(|v| parse_pair_f64(v)),
-            ) {
-                self.raw_arrows.push((tail.0, tail.1, head.0, head.1));
-            } else if let Some(bb) = attrs.get("BoundingBox") {
+        let graphic_type = attrs.get("GraphicType").map(String::as_str).unwrap_or("");
+        if graphic_type == "Rectangle" {
+            if let Some(bb) = attrs.get("BoundingBox") {
                 let nums: Vec<f64> = bb
                     .split_whitespace()
                     .filter_map(|t| t.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
                     .collect();
                 if nums.len() >= 4 {
-                    // Matches export_scene_cdxml convention BoundingBox="x2 y2 x1 y1"
-                    self.raw_arrows.push((nums[2], nums[3], nums[0], nums[1]));
+                    let x = nums[0].min(nums[2]);
+                    let y = nums[1].min(nums[3]);
+                    let w = (nums[2] - nums[0]).abs().max(4.0);
+                    let h = (nums[3] - nums[1]).abs().max(4.0);
+                    let dashed = attrs
+                        .get("LineType")
+                        .is_some_and(|v| v.to_ascii_lowercase().contains("dash"));
+                    self.raw_rects.push((x, y, w, h, dashed));
+                }
+            }
+        } else {
+            let has_arrow = attrs.contains_key("ArrowType") || graphic_type == "Line";
+            if has_arrow {
+                if let (Some(tail), Some(head)) = (
+                    attrs.get("Tail3D").and_then(|v| parse_pair_f64(v)),
+                    attrs.get("Head3D").and_then(|v| parse_pair_f64(v)),
+                ) {
+                    self.raw_arrows.push((tail.0, tail.1, head.0, head.1));
+                } else if let Some(bb) = attrs.get("BoundingBox") {
+                    let nums: Vec<f64> = bb
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
+                        .collect();
+                    if nums.len() >= 4 {
+                        // Matches SnapDraw BoundingBox="x2 y2 x1 y1" legacy arrow encoding
+                        self.raw_arrows.push((nums[2], nums[3], nums[0], nums[1]));
+                    }
                 }
             }
         }
@@ -266,6 +318,18 @@ impl CdxmlParseState {
         let attrs = parse_xml_attrs(attr_str);
 
         match tag_name {
+            "CDXML" | "cdxml" => {
+                if let Some(bl) = attrs
+                    .get("BondLength")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 240.0)
+                {
+                    self.cdxml_bond_length = Some(bl);
+                }
+                if !self_closing {
+                    self.tag_stack.push(tag_name.to_owned());
+                }
+            }
             "n" => self.push_node_tag(&attrs, self_closing),
             "b" => self.push_bond_tag(&attrs, self_closing),
             "t" if !self_closing => {
@@ -285,6 +349,7 @@ impl CdxmlParseState {
                 self.in_s_tag = true;
                 self.tag_stack.push("s".to_owned());
             }
+            "arrow" => self.push_arrow_tag(&attrs, self_closing),
             "graphic" => self.push_graphic_tag(&attrs, self_closing),
             _ if !self_closing => self.tag_stack.push(tag_name.to_owned()),
             _ => {}
@@ -303,6 +368,13 @@ fn parse_cdxml_stream(input: &str) -> CdxmlParseState {
             }
         }
         let after_lt = &rest[lt + 1..];
+        if after_lt.starts_with("!--") {
+            let Some(end_comment) = after_lt.find("-->") else {
+                break;
+            };
+            rest = &after_lt[end_comment + 3..];
+            continue;
+        }
         let Some(gt) = after_lt.find('>') else {
             break;
         };
@@ -367,6 +439,7 @@ fn build_cdxml_bonds(
     let mut bond_orders = Vec::with_capacity(raw_bonds.len());
     let mut bond_arom = Vec::with_capacity(raw_bonds.len());
     let mut bond_stereos = Vec::with_capacity(raw_bonds.len());
+    let mut bond_orients = Vec::with_capacity(raw_bonds.len());
 
     for rb in raw_bonds {
         let (Some(&ib), Some(&ie)) = (xml_to_idx.get(&rb.b_xml), xml_to_idx.get(&rb.e_xml)) else {
@@ -380,6 +453,7 @@ fn build_cdxml_bonds(
         bond_orders.push(rb.order);
         bond_arom.push(rb.is_arom);
         bond_stereos.push(rb.stereo);
+        bond_orients.push(rb.double_orient);
     }
 
     let atom_aromatic = vec![false; atoms.len()];
@@ -394,16 +468,24 @@ fn build_cdxml_bonds(
         &bond_arom,
     );
 
-    build_bond_edges(atoms, &bond_pairs, &bond_orders, &bond_stereos)
+    let mut edges = build_bond_edges(atoms, &bond_pairs, &bond_orders, &bond_stereos);
+    for (edge, orient) in edges.iter_mut().zip(bond_orients) {
+        if edge.order == BondOrder::Double {
+            edge.double_orient = orient;
+        }
+    }
+    edges
 }
 
 fn scale_cdxml_overlays(
     atoms: &mut [AtomNode],
     bonds: &[BondEdge],
     raw_arrows: Vec<(f64, f64, f64, f64)>,
+    raw_rects: Vec<(f64, f64, f64, f64, bool)>,
     raw_texts: Vec<(f64, f64, String)>,
-) -> (Vec<ArrowNode>, Vec<TextNode>) {
-    // Track bounding box before scaling so arrows/texts scale together cleanly with atoms
+    cdxml_bond_length: Option<f64>,
+) -> (Vec<ArrowNode>, Vec<VisualRectNode>, Vec<TextNode>) {
+    // Track bounding box before scaling so arrows/rects/texts scale together cleanly with atoms
     let mut scale_factor = 1.0f64;
     let mut shift = (0.0f64, 0.0f64);
     if !atoms.is_empty() {
@@ -411,16 +493,27 @@ fn scale_cdxml_overlays(
         assign_molecule_ids(atoms, bonds);
         normalize_scene_scale(atoms, bonds, false, IMPORT_CENTER_X, IMPORT_CENTER_Y);
         if atoms.len() >= 2 {
-            let dx0 = (before[1].0 - before[0].0).hypot(before[1].1 - before[0].1);
-            let dx1 = (atoms[1].x - atoms[0].x).hypot(atoms[1].y - atoms[0].y);
-            if dx0 > 1e-6 && dx1 > 1e-6 {
-                scale_factor = dx1 / dx0;
+            let mut max_dx0 = 0.0_f64;
+            let mut best_dx1 = 0.0_f64;
+            for i in 0..atoms.len() {
+                for j in (i + 1)..atoms.len() {
+                    let dx0 = (before[j].0 - before[i].0).hypot(before[j].1 - before[i].1);
+                    if dx0 > max_dx0 {
+                        max_dx0 = dx0;
+                        best_dx1 = (atoms[j].x - atoms[i].x).hypot(atoms[j].y - atoms[i].y);
+                    }
+                }
+            }
+            if max_dx0 > 1e-6 && best_dx1 > 1e-6 {
+                scale_factor = best_dx1 / max_dx0;
             }
         }
         shift = (
             atoms[0].x - before[0].0 * scale_factor,
             atoms[0].y - before[0].1 * scale_factor,
         );
+    } else if let Some(bl) = cdxml_bond_length {
+        scale_factor = CANONICAL_BOND_LENGTH / bl;
     }
 
     let arrows = raw_arrows
@@ -437,6 +530,23 @@ fn scale_cdxml_overlays(
         })
         .collect();
 
+    let rects = raw_rects
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y, w, h, dashed))| VisualRectNode {
+            id: format!("rect-{}", i + 1),
+            x: x * scale_factor + shift.0,
+            y: y * scale_factor + shift.1,
+            width: (w * scale_factor).max(4.0),
+            height: (h * scale_factor).max(4.0),
+            stroke: None,
+            fill: None,
+            stroke_width: None,
+            dashed,
+            label: None,
+        })
+        .collect();
+
     let texts = raw_texts
         .into_iter()
         .enumerate()
@@ -450,7 +560,7 @@ fn scale_cdxml_overlays(
         })
         .collect();
 
-    (arrows, texts)
+    (arrows, rects, texts)
 }
 
 /// Decode a CambridgeSoft `.cdxml` document into a scaled [`SceneSnapshot`].
@@ -462,12 +572,17 @@ pub fn parse_cdxml(input: &str) -> Result<SceneSnapshot, CoreError> {
     }
 
     let state = parse_cdxml_stream(input);
-    if state.raw_atoms.is_empty() && state.raw_arrows.is_empty() && state.raw_texts.is_empty() {
+    if state.raw_atoms.is_empty()
+        && state.raw_arrows.is_empty()
+        && state.raw_rects.is_empty()
+        && state.raw_texts.is_empty()
+    {
         return Err(CoreError::InvalidInput(
             "CDXML document contains no atoms, arrows, or annotations.".to_owned(),
         ));
     }
 
+    let cdxml_bl = state.cdxml_bond_length;
     let (mut atoms, xml_to_idx, atom_elements, atom_charges) = build_cdxml_atoms(state.raw_atoms);
     let bonds = build_cdxml_bonds(
         state.raw_bonds,
@@ -476,8 +591,14 @@ pub fn parse_cdxml(input: &str) -> Result<SceneSnapshot, CoreError> {
         &atom_elements,
         &atom_charges,
     );
-    let (arrows, texts) =
-        scale_cdxml_overlays(&mut atoms, &bonds, state.raw_arrows, state.raw_texts);
+    let (arrows, rects, texts) = scale_cdxml_overlays(
+        &mut atoms,
+        &bonds,
+        state.raw_arrows,
+        state.raw_rects,
+        state.raw_texts,
+        cdxml_bl,
+    );
     let next_molecule_seq = count_distinct_molecules(&atoms);
 
     Ok(SceneSnapshot {
@@ -489,6 +610,6 @@ pub fn parse_cdxml(input: &str) -> Result<SceneSnapshot, CoreError> {
         arrows,
         texts,
         molecule_safety: Default::default(),
-        rects: Vec::new(),
+        rects,
     })
 }
