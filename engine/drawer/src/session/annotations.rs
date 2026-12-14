@@ -4,7 +4,7 @@ use snapdraw_core::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
 use snapdraw_core::model::{ArrowKind, ArrowNode, AtomNode, Point, TextNode, VisualRectNode};
-use snapdraw_core::scene::hit_atom;
+use snapdraw_core::scene::{hit_atom, HoverPlan};
 
 pub(super) struct VisualRectSpec {
     pub x: f64,
@@ -359,6 +359,7 @@ impl DrawerSession {
                 .filter(|s| !s.is_empty()),
             fill: fill.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
         };
+        self.text_editor_open = false;
         self.active_editing_text_id = None;
         self.commit_mutation(|draft| draft.texts.push(node));
         Ok(id)
@@ -367,6 +368,7 @@ impl DrawerSession {
     /// Update an existing [`TextNode`]'s text content as one atomic undoable edit.
     pub fn commit_edit_text(&mut self, id: &str, content: &str) -> Result<bool, DrawerError> {
         let trimmed = content.trim();
+        self.text_editor_open = false;
         self.active_editing_text_id = None;
         let Some(unchanged) = self
             .scene
@@ -405,6 +407,7 @@ impl DrawerSession {
         }
         if self.active_editing_text_id.as_deref() == Some(id) {
             self.active_editing_text_id = None;
+            self.text_editor_open = false;
         }
         self.commit_mutation(|draft| {
             draft.texts.retain(|t| t.id != target);
@@ -418,6 +421,8 @@ impl DrawerSession {
             return false;
         };
         self.clear_selection();
+        self.hover = HoverPlan::empty();
+        self.text_editor_open = true;
         self.active_editing_text_id = Some(txt.id.clone());
         self.pending_overlay = OverlayRequest::TextEditor {
             text_id: Some(txt.id),
@@ -430,6 +435,8 @@ impl DrawerSession {
     /// Request opening the inline text editor to create a new annotation at `(wx, wy)`.
     pub fn open_text_editor_at(&mut self, wx: f64, wy: f64) {
         self.clear_selection();
+        self.hover = HoverPlan::empty();
+        self.text_editor_open = true;
         self.active_editing_text_id = None;
         self.pending_overlay = OverlayRequest::TextEditor {
             text_id: None,

@@ -2961,3 +2961,250 @@ fn rect_corner_and_arrow_endpoint_hit_testing_matches_handles() {
         None
     );
 }
+
+#[test]
+fn cross_drag_bridge_planners_and_fragment_reconciliation() {
+    let mut scene = SceneSnapshot::empty();
+    let m1 = MoleculeId::new("mol-1");
+    let m2 = MoleculeId::new("mol-2");
+
+    // mol-1: 3 atoms (1-2-3, propane)
+    let a1 = AtomId(1);
+    let a2 = AtomId(2);
+    let a3 = AtomId(3);
+    scene.atoms.extend([
+        AtomNode::carbon(a1, 100.0, 100.0, m1.clone()),
+        AtomNode::carbon(a2, 127.0, 100.0, m1.clone()),
+        AtomNode::carbon(a3, 140.5, 123.38, m1),
+    ]);
+    scene.bonds.extend([
+        BondEdge::single(BondId(1), a1, a2),
+        BondEdge::single(BondId(2), a2, a3),
+    ]);
+
+    // mol-2: 4 atoms (4-5-6-7, larger fragment!) with antiparallel edge 4-5 vs 1-2
+    let a4 = AtomId(4);
+    let a5 = AtomId(5);
+    let a6 = AtomId(6);
+    let a7 = AtomId(7);
+    scene.atoms.extend([
+        AtomNode::carbon(a4, 127.0, 140.0, m2.clone()),
+        AtomNode::carbon(a5, 100.0, 140.0, m2.clone()),
+        AtomNode::carbon(a6, 73.0, 140.0, m2.clone()),
+        AtomNode::carbon(a7, 46.0, 140.0, m2.clone()),
+    ]);
+    scene.bonds.extend([
+        BondEdge::single(BondId(3), a4, a5),
+        BondEdge::single(BondId(4), a5, a6),
+        BondEdge::single(BondId(5), a6, a7),
+    ]);
+    scene.next_atom_id = 8;
+    scene.next_bond_id = 6;
+    scene.next_molecule_seq = 3;
+
+    // 1. V->V rejects self & already-bonded pairs; respects DoubleBond tool for unbonded pairs
+    assert!(plan_bridge_vertex_to_vertex(&scene, a1, a1, &DrawingTool::SingleBond).is_none());
+    assert!(plan_bridge_vertex_to_vertex(&scene, a1, a2, &DrawingTool::SingleBond).is_none());
+    let vv = plan_bridge_vertex_to_vertex(&scene, a1, a3, &DrawingTool::DoubleBond).unwrap();
+    assert_eq!(vv.kind, HoverKind::Bond);
+    assert_eq!(vv.mode, HoverMode::Bridge);
+    assert_eq!(vv.target_atom_id, Some(a3));
+    assert_eq!(vv.segments.len(), 1);
+    assert_eq!(vv.new_bonds[0].order, BondOrder::Double);
+
+    // Cross-molecule V->V bridge reconciles ownership onto larger 4-atom fragment (mol-2)
+    let mut vv_scene = scene.clone();
+    let vv_cross =
+        plan_bridge_vertex_to_vertex(&vv_scene, a1, a5, &DrawingTool::SingleBond).unwrap();
+    apply_hover_plan(&mut vv_scene, &vv_cross, &DrawingTool::SingleBond).unwrap();
+    assert_eq!(vv_scene.bonds.len(), 6);
+    assert!(vv_scene.atoms.iter().all(|a| a.molecule_id == m2));
+
+    // 2. V->E skips already-bonded endpoint and closes 3-ring; returns None once closed
+    assert!(plan_bridge_vertex_to_edge(&scene, a1, BondId(1)).is_none());
+    let ve_partial = plan_bridge_vertex_to_edge(&scene, a1, BondId(2)).unwrap();
+    assert_eq!(ve_partial.kind, HoverKind::Ring);
+    assert_eq!(ve_partial.mode, HoverMode::Bridge);
+    assert_eq!(ve_partial.new_bonds.len(), 1);
+    assert_eq!(ve_partial.new_bonds[0].b, PlannedEndpoint::Existing(a3));
+
+    let mut ve_scene = scene.clone();
+    let ve_full = plan_bridge_vertex_to_edge(&ve_scene, a1, BondId(3)).unwrap();
+    assert_eq!(ve_full.new_bonds.len(), 2);
+    apply_hover_plan(&mut ve_scene, &ve_full, &DrawingTool::SingleBond).unwrap();
+    assert_eq!(ve_scene.bonds.len(), 7);
+    assert!(plan_bridge_vertex_to_edge(&ve_scene, a1, BondId(3)).is_none());
+
+    // 3. E->E: adjacent shared-vertex edges close 3-ring; antiparallel distinct edges avoid bow-tie
+    let ee_shared = plan_bridge_edge_to_edge(&scene, BondId(1), BondId(2)).unwrap();
+    assert_eq!(ee_shared.kind, HoverKind::Ring);
+    assert_eq!(ee_shared.mode, HoverMode::Bridge);
+    assert_eq!(ee_shared.new_bonds.len(), 1);
+    assert!(
+        (ee_shared.new_bonds[0].a == PlannedEndpoint::Existing(a1)
+            && ee_shared.new_bonds[0].b == PlannedEndpoint::Existing(a3))
+            || (ee_shared.new_bonds[0].a == PlannedEndpoint::Existing(a3)
+                && ee_shared.new_bonds[0].b == PlannedEndpoint::Existing(a1))
+    );
+
+    assert!(plan_bridge_edge_to_edge(&scene, BondId(1), BondId(1)).is_none());
+    let ee_4 = plan_bridge_edge_to_edge(&scene, BondId(1), BondId(3)).unwrap();
+    assert_eq!(ee_4.kind, HoverKind::Ring);
+    assert_eq!(ee_4.mode, HoverMode::Bridge);
+    assert_eq!(ee_4.new_bonds.len(), 2);
+    let p0 = Point::new(ee_4.segments[0][0], ee_4.segments[0][1]);
+    let p1 = Point::new(ee_4.segments[0][2], ee_4.segments[0][3]);
+    let q0 = Point::new(ee_4.segments[1][0], ee_4.segments[1][1]);
+    let q1 = Point::new(ee_4.segments[1][2], ee_4.segments[1][3]);
+    assert!(
+        !segments_properly_intersect(p0, p1, q0, q1),
+        "edge-to-edge bridge must choose non-crossing pairing"
+    );
+    let mut ee_scene = scene;
+    apply_hover_plan(&mut ee_scene, &ee_4, &DrawingTool::SingleBond).unwrap();
+    assert_eq!(ee_scene.bonds.len(), 7);
+    assert!(plan_bridge_edge_to_edge(&ee_scene, BondId(1), BondId(3)).is_none());
+}
+
+#[test]
+fn neighbor_aware_chain_ik_and_steric_crowding_avoidance() {
+    let mut scene = SceneSnapshot::empty();
+    let m1 = MoleculeId::new("mol-1");
+    let a1 = AtomId(1);
+    let a2 = AtomId(2);
+    scene.atoms.extend([
+        AtomNode::carbon(a1, 100.0, 200.0, m1.clone()),
+        AtomNode::carbon(a2, 127.0, 200.0, m1.clone()),
+    ]);
+    scene.bonds.push(BondEdge::single(BondId(1), a1, a2));
+
+    // 1. 1-neighbor anchor extends at exact 120° from neighbor bond toward drag axis
+    let plan1 = plan_drag_grow_bond(
+        &scene,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        190.0,
+        175.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert!(plan1.new_atoms.len() >= 2);
+    let b0_ang = (plan1.new_atoms[0].y - 200.0).atan2(plan1.new_atoms[0].x - 127.0);
+    assert!(
+        (b0_ang - (-std::f64::consts::PI / 3.0)).abs() < 1e-6,
+        "expected -60 deg (120 deg from horizontal neighbor), got {:.2} deg",
+        b0_ang.to_degrees()
+    );
+    for pair in plan1.segments.windows(2) {
+        let u1 = [pair[0][0] - pair[0][2], pair[0][1] - pair[0][3]];
+        let u2 = [pair[1][2] - pair[1][0], pair[1][3] - pair[1][1]];
+        let dot = (u1[0] * u2[0] + u1[1] * u2[1]) / (u1[0].hypot(u1[1]) * u2[0].hypot(u2[1]));
+        let vertex_deg = dot.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            (vertex_deg - 120.0).abs() < 1e-4,
+            "every zig-zag vertex angle must be 120 deg, got {vertex_deg:.3}"
+        );
+    }
+
+    // 2. >=2 neighbors: gap >= 180° respects inside-gap drag, outside-gap drag bisects gap
+    let mut forked = SceneSnapshot::empty();
+    let c = AtomId(10);
+    let n1 = AtomId(11);
+    let n2 = AtomId(12);
+    let r30 = std::f64::consts::PI / 6.0;
+    forked.atoms.extend([
+        AtomNode::carbon(c, 200.0, 200.0, m1.clone()),
+        AtomNode::carbon(
+            n1,
+            200.0 - DEFAULT_BOND_LENGTH * r30.cos(),
+            200.0 - DEFAULT_BOND_LENGTH * r30.sin(),
+            m1.clone(),
+        ),
+        AtomNode::carbon(
+            n2,
+            200.0 - DEFAULT_BOND_LENGTH * r30.cos(),
+            200.0 + DEFAULT_BOND_LENGTH * r30.sin(),
+            m1.clone(),
+        ),
+    ]);
+    forked.bonds.extend([
+        BondEdge::single(BondId(10), c, n1),
+        BondEdge::single(BondId(11), c, n2),
+    ]);
+    // Inside 240° right-facing gap (1-bond drag at +25 deg -> snaps to +30 deg)
+    let inside = plan_drag_grow_bond(
+        &forked,
+        &DrawingTool::SingleBond,
+        200.0,
+        200.0,
+        Some(c),
+        226.0,
+        212.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    let inside_ang = (inside.new_atoms[0].y - 200.0)
+        .atan2(inside.new_atoms[0].x - 200.0)
+        .to_degrees();
+    assert!((inside_ang - 30.0).abs() < 1e-6, "got {inside_ang}");
+
+    // Outside gap (dragging backward left at 180 deg) bisects largest gap -> 0 deg (right)
+    let outside = plan_drag_grow_bond(
+        &forked,
+        &DrawingTool::SingleBond,
+        200.0,
+        200.0,
+        Some(c),
+        170.0,
+        200.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    let outside_ang = (outside.new_atoms[0].y - 200.0)
+        .atan2(outside.new_atoms[0].x - 200.0)
+        .to_degrees();
+    assert!(
+        outside_ang.abs() < 1e-6,
+        "expected 0 deg bisector, got {outside_ang}"
+    );
+
+    // 3. Steric crowding avoidance deflects intermediate step away from dense cluster
+    let mut crowded = scene;
+    // Unobstructed 3-bond drag from a2=(127,200) toward (195, 195) goes (-60 -> 0 -> ...)
+    // placing atom[1] around (167.5, 176.62). Put a dense steric obstacle right there!
+    let clear_plan = plan_drag_grow_bond(
+        &crowded,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        195.0,
+        195.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert!(clear_plan.new_atoms.len() >= 3);
+    let natural_mid = clear_plan.new_atoms[1];
+    let m2 = MoleculeId::new("mol-obstacle");
+    for idx in 0..4 {
+        crowded.atoms.push(AtomNode::carbon(
+            AtomId(50 + idx),
+            natural_mid.x + (idx as f64) * 2.0,
+            natural_mid.y,
+            m2.clone(),
+        ));
+    }
+    let deflected = plan_drag_grow_bond(
+        &crowded,
+        &DrawingTool::SingleBond,
+        127.0,
+        200.0,
+        Some(a2),
+        195.0,
+        195.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    let chosen_mid = deflected.new_atoms[1];
+    assert!(
+        (chosen_mid.x - natural_mid.x).hypot(chosen_mid.y - natural_mid.y) > 10.0,
+        "crowded intermediate vertex must deflect away from steric clash: natural={natural_mid:?} chosen={chosen_mid:?}"
+    );
+}

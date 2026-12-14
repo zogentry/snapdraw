@@ -937,6 +937,7 @@ impl DrawerSession {
             obj.insert("selectedTextIds".to_owned(), json!(sel_texts));
             obj.insert("selectedArrowIds".to_owned(), json!(sel_arrows));
             obj.insert("selectedRectIds".to_owned(), json!(sel_rects));
+            obj.insert("hover".to_owned(), json!(self.hover_summary()));
         }
         root
     }

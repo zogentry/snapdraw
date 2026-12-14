@@ -102,6 +102,9 @@ impl DrawerSession {
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
         self.paste_count = 0;
+        self.text_editor_open = false;
+        self.active_editing_text_id = None;
+        self.hover = HoverPlan::empty();
         self.selection_version = self.selection_version.wrapping_add(1);
         self.commit_mutation(|draft| {
             draft.atoms.clear();

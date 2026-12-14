@@ -1190,6 +1190,7 @@ impl SnapChemDrawer {
             on_text_commit: Rc::new(move |text_id, wx, wy, content| {
                 {
                     let mut sess = d_tcom.inner.session.borrow_mut();
+                    sess.text_editor_open = false;
                     sess.active_editing_text_id = None;
                     if let Some(tid) = text_id {
                         let _ = sess.commit_edit_text(&tid, &content);
@@ -1205,6 +1206,7 @@ impl SnapChemDrawer {
             on_text_cancel: Rc::new(move || {
                 {
                     let mut sess = d_tcan.inner.session.borrow_mut();
+                    sess.text_editor_open = false;
                     sess.active_editing_text_id = None;
                     if matches!(sess.interaction, InteractionState::PendingTextCreate { .. }) {
                         sess.interaction = InteractionState::Idle;

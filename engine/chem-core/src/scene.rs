@@ -13,7 +13,7 @@ use crate::model::{
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// Default single bond length in world pixels (SnapChem 0.33.1 Theme.ts).
 pub const DEFAULT_BOND_LENGTH: f64 = 27.0;
@@ -591,6 +591,8 @@ pub enum HoverKind {
     Ring,
     Atom,
     Eraser,
+    Arrow,
+    Text,
 }
 
 /// Exact operation that will execute on click/release.
@@ -602,10 +604,13 @@ pub enum HoverMode {
     Spiro,
     Fused,
     Extend,
+    Bridge,
     Cycle,
     EraseAtom,
     EraseBond,
     SetElement,
+    PlaceArrow,
+    PlaceText,
 }
 
 /// Endpoint reference inside a [`PlannedBond`].
@@ -1036,6 +1041,109 @@ pub fn plan_hover_with_cycle_state(
     }
 }
 
+fn normalize_angle(mut angle: f64) -> f64 {
+    while angle > PI {
+        angle -= TAU;
+    }
+    while angle < -PI {
+        angle += TAU;
+    }
+    angle
+}
+
+fn closer_angle(target: f64, a: f64, b: f64) -> f64 {
+    if normalize_angle(target - a).abs() < normalize_angle(target - b).abs() {
+        a
+    } else {
+        b
+    }
+}
+
+fn chain_start_angle(
+    neighbors: &[Point],
+    origin: Point,
+    axis: f64,
+    snapped_axis: f64,
+    count: usize,
+) -> f64 {
+    match neighbors.len() {
+        0 => {
+            if count == 1 {
+                snapped_axis
+            } else {
+                axis - PI / 6.0
+            }
+        }
+        1 => {
+            let nb = neighbors[0];
+            let nb_ang = (nb.y - origin.y).atan2(nb.x - origin.x);
+            closer_angle(axis, nb_ang + 2.0 * PI / 3.0, nb_ang - 2.0 * PI / 3.0)
+        }
+        _ => {
+            let mut angles: Vec<f64> = neighbors
+                .iter()
+                .map(|nb| (nb.y - origin.y).atan2(nb.x - origin.x))
+                .collect();
+            angles.sort_by(f64::total_cmp);
+            let mut start = angles[angles.len() - 1];
+            let mut size = (angles[0] - start + TAU).rem_euclid(TAU);
+            if size == 0.0 {
+                size = TAU;
+            }
+            for pair in angles.windows(2) {
+                let gap = pair[1] - pair[0];
+                if gap > size {
+                    start = pair[0];
+                    size = gap;
+                }
+            }
+            let center = start + size * 0.5;
+            if size >= PI && normalize_angle(axis - center).abs() < size * 0.5 {
+                if count == 1 {
+                    if normalize_angle(snapped_axis - center).abs() <= size * 0.5 + 1e-6 {
+                        snapped_axis
+                    } else {
+                        axis
+                    }
+                } else {
+                    axis
+                }
+            } else {
+                center
+            }
+        }
+    }
+}
+
+fn chain_crowding_score(
+    scene: &SceneSnapshot,
+    prior_points: &[Point],
+    cand: Point,
+    axis: f64,
+    origin: Point,
+    bond_length: f64,
+) -> f64 {
+    let eff_len = bond_length.max(12.0);
+    let cutoff = 0.1 * eff_len;
+    let search_radius = 3.0 * eff_len;
+    let mut crowding = 0.0;
+    for p in scene
+        .atoms
+        .iter()
+        .map(AtomNode::pos)
+        .chain(prior_points.iter().copied())
+    {
+        let d = (p.x - cand.x).hypot(p.y - cand.y);
+        if d <= search_radius {
+            let norm_inv = eff_len / d.max(cutoff);
+            crowding += norm_inv * norm_inv;
+        }
+    }
+    let point_angle = (cand.y - origin.y).atan2(cand.x - origin.x);
+    let angle_diff = normalize_angle(axis - point_angle).abs();
+    crowding + angle_diff * 0.3
+}
+
 /// Plan a drag-grow zig-zag alkyl chain (1..=24 bonds) from `anchor_atom_id` or blank `(start_x, start_y)`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -1079,27 +1187,90 @@ pub fn plan_drag_grow_bond(
         PlannedEndpoint::New(0)
     };
 
-    for i in 0..count {
-        let ang = if count == 1 {
-            snapped_axis
-        } else {
-            axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
-        };
-        let nx = px + bond_length * ang.cos();
-        let ny = py + bond_length * ang.sin();
-        segments.push([px, py, nx, ny]);
-        let next_idx = new_atoms.len();
-        new_atoms.push(Point::new(nx, ny));
-        let next_ep = PlannedEndpoint::New(next_idx);
-        new_bonds.push(PlannedBond {
-            a: prev_ep,
-            b: next_ep,
-            order: if i == 0 { order } else { BondOrder::Single },
-            stereo: if i == 0 { stereo } else { BondStereo::None },
-        });
-        prev_ep = next_ep;
-        px = nx;
-        py = ny;
+    if let Some(anchor_atom) = anchor {
+        let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+        let neighbors: Vec<Point> = scene
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                if b.a == anchor_atom.id {
+                    by_id.get(&b.b).map(|a| a.pos())
+                } else if b.b == anchor_atom.id {
+                    by_id.get(&b.a).map(|a| a.pos())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut cur_angle = chain_start_angle(&neighbors, origin, axis, snapped_axis, count);
+        for i in 0..count {
+            if i > 0 {
+                let base = cur_angle + PI;
+                let opt_a = base + 2.0 * PI / 3.0;
+                let opt_b = base - 2.0 * PI / 3.0;
+                if i == count - 1 {
+                    let target_dir = if (wx - px).hypot(wy - py) > 1e-6 {
+                        (wy - py).atan2(wx - px)
+                    } else {
+                        axis
+                    };
+                    cur_angle = closer_angle(target_dir, opt_a, opt_b);
+                } else {
+                    let cand_a = Point::new(
+                        px + bond_length * opt_a.cos(),
+                        py + bond_length * opt_a.sin(),
+                    );
+                    let cand_b = Point::new(
+                        px + bond_length * opt_b.cos(),
+                        py + bond_length * opt_b.sin(),
+                    );
+                    let score_a =
+                        chain_crowding_score(scene, &new_atoms, cand_a, axis, origin, bond_length);
+                    let score_b =
+                        chain_crowding_score(scene, &new_atoms, cand_b, axis, origin, bond_length);
+                    cur_angle = if score_a <= score_b { opt_a } else { opt_b };
+                }
+            }
+            let nx = px + bond_length * cur_angle.cos();
+            let ny = py + bond_length * cur_angle.sin();
+            segments.push([px, py, nx, ny]);
+            let next_idx = new_atoms.len();
+            new_atoms.push(Point::new(nx, ny));
+            let next_ep = PlannedEndpoint::New(next_idx);
+            new_bonds.push(PlannedBond {
+                a: prev_ep,
+                b: next_ep,
+                order: if i == 0 { order } else { BondOrder::Single },
+                stereo: if i == 0 { stereo } else { BondStereo::None },
+            });
+            prev_ep = next_ep;
+            px = nx;
+            py = ny;
+        }
+    } else {
+        for i in 0..count {
+            let ang = if count == 1 {
+                snapped_axis
+            } else {
+                axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
+            };
+            let nx = px + bond_length * ang.cos();
+            let ny = py + bond_length * ang.sin();
+            segments.push([px, py, nx, ny]);
+            let next_idx = new_atoms.len();
+            new_atoms.push(Point::new(nx, ny));
+            let next_ep = PlannedEndpoint::New(next_idx);
+            new_bonds.push(PlannedBond {
+                a: prev_ep,
+                b: next_ep,
+                order: if i == 0 { order } else { BondOrder::Single },
+                stereo: if i == 0 { stereo } else { BondStereo::None },
+            });
+            prev_ep = next_ep;
+            px = nx;
+            py = ny;
+        }
     }
 
     HoverPlan {
@@ -1117,6 +1288,196 @@ pub fn plan_drag_grow_bond(
         set_element: None,
         cycle_preview: None,
     }
+}
+
+/// Return `true` if open line segments `(p1, p2)` and `(q1, q2)` properly cross in their interiors.
+#[must_use]
+pub fn segments_properly_intersect(p1: Point, p2: Point, q1: Point, q2: Point) -> bool {
+    const EPS: f64 = 1e-6;
+    let orient = |a: Point, b: Point, c: Point| -> f64 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    };
+    let d1 = orient(q1, q2, p1);
+    let d2 = orient(q1, q2, p2);
+    let d3 = orient(p1, p2, q1);
+    let d4 = orient(p1, p2, q2);
+    ((d1 > EPS && d2 < -EPS) || (d1 < -EPS && d2 > EPS))
+        && ((d3 > EPS && d4 < -EPS) || (d3 < -EPS && d4 > EPS))
+}
+
+fn has_bond_between(scene: &SceneSnapshot, a: AtomId, b: AtomId) -> bool {
+    scene
+        .bonds
+        .iter()
+        .any(|bond| (bond.a == a && bond.b == b) || (bond.a == b && bond.b == a))
+}
+
+/// Plan a vertex-to-vertex bond bridge between two distinct unbonded existing atoms.
+#[must_use]
+pub fn plan_bridge_vertex_to_vertex(
+    scene: &SceneSnapshot,
+    src_atom_id: AtomId,
+    dst_atom_id: AtomId,
+    tool: &DrawingTool,
+) -> Option<HoverPlan> {
+    if src_atom_id == dst_atom_id || has_bond_between(scene, src_atom_id, dst_atom_id) {
+        return None;
+    }
+    let src = scene.atoms.iter().find(|a| a.id == src_atom_id)?;
+    let dst = scene.atoms.iter().find(|a| a.id == dst_atom_id)?;
+    let (order, stereo) = tool
+        .bond_spec()
+        .unwrap_or((BondOrder::Single, BondStereo::None));
+    Some(HoverPlan {
+        kind: HoverKind::Bond,
+        mode: HoverMode::Bridge,
+        target_atom_id: Some(dst_atom_id),
+        target_bond_id: None,
+        segments: vec![[src.x, src.y, dst.x, dst.y]],
+        new_atoms: Vec::new(),
+        new_bonds: vec![PlannedBond {
+            a: PlannedEndpoint::Existing(src_atom_id),
+            b: PlannedEndpoint::Existing(dst_atom_id),
+            order,
+            stereo,
+        }],
+        set_element: None,
+        cycle_preview: None,
+    })
+}
+
+/// Plan a vertex-to-edge bridge connecting `vertex_id` to both endpoints of `bond_id`
+/// (skipping any endpoint pair already bonded; returns `None` if 0 new bonds).
+#[must_use]
+pub fn plan_bridge_vertex_to_edge(
+    scene: &SceneSnapshot,
+    vertex_id: AtomId,
+    bond_id: BondId,
+) -> Option<HoverPlan> {
+    let bond = scene.bonds.iter().find(|b| b.id == bond_id)?;
+    if vertex_id == bond.a || vertex_id == bond.b || bond.a == bond.b {
+        return None;
+    }
+    let v = scene.atoms.iter().find(|a| a.id == vertex_id)?;
+    let ba = scene.atoms.iter().find(|a| a.id == bond.a)?;
+    let bb = scene.atoms.iter().find(|a| a.id == bond.b)?;
+
+    let mut segments = Vec::with_capacity(2);
+    let mut new_bonds = Vec::with_capacity(2);
+    for (ep_id, ep_atom) in [(bond.a, ba), (bond.b, bb)] {
+        if !has_bond_between(scene, vertex_id, ep_id) {
+            segments.push([v.x, v.y, ep_atom.x, ep_atom.y]);
+            new_bonds.push(PlannedBond {
+                a: PlannedEndpoint::Existing(vertex_id),
+                b: PlannedEndpoint::Existing(ep_id),
+                order: BondOrder::Single,
+                stereo: BondStereo::None,
+            });
+        }
+    }
+    if new_bonds.is_empty() {
+        return None;
+    }
+    Some(HoverPlan {
+        kind: HoverKind::Ring,
+        mode: HoverMode::Bridge,
+        target_atom_id: None,
+        target_bond_id: Some(bond_id),
+        segments,
+        new_atoms: Vec::new(),
+        new_bonds,
+        set_element: None,
+        cycle_preview: None,
+    })
+}
+
+/// Plan an edge-to-edge bridge between `src_bond_id` and `dst_bond_id`:
+/// - If they share 1 vertex, closes a 3-ring across the 2 open endpoints.
+/// - If all 4 vertices are distinct, chooses the non-crossing endpoint pairing
+///   (tie-breaking by shorter total bridge distance) to close a 4-ring.
+#[must_use]
+pub fn plan_bridge_edge_to_edge(
+    scene: &SceneSnapshot,
+    src_bond_id: BondId,
+    dst_bond_id: BondId,
+) -> Option<HoverPlan> {
+    if src_bond_id == dst_bond_id {
+        return None;
+    }
+    let src_bond = scene.bonds.iter().find(|b| b.id == src_bond_id)?;
+    let dst_bond = scene.bonds.iter().find(|b| b.id == dst_bond_id)?;
+    if src_bond.a == src_bond.b || dst_bond.a == dst_bond.b {
+        return None;
+    }
+    let a1 = scene.atoms.iter().find(|a| a.id == src_bond.a)?;
+    let b1 = scene.atoms.iter().find(|a| a.id == src_bond.b)?;
+    let a2 = scene.atoms.iter().find(|a| a.id == dst_bond.a)?;
+    let b2 = scene.atoms.iter().find(|a| a.id == dst_bond.b)?;
+
+    let src_a_shared = src_bond.a == dst_bond.a || src_bond.a == dst_bond.b;
+    let src_b_shared = src_bond.b == dst_bond.a || src_bond.b == dst_bond.b;
+    if src_a_shared && src_b_shared {
+        return None;
+    }
+
+    let pairs: Vec<(AtomId, Point, AtomId, Point)> = if src_a_shared || src_b_shared {
+        let (u1, p1) = if src_a_shared {
+            (src_bond.b, b1.pos())
+        } else {
+            (src_bond.a, a1.pos())
+        };
+        let (u2, p2) = if dst_bond.a == src_bond.a || dst_bond.a == src_bond.b {
+            (dst_bond.b, b2.pos())
+        } else {
+            (dst_bond.a, a2.pos())
+        };
+        vec![(u1, p1, u2, p2)]
+    } else {
+        let (pa1, pb1, pa2, pb2) = (a1.pos(), b1.pos(), a2.pos(), b2.pos());
+        let p1_cross = segments_properly_intersect(pa1, pa2, pb1, pb2);
+        let p2_cross = segments_properly_intersect(pa1, pb2, pb1, pa2);
+        let p1_dist = (pa2.x - pa1.x).hypot(pa2.y - pa1.y) + (pb2.x - pb1.x).hypot(pb2.y - pb1.y);
+        let p2_dist = (pb2.x - pa1.x).hypot(pb2.y - pa1.y) + (pa2.x - pb1.x).hypot(pa2.y - pb1.y);
+        if (!p1_cross && p2_cross) || (p1_cross == p2_cross && p1_dist <= p2_dist) {
+            vec![
+                (src_bond.a, pa1, dst_bond.a, pa2),
+                (src_bond.b, pb1, dst_bond.b, pb2),
+            ]
+        } else {
+            vec![
+                (src_bond.a, pa1, dst_bond.b, pb2),
+                (src_bond.b, pb1, dst_bond.a, pa2),
+            ]
+        }
+    };
+
+    let mut segments = Vec::with_capacity(pairs.len());
+    let mut new_bonds = Vec::with_capacity(pairs.len());
+    for (u, pu, v, pv) in pairs {
+        if u != v && !has_bond_between(scene, u, v) {
+            segments.push([pu.x, pu.y, pv.x, pv.y]);
+            new_bonds.push(PlannedBond {
+                a: PlannedEndpoint::Existing(u),
+                b: PlannedEndpoint::Existing(v),
+                order: BondOrder::Single,
+                stereo: BondStereo::None,
+            });
+        }
+    }
+    if new_bonds.is_empty() {
+        return None;
+    }
+    Some(HoverPlan {
+        kind: HoverKind::Ring,
+        mode: HoverMode::Bridge,
+        target_atom_id: None,
+        target_bond_id: Some(dst_bond_id),
+        segments,
+        new_atoms: Vec::new(),
+        new_bonds,
+        set_element: None,
+        cycle_preview: None,
+    })
 }
 
 /// Plan a drag-grow ring rotation / side flip from an anchor atom, anchor bond, or blank center.
@@ -1235,7 +1596,7 @@ pub fn apply_hover_plan_with_cycle(
     cycle_start: Option<DoubleOrient>,
 ) -> Result<(Vec<AtomId>, Option<DoubleOrient>), CoreError> {
     match plan.mode {
-        HoverMode::None => Ok((Vec::new(), None)),
+        HoverMode::None | HoverMode::PlaceArrow | HoverMode::PlaceText => Ok((Vec::new(), None)),
         HoverMode::EraseAtom => {
             if let Some(aid) = plan.target_atom_id {
                 delete_atoms(scene, &[aid]);
@@ -1273,7 +1634,11 @@ pub fn apply_hover_plan_with_cycle(
             }
             Ok((Vec::new(), next_start_orient))
         }
-        HoverMode::Blank | HoverMode::Spiro | HoverMode::Fused | HoverMode::Extend => {
+        HoverMode::Blank
+        | HoverMode::Spiro
+        | HoverMode::Fused
+        | HoverMode::Extend
+        | HoverMode::Bridge => {
             let anchor_mol = plan
                 .target_atom_id
                 .and_then(|aid| scene.atoms.iter().find(|a| a.id == aid))
@@ -1319,6 +1684,9 @@ pub fn apply_hover_plan_with_cycle(
                 };
                 let a = resolve(pb.a)?;
                 let b = resolve(pb.b)?;
+                if a == b || has_bond_between(scene, a, b) {
+                    continue;
+                }
                 let bid = scene.allocate_bond_id();
                 scene
                     .bonds
