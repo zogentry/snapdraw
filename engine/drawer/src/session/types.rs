@@ -274,14 +274,17 @@ impl CameraState {
 /// What geometry a drag-grow gesture produces once pointer movement crosses threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragGrowKind {
-    /// Dragging out of a vertex grows a 1..=24 bond zig-zag chain.
+    /// Dragging out of a vertex grows a 1..=24 bond zig-zag chain (with free first shell).
     Chain,
-    /// Dragging off an edge fuses a ring (`dynamic_sides` scales 3..=8 by drag distance).
+    /// Dragging off an edge fuses a ring (`dynamic_sides` scales 3..=8 by drag distance),
+    /// or dragging out of a vertex under a ring tool rotates a spiro ring.
     Ring {
         sides: u8,
         aromatic: bool,
         dynamic_sides: bool,
     },
+    /// Dragging out of a vertex or edge under `template:<name>` rotates/flips the ring template.
+    Template,
 }
 
 /// Drag-grow state for extending alkyl chains out of a vertex or fusing rings off an edge.

@@ -1668,6 +1668,34 @@ impl CanvasViewport {
         }
         ctx.restore();
     }
+
+    /// Paint smooth circular join dots (`radius = bond_thickness / 2`) at world `(x, y)` pairs.
+    pub fn paint_vertex_join_dots(
+        &self,
+        centers: &[f64],
+        radius: f64,
+        color: &str,
+        alpha: f64,
+    ) -> Result<(), JsValue> {
+        if centers.len() < 2 || !radius.is_finite() || radius <= 0.0 {
+            return Ok(());
+        }
+        let ctx = &self.ctx;
+        ctx.save();
+        ctx.set_global_alpha(alpha.clamp(0.0, 1.0));
+        ctx.set_fill_style_str(color);
+        ctx.begin_path();
+        for xy in centers.as_chunks::<2>().0 {
+            let (x, y) = (xy[0], xy[1]);
+            if x.is_finite() && y.is_finite() {
+                ctx.move_to(x + radius, y);
+                ctx.arc(x, y, radius, 0.0, std::f64::consts::TAU)?;
+            }
+        }
+        ctx.fill();
+        ctx.restore();
+        Ok(())
+    }
 }
 
 struct LocalBondParams {
