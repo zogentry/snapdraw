@@ -891,6 +891,54 @@ pub fn effective_max_valence(symbol: &str, charge: i32) -> Option<i32> {
     }
 }
 
+/// Return the nuclide mass (u) for an element symbol and integer mass number `mass_number`,
+/// falling back to the element's monoisotopic mass shifted by the mass-number offset.
+#[must_use]
+pub fn nuclide_mass(symbol: &str, mass_number: u32) -> f64 {
+    match (symbol, mass_number) {
+        ("H", 1) => 1.007_825_035,
+        ("H", 2) => 2.014_101_779,
+        ("H", 3) => 3.016_049_268,
+        ("C", 12) => 12.0,
+        ("C", 13) => 13.003_354_826,
+        ("C", 14) => 14.003_241_989,
+        ("N", 14) => 14.003_074_002,
+        ("N", 15) => 15.000_108_965,
+        ("O", 16) => 15.994_914_63,
+        ("O", 17) => 16.999_131_22,
+        ("O", 18) => 17.999_160_3,
+        ("F", 18) => 18.000_938_0,
+        ("F", 19) => 18.998_403_224,
+        ("Si", 28) => 27.976_926_53,
+        ("Si", 29) => 28.976_494_7,
+        ("Si", 30) => 29.973_770_2,
+        ("P", 31) => 30.973_761_99,
+        ("P", 32) => 31.973_907_27,
+        ("S", 32) => 31.972_071_173_54,
+        ("S", 33) => 32.971_458_908_62,
+        ("S", 34) => 33.967_867_011,
+        ("S", 36) => 35.967_080_692,
+        ("Cl", 35) => 34.968_852_68,
+        ("Cl", 37) => 36.965_902_6,
+        ("Br", 79) => 78.918_337_1,
+        ("Br", 81) => 80.916_289_7,
+        ("I", 125) => 124.904_630,
+        ("I", 127) => 126.904_471_9,
+        ("I", 131) => 130.906_125,
+        _ => element_by_symbol(symbol).map_or_else(
+            || f64::from(mass_number),
+            |el| {
+                let base_iso = el.monoisotopic_mass.round();
+                if (f64::from(mass_number) - base_iso).abs() < 0.1 {
+                    el.monoisotopic_mass
+                } else {
+                    el.monoisotopic_mass + (f64::from(mass_number) - base_iso)
+                }
+            },
+        ),
+    }
+}
+
 /// Compute implicit hydrogen count for an atom matching SnapDraw 0.33.1 / RDKit parity.
 #[must_use]
 pub fn implicit_hydrogens(symbol: &str, bond_order_sum: i32, charge: i32) -> u32 {
@@ -901,6 +949,12 @@ pub fn implicit_hydrogens(symbol: &str, bond_order_sum: i32, charge: i32) -> u32
     if (matches!(z, 5 | 13 | 31 | 49) && charge == -1) || (matches!(z, 7 | 15 | 33) && charge == 1)
     {
         return (4 - bond_order_sum).max(0) as u32;
+    }
+    if z == 8 && charge == 1 {
+        return (3 - bond_order_sum).max(0) as u32;
+    }
+    if matches!(z, 16 | 34 | 52) && charge == 1 && bond_order_sum <= 3 {
+        return (3 - bond_order_sum).max(0) as u32;
     }
     let needed = bond_order_sum.saturating_add(charge.saturating_abs());
     for &v in el.valences {

@@ -5753,3 +5753,176 @@ fn proximity_1_3_fusion_hidden_exclusion_and_recenter_view_all_objects() {
             && (sess.camera.scale - 1.0).abs() < 1e-6
     );
 }
+
+#[test]
+fn pr22_chem_export_abbreviations_stereo_selection_and_cdxml_fidelity() {
+    use snapdraw_drawer::{
+        export_scene_cdxml, export_scene_cdxml_scoped, export_scene_mol_v2000_scoped,
+        export_scene_sdf_scoped, export_scene_smiles_scoped, ExportScope,
+    };
+    use std::collections::HashSet;
+
+    // 1. Ph-CO2Et exports 11-atom ethyl benzoate MOL/SMILES/SDF, matches SMARTS "C(=O)O", and does NOT collide with toluene
+    let drawer = SnapChemDrawer::new(DrawerOptions::default());
+    drawer.import_text_auto("Cc1ccccc1", None, true).unwrap();
+    let toluene_name = drawer.fragment_summaries()[0].name.clone();
+    assert_eq!(toluene_name, "toluene");
+
+    // Change methyl vertex (degree 1 carbon) to CO2Et
+    let snap_tol = drawer.scene();
+    let deg1_c = snap_tol
+        .atoms
+        .iter()
+        .find(|a| {
+            snap_tol
+                .bonds
+                .iter()
+                .filter(|b| b.a == a.id || b.b == a.id)
+                .count()
+                == 1
+        })
+        .unwrap()
+        .id;
+    drawer.apply_atom_label(deg1_c, "CO2Et").unwrap();
+
+    let frags = drawer.fragment_summaries();
+    assert_eq!(frags.len(), 1);
+    assert_eq!(frags[0].formula, "C9H10O2");
+    assert_eq!(frags[0].name, "ethyl benzoate");
+    assert_ne!(frags[0].smiles, "Cc1ccccc1");
+
+    let mol_block = drawer.export_mol();
+    assert!(
+        mol_block.contains(" 11 11  0  0  0  0  0  0  0  0999 V2000"),
+        "expected 11 heavy atoms in ethyl benzoate MOL, got:\n{mol_block}"
+    );
+    let smi = drawer.export_smiles();
+    assert!(
+        smi.contains("O=C(OCC)") || smi.contains("C(=O)OCC") || smi.contains("CCOC(=O)"),
+        "expected ethyl benzoate SMILES, got: {smi}"
+    );
+    let re_ph_co2et = snapdraw_core::parse_smiles(&smi).unwrap();
+    assert_eq!(re_ph_co2et.atoms.len(), 11);
+
+    let sdf = drawer.export_sdf();
+    assert!(sdf.contains(" 11 11  0  0  0  0  0  0  0  0999 V2000"));
+    assert!(sdf.contains("C9H10O2"));
+    assert!(sdf.contains(&smi));
+
+    // Substructure SMARTS "C(=O)O" matches expanded Ph-CO2Et
+    let search = drawer.execute_drawer_command("search.substructure", json!({ "query": "C(=O)O" }));
+    assert_eq!(
+        search.result.as_ref().unwrap()["matchCount"].as_u64(),
+        Some(1)
+    );
+
+    // CDXML keeps abbreviated vertex and emits <t><s>CO2Et</s></t> (never bare Label="CO2Et")
+    let cdxml = export_scene_cdxml(&drawer.scene(), None).unwrap();
+    assert!(
+        cdxml.contains(">CO2Et</s>") && cdxml.contains("NodeType=\"Nickname\""),
+        "CDXML missing <t><s>CO2Et</s></t>:\n{cdxml}"
+    );
+    assert!(!cdxml.contains("Label=\"CO2Et\""));
+    let re_cdxml = snapdraw_core::parse_cdxml(&cdxml).unwrap();
+    assert_eq!(re_cdxml.atoms.len(), 7);
+    assert!(re_cdxml
+        .atoms
+        .iter()
+        .any(|a| a.label.as_deref() == Some("CO2Et")));
+
+    // 2. Selection-scoped MOL / SMILES / CDXML / SDF exports only selected molecule
+    drawer.clear_canvas();
+    drawer.import_text_auto("c1ccccc1", None, false).unwrap();
+    drawer
+        .import_text_auto("c1ccc2ccccc2c1", None, false)
+        .unwrap();
+    let two_scene = drawer.scene();
+    assert_eq!(two_scene.atoms.len(), 16);
+    let benzene_id = drawer
+        .fragment_summaries()
+        .into_iter()
+        .find(|f| f.atom_ids.len() == 6)
+        .expect("6-atom benzene")
+        .id;
+    let mol1_atoms: HashSet<AtomId> = two_scene
+        .atoms
+        .iter()
+        .filter(|a| a.molecule_id == benzene_id)
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(mol1_atoms.len(), 6);
+    let empty_texts: HashSet<String> = HashSet::new();
+    let sel_scope = ExportScope::Selection {
+        atom_ids: &mol1_atoms,
+        text_ids: &empty_texts,
+    };
+    let sel_mol = export_scene_mol_v2000_scoped(&two_scene, sel_scope);
+    assert!(sel_mol.contains("  6  6  0  0  0  0  0  0  0  0999 V2000"));
+    let sel_smi = export_scene_smiles_scoped(&two_scene, sel_scope);
+    assert_eq!(sel_smi, "c1ccccc1");
+    let sel_sdf = export_scene_sdf_scoped(&two_scene, sel_scope);
+    assert_eq!(sel_sdf.matches("$$$$").count(), 1);
+    let sel_cdxml = export_scene_cdxml_scoped(&two_scene, sel_scope, None, None).unwrap();
+    assert_eq!(sel_cdxml.matches("<fragment ").count(), 1);
+
+    let empty_atoms: HashSet<AtomId> = HashSet::new();
+    let empty_scope = ExportScope::Selection {
+        atom_ids: &empty_atoms,
+        text_ids: &empty_texts,
+    };
+    assert!(export_scene_sdf_scoped(&two_scene, empty_scope).is_empty());
+    assert!(export_scene_cdxml_scoped(&two_scene, empty_scope, None, None).is_err());
+
+    // 3. L-alanine stereo roundtrip + D/T + Ac vs Actinium element
+    drawer.clear_canvas();
+    drawer
+        .import_text_auto("N[C@@H](C)C(=O)O", None, true)
+        .unwrap();
+    assert_eq!(drawer.stereo_annotations().len(), 1);
+    assert_eq!(drawer.stereo_annotations()[0].label, "(S)");
+    let ala_smi = drawer.export_smiles();
+    drawer.import_text_auto(&ala_smi, None, true).unwrap();
+    assert_eq!(drawer.stereo_annotations().len(), 1);
+    assert_eq!(drawer.stereo_annotations()[0].label, "(S)");
+
+    // Ac label -> Acetyl (C2H3O attachment) vs apply_atom_element("Ac") -> Actinium
+    drawer.clear_canvas();
+    drawer.import_text_auto("c1ccccc1C", None, true).unwrap();
+    let me_id = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| {
+            drawer
+                .scene()
+                .bonds
+                .iter()
+                .filter(|b| b.a == a.id || b.b == a.id)
+                .count()
+                == 1
+        })
+        .unwrap()
+        .id;
+    drawer.apply_atom_label(me_id, "Ac").unwrap();
+    assert_eq!(drawer.fragment_summaries()[0].formula, "C8H8O");
+    drawer.apply_atom_element(me_id, "Ac").unwrap();
+    let ac_atom = drawer
+        .scene()
+        .atoms
+        .iter()
+        .find(|a| a.id == me_id)
+        .unwrap()
+        .clone();
+    assert_eq!(ac_atom.element, "Ac");
+    assert_eq!(ac_atom.label, None);
+
+    // D label -> [2H]c1ccccc1 SMILES & ~79.0532 exact mass
+    drawer.apply_atom_label(me_id, "D").unwrap();
+    assert_eq!(drawer.fragment_summaries()[0].formula, "C6H6");
+    let ph_d_mass = drawer.fragment_summaries()[0].exact_mass.unwrap();
+    assert!(
+        (ph_d_mass - 79.053_227).abs() < 5e-4,
+        "Ph-D mass={ph_d_mass}",
+    );
+    assert!(drawer.export_smiles().contains("[2H]"));
+}

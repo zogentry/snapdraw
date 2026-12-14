@@ -55,7 +55,7 @@ impl DrawerSession {
         }
         if let Some(el) = element_hotkey_for(&lower) {
             if let Some(aid) = self.hover.target_atom_id {
-                let _ = self.apply_atom_label(aid, el);
+                let _ = self.apply_atom_element(aid, el);
             } else {
                 let _ = self.set_tool(&format!("atom-{el}"));
                 if let Some(p) = self.last_pointer_world {

@@ -175,8 +175,15 @@ fn trigger_blob_download(win: &Window, doc: &Document, filename: &str, blob: &Bl
             anchor.set_href(&url);
             anchor.set_download(filename);
             if let Some(body) = doc.body() {
+                let stop = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
+                    e.stop_propagation();
+                });
+                let _ =
+                    anchor.add_event_listener_with_callback("click", stop.as_ref().unchecked_ref());
                 let _ = body.append_child(&anchor);
                 anchor.click();
+                let _ = anchor
+                    .remove_event_listener_with_callback("click", stop.as_ref().unchecked_ref());
                 anchor.remove();
             }
         }

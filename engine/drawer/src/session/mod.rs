@@ -20,7 +20,9 @@ pub use types::{
     TextDragSession, TextStylePatch, TextTuningState,
 };
 
-use crate::export::{component_to_mol_block, register_drawer_codecs};
+use crate::export::{
+    component_to_atom_bond_inputs, expanded_component_to_mol_block, register_drawer_codecs,
+};
 use crate::help_tour::TourState;
 use crate::render_cache::{
     bond_parts_to_v3_shape, build_render_cache_with_style_and_styled_text,
@@ -43,7 +45,7 @@ use snapdraw_core::scene::{
     reconcile_fragment_ownership, validate_scene_valences, DrawingTool, HoverKind, HoverMode,
     HoverPlan, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_RECT_BORDER_DISTANCE,
 };
-use snapdraw_web_ui::chem_naming::{analyze_molecule, AtomInput, BondInput, MoleculeAnalysis};
+use snapdraw_web_ui::chem_naming::{analyze_molecule, MoleculeAnalysis};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -331,27 +333,15 @@ impl DrawerSession {
                 .iter()
                 .filter(|b| comp_set.contains(&b.a) && comp_set.contains(&b.b))
                 .collect();
-            let mol_block = component_to_mol_block(&comp_atoms, &comp_bonds);
+            let (exp_atoms, exp_bonds) =
+                snapdraw_core::expand_component_for_export(&comp_atoms, &comp_bonds);
+            let mol_block = expanded_component_to_mol_block(&exp_atoms, &exp_bonds);
 
             let analysis = if let Some(cached) = self.name_cache_by_molblock.get(&mol_block) {
                 cached.clone()
             } else {
-                let atom_inputs: Vec<AtomInput> = comp_atoms
-                    .iter()
-                    .map(|a| AtomInput {
-                        id: u32::try_from(a.id.0).unwrap_or(u32::MAX),
-                        element: a.element.clone(),
-                        charge: a.charge,
-                    })
-                    .collect();
-                let bond_inputs: Vec<BondInput> = comp_bonds
-                    .iter()
-                    .map(|b| BondInput {
-                        a: u32::try_from(b.a.0).unwrap_or(u32::MAX),
-                        b: u32::try_from(b.b.0).unwrap_or(u32::MAX),
-                        order: b.order.as_u8(),
-                    })
-                    .collect();
+                let (atom_inputs, bond_inputs) =
+                    component_to_atom_bond_inputs(&exp_atoms, &exp_bonds);
                 let res = analyze_molecule(atom_inputs, bond_inputs);
                 if !res.name.is_empty() {
                     self.name_cache_by_molblock.insert(mol_block, res.clone());

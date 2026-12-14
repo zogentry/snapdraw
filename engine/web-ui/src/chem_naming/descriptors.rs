@@ -1,51 +1,15 @@
 use std::collections::BTreeMap;
 
+use snapdraw_core::elements::{element_by_symbol, nuclide_mass, ELECTRON_MASS};
+
 use super::MolGraph;
 
 fn atomic_mass(el: &str) -> f64 {
-    match el {
-        "H" => 1.008,
-        "B" => 10.81,
-        "C" => 12.011,
-        "N" => 14.007,
-        "O" => 15.999,
-        "F" => 18.998,
-        "Si" => 28.085,
-        "P" => 30.974,
-        "S" => 32.06,
-        "Cl" => 35.45,
-        "Br" => 79.904,
-        "I" => 126.904,
-        _ => 12.011,
-    }
+    element_by_symbol(el).map_or(12.011, |e| e.atomic_mass)
 }
 
 fn monoisotopic_mass(el: &str) -> f64 {
-    match el {
-        "H" => 1.007825032,
-        "B" => 11.00930536,
-        "C" => 12.000000,
-        "N" => 14.003074005,
-        "O" => 15.994914620,
-        "F" => 18.998403163,
-        "Si" => 27.976926535,
-        "P" => 30.973761998,
-        "S" => 31.972071174,
-        "Cl" => 34.968852682,
-        "Br" => 78.9183376,
-        "I" => 126.9044719,
-        _ => atomic_mass(el),
-    }
-}
-
-pub(super) fn standard_valence(el: &str) -> i32 {
-    match el {
-        "H" | "F" | "Cl" | "Br" | "I" => 1,
-        "O" | "S" => 2,
-        "N" | "P" | "B" => 3,
-        "C" | "Si" => 4,
-        _ => 0,
-    }
+    element_by_symbol(el).map_or(12.011, |e| e.monoisotopic_mass)
 }
 
 #[derive(Clone, Copy)]
@@ -313,7 +277,11 @@ impl MolGraph {
         let mut total_h = 0u32;
         for (i, a) in self.atoms.iter().enumerate() {
             *counts.entry(a.element.as_str()).or_insert(0) += 1;
-            mw += atomic_mass(&a.element);
+            if let Some(iso) = a.isotope.filter(|&v| v > 0) {
+                mw += nuclide_mass(&a.element, iso);
+            } else {
+                mw += atomic_mass(&a.element);
+            }
             total_h += self.implicit_h[i];
         }
         if total_h > 0 {
@@ -355,11 +323,18 @@ impl MolGraph {
     pub(super) fn exact_mass(&self) -> f64 {
         let mut mass = 0.0;
         let mut implicit_h_total = 0u32;
+        let mut total_charge = 0i32;
         for (i, a) in self.atoms.iter().enumerate() {
-            mass += monoisotopic_mass(&a.element);
+            total_charge += a.charge;
+            if let Some(iso) = a.isotope.filter(|&v| v > 0) {
+                mass += nuclide_mass(&a.element, iso);
+            } else {
+                mass += monoisotopic_mass(&a.element);
+            }
             implicit_h_total += self.implicit_h[i];
         }
         mass += f64::from(implicit_h_total) * monoisotopic_mass("H");
+        mass -= f64::from(total_charge) * ELECTRON_MASS;
         (mass * 1_000_000.0).round() / 1_000_000.0
     }
 

@@ -269,7 +269,7 @@ impl CodecRegistry {
         {
             return Some(ChemicalFormat::SnapDrawV3);
         }
-        if trimmed.contains("<CDXML") {
+        if trimmed.to_ascii_lowercase().contains("<cdxml") {
             return Some(ChemicalFormat::Cdxml);
         }
         if trimmed.starts_with("<svg") || trimmed.starts_with("<?xml") && trimmed.contains("<svg") {

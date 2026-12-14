@@ -349,14 +349,14 @@ static TPL_11_BONDS: &[(u16, u16, u8)] = &[
     (7, 2, 1),
 ];
 static TPL_12_ATOMS: &[(&str, f64, f64)] = &[
-    ("C", -0.93078, 0.52598),
-    ("C", -0.91826, -0.54718),
-    ("C", 0.00604, -1.06670),
-    ("C", 0.93078, -0.52577),
-    ("C", 0.91848, 0.54740),
-    ("C", -0.01877, 1.06670),
-    ("C", -0.30757, 0.31330),
-    ("C", 0.38476, -0.28637),
+    ("C", 0.00000, -1.15238),
+    ("C", 0.90105, -0.71850),
+    ("C", 1.12350, 0.25644),
+    ("C", 0.50000, 1.03766),
+    ("C", -0.50000, 1.03766),
+    ("C", -1.12350, 0.25644),
+    ("C", -0.90105, -0.71850),
+    ("C", 0.00000, -0.12000),
 ];
 static TPL_12_BONDS: &[(u16, u16, u8)] = &[
     (0, 1, 1),
@@ -365,8 +365,8 @@ static TPL_12_BONDS: &[(u16, u16, u8)] = &[
     (3, 4, 1),
     (4, 5, 1),
     (5, 6, 1),
-    (6, 7, 1),
-    (5, 0, 1),
+    (6, 0, 1),
+    (5, 7, 1),
     (7, 2, 1),
 ];
 static TPL_13_ATOMS: &[(&str, f64, f64)] = &[
@@ -2062,5 +2062,18 @@ mod tests {
         let crown = ring_template_geometry_json("18-Crown-6", 27.0);
         assert!(crown.contains("\"element\":\"O\""));
         assert_eq!(ring_template_geometry_json("DoesNotExist", 27.0), "");
+
+        let b222 = RING_TEMPLATES
+            .iter()
+            .find(|t| t.name == "Bicyclo[2.2.2]octane")
+            .unwrap();
+        let b321 = RING_TEMPLATES
+            .iter()
+            .find(|t| t.name == "Bicyclo[3.2.1]octane")
+            .unwrap();
+        assert_ne!(b222.atoms, b321.atoms);
+        assert_ne!(b222.bonds, b321.bonds);
+        assert_eq!(b321.atoms.len(), 8);
+        assert_eq!(b321.bonds.len(), 9);
     }
 }

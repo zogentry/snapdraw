@@ -6,7 +6,7 @@
 //! cleanly to SnapDraw canonical units (`27.0` px/bond) via [`crate::layout`].
 
 mod cdxml;
-mod common;
+pub(crate) mod common;
 mod formula;
 mod mol;
 mod smiles;

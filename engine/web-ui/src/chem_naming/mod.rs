@@ -10,10 +10,9 @@ mod naming;
 mod rings;
 mod smiles;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 
-use descriptors::standard_valence;
 use rings::{find_smallest_rings, is_ring_aromatic};
 
 #[derive(Debug, Clone)]
@@ -21,6 +20,9 @@ pub struct AtomInput {
     pub id: u32,
     pub element: String,
     pub charge: i32,
+    pub isotope: Option<u32>,
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,8 @@ pub struct BondInput {
     pub a: u32,
     pub b: u32,
     pub order: u8,
+    /// 0 = None, 1 = Wedge, 2 = Dash, 3 = Racemic, 4 = DoubleEither
+    pub stereo: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,15 +47,27 @@ pub struct MoleculeAnalysis {
 
 pub(super) struct MolGraph {
     pub(super) atoms: Vec<AtomInput>,
+    pub(super) bonds: Vec<BondInput>,
+    pub(super) idx_by_id: HashMap<u32, usize>,
     pub(super) adj: Vec<Vec<(usize, u8)>>, // (neighbor_idx, bond_order)
     pub(super) implicit_h: Vec<u32>,
     pub(super) rings: Vec<Vec<usize>>,
     pub(super) aromatic: Vec<bool>,
     pub(super) aromatic_rings: Vec<Vec<usize>>,
+    pub(super) aromatic_bonds: HashSet<(usize, usize)>,
 }
 
 impl MolGraph {
-    fn new(atoms: Vec<AtomInput>, bonds: Vec<BondInput>) -> Self {
+    fn new(mut atoms: Vec<AtomInput>, bonds: Vec<BondInput>) -> Self {
+        for a in &mut atoms {
+            if a.element == "D" {
+                a.element = "H".to_owned();
+                a.isotope.get_or_insert(2);
+            } else if a.element == "T" {
+                a.element = "H".to_owned();
+                a.isotope.get_or_insert(3);
+            }
+        }
         let n = atoms.len();
         let mut idx_by_id = HashMap::with_capacity(n);
         for (i, a) in atoms.iter().enumerate() {
@@ -59,7 +75,8 @@ impl MolGraph {
         }
         let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
         let mut bond_sum = vec![0i32; n];
-        for b in &bonds {
+        let mut kept_bonds = Vec::with_capacity(bonds.len());
+        for b in bonds {
             if let (Some(&u), Some(&v)) = (idx_by_id.get(&b.a), idx_by_id.get(&b.b)) {
                 if u == v {
                     continue;
@@ -70,17 +87,22 @@ impl MolGraph {
                     adj[v].push((u, ord));
                     bond_sum[u] += ord as i32;
                     bond_sum[v] += ord as i32;
+                    kept_bonds.push(BondInput {
+                        a: b.a,
+                        b: b.b,
+                        order: ord,
+                        stereo: b.stereo,
+                    });
                 }
             }
         }
         let mut implicit_h = vec![0u32; n];
         for i in 0..n {
-            let el = atoms[i].element.as_str();
-            let val = standard_valence(el);
-            let ch = atoms[i].charge;
-            let adj_ch = if el == "C" { -ch.abs() } else { ch };
-            let h = (val - bond_sum[i] + adj_ch).max(0) as u32;
-            implicit_h[i] = h;
+            implicit_h[i] = snapdraw_core::elements::implicit_hydrogens(
+                atoms[i].element.as_str(),
+                bond_sum[i],
+                atoms[i].charge,
+            );
         }
 
         let rings = find_smallest_rings(n, &adj);
@@ -103,14 +125,25 @@ impl MolGraph {
                 break;
             }
         }
+        let mut aromatic_bonds = HashSet::new();
+        for r in &aromatic_rings {
+            for i in 0..r.len() {
+                let u = r[i];
+                let v = r[(i + 1) % r.len()];
+                aromatic_bonds.insert((u.min(v), u.max(v)));
+            }
+        }
 
         Self {
             atoms,
+            bonds: kept_bonds,
+            idx_by_id,
             adj,
             implicit_h,
             rings,
             aromatic,
             aromatic_rings,
+            aromatic_bonds,
         }
     }
 
@@ -120,6 +153,10 @@ impl MolGraph {
             .find(|&&(nb, _)| nb == v)
             .map(|&(_, o)| o)
             .unwrap_or(0)
+    }
+
+    pub(super) fn is_aromatic_bond(&self, u: usize, v: usize) -> bool {
+        self.aromatic_bonds.contains(&(u.min(v), u.max(v)))
     }
 }
 
@@ -176,6 +213,9 @@ pub fn analyze_molecule_flat(
             id: atom_ids[i],
             element: els[i].to_string(),
             charge: charges.get(i).copied().unwrap_or(0),
+            isotope: None,
+            x: 0.0,
+            y: 0.0,
         });
     }
     let m = bond_a.len().min(bond_b.len()).min(bond_orders.len());
@@ -185,6 +225,7 @@ pub fn analyze_molecule_flat(
             a: bond_a[i],
             b: bond_b[i],
             order: bond_orders[i],
+            stereo: 0,
         });
     }
     let res = analyze_molecule(atoms, bonds);
@@ -209,11 +250,19 @@ mod tests {
             id,
             element: el.to_string(),
             charge: 0,
+            isotope: None,
+            x: 0.0,
+            y: 0.0,
         }
     }
 
     fn bond(a: u32, b: u32, order: u8) -> BondInput {
-        BondInput { a, b, order }
+        BondInput {
+            a,
+            b,
+            order,
+            stereo: 0,
+        }
     }
 
     #[test]
@@ -635,5 +684,250 @@ mod tests {
         assert!(flat.contains("\"exactMass\":46.041865"), "flat: {flat}");
         assert!(flat.contains("\"tpsa\":20.23"), "flat: {flat}");
         assert!(flat.contains("\"clogp\":"), "flat: {flat}");
+    }
+
+    #[test]
+    fn names_heteroatom_acyclic_locants_ions_ring_closure_and_isomeric_smiles() {
+        // Diethyl ether: C-C-O-C-C
+        let ether = analyze_molecule(
+            vec![
+                atom(1, "C"),
+                atom(2, "C"),
+                atom(3, "O"),
+                atom(4, "C"),
+                atom(5, "C"),
+            ],
+            vec![bond(1, 2, 1), bond(2, 3, 1), bond(3, 4, 1), bond(4, 5, 1)],
+        );
+        assert_eq!(ether.name, "diethyl ether");
+        assert_eq!(ether.formula, "C4H10O");
+
+        // Dimethylamine: C-N-C
+        let amine = analyze_molecule(
+            vec![atom(1, "C"), atom(2, "N"), atom(3, "C")],
+            vec![bond(1, 2, 1), bond(2, 3, 1)],
+        );
+        assert_eq!(amine.name, "dimethylamine");
+        assert_eq!(amine.formula, "C2H7N");
+
+        // Ethyl acetate: C-C(=O)-O-C-C
+        let ester = analyze_molecule(
+            vec![
+                atom(1, "C"),
+                atom(2, "C"),
+                atom(3, "O"),
+                atom(4, "O"),
+                atom(5, "C"),
+                atom(6, "C"),
+            ],
+            vec![
+                bond(1, 2, 1),
+                bond(2, 3, 2),
+                bond(2, 4, 1),
+                bond(4, 5, 1),
+                bond(5, 6, 1),
+            ],
+        );
+        assert_eq!(ester.name, "ethyl acetate");
+        assert_eq!(ester.formula, "C4H8O2");
+
+        // 4-aminopyridine preserves ring locant
+        let py4 = analyze_molecule(
+            vec![
+                atom(1, "N"),
+                atom(2, "C"),
+                atom(3, "C"),
+                atom(4, "C"),
+                atom(5, "C"),
+                atom(6, "C"),
+                atom(7, "N"),
+            ],
+            vec![
+                bond(1, 2, 2),
+                bond(2, 3, 1),
+                bond(3, 4, 2),
+                bond(4, 5, 1),
+                bond(5, 6, 2),
+                bond(6, 1, 1),
+                bond(4, 7, 1),
+            ],
+        );
+        assert_eq!(py4.name, "4-aminopyridine");
+
+        // [BH4-], [H3O+], and [Na+] valences & real atomic masses + electron mass offset
+        let bh4 = analyze_molecule(
+            vec![AtomInput {
+                id: 1,
+                element: "B".to_owned(),
+                charge: -1,
+                isotope: None,
+                x: 0.0,
+                y: 0.0,
+            }],
+            vec![],
+        );
+        assert_eq!(bh4.formula, "BH4");
+
+        let h3o = analyze_molecule(
+            vec![AtomInput {
+                id: 1,
+                element: "O".to_owned(),
+                charge: 1,
+                isotope: None,
+                x: 0.0,
+                y: 0.0,
+            }],
+            vec![],
+        );
+        assert_eq!(h3o.formula, "H3O");
+
+        let na = analyze_molecule(
+            vec![AtomInput {
+                id: 1,
+                element: "Na".to_owned(),
+                charge: 1,
+                isotope: None,
+                x: 0.0,
+                y: 0.0,
+            }],
+            vec![],
+        );
+        assert_eq!(na.formula, "Na");
+        assert!((na.molecular_weight - 22.9898).abs() < 1e-3);
+        assert!((na.exact_mass - (22.989_768 - 0.000_548_6)).abs() < 1e-4);
+
+        // Ring-closure `=` on non-aromatic double bond touching aromatic atom (1,2-benzoquinone-like or exocyclic double bond)
+        // Use o-benzoquinone-like fused aromatic + C=C closure: c1ccccc1 with exocyclic C=C closed to C1:
+        // Specifically: benzene c1ccccc1 fused with non-aromatic 5-ring where closure bond is C=C touching aromatic c.
+        let non_arom_closure = analyze_molecule(
+            vec![
+                atom(1, "C"),
+                atom(2, "C"),
+                atom(3, "C"),
+                atom(4, "C"),
+                atom(5, "C"),
+                atom(6, "C"),
+                atom(7, "C"),
+                atom(8, "O"),
+            ],
+            vec![
+                bond(1, 2, 2),
+                bond(2, 3, 1),
+                bond(3, 4, 2),
+                bond(4, 5, 1),
+                bond(5, 6, 2),
+                bond(6, 1, 1),
+                bond(1, 7, 1),
+                bond(7, 8, 1),
+                bond(8, 2, 1),
+            ],
+        );
+        assert!(
+            !non_arom_closure.smiles.is_empty(),
+            "sanity non_arom_closure"
+        );
+        // Non-aromatic C=C double bond touching aromatic c (e.g., 1,2-naphthoquinone-like exocyclic C=C ring closure)
+        let db_closure = analyze_molecule(
+            vec![
+                atom(1, "C"),
+                atom(2, "C"),
+                atom(3, "C"),
+                atom(4, "C"),
+                atom(5, "C"),
+                atom(6, "C"),
+                atom(7, "C"),
+                atom(8, "C"),
+            ],
+            vec![
+                bond(1, 2, 2),
+                bond(2, 3, 1),
+                bond(3, 4, 2),
+                bond(4, 5, 1),
+                bond(5, 6, 2),
+                bond(6, 1, 1),
+                bond(1, 7, 1),
+                bond(7, 8, 2),
+                bond(8, 2, 1),
+            ],
+        );
+        assert!(
+            db_closure.smiles.contains('='),
+            "non-aromatic double bond must retain '=' even if touching aromatic atoms: {}",
+            db_closure.smiles
+        );
+
+        // Isomeric SMILES export for L-alanine & (E)-2-butene roundtrips via snapdraw-core
+        let l_ala = snapdraw_core::parse_smiles("N[C@@H](C)C(=O)O").unwrap();
+        let l_atoms: Vec<AtomInput> = l_ala
+            .atoms
+            .iter()
+            .map(|a| AtomInput {
+                id: a.id.0 as u32,
+                element: a.element.clone(),
+                charge: a.charge,
+                isotope: a.isotope,
+                x: a.x,
+                y: a.y,
+            })
+            .collect();
+        let l_bonds: Vec<BondInput> = l_ala
+            .bonds
+            .iter()
+            .map(|b| BondInput {
+                a: b.a.0 as u32,
+                b: b.b.0 as u32,
+                order: b.order.as_u8(),
+                stereo: match b.stereo {
+                    snapdraw_core::BondStereo::Wedge => 1,
+                    snapdraw_core::BondStereo::Dash => 2,
+                    _ => 0,
+                },
+            })
+            .collect();
+        let l_res = analyze_molecule(l_atoms, l_bonds);
+        assert!(
+            l_res.smiles.contains('@'),
+            "L-alanine SMILES must be isomeric: {}",
+            l_res.smiles
+        );
+        let l_re = snapdraw_core::parse_smiles(&l_res.smiles).unwrap();
+        let l_st = snapdraw_core::perceive_stereochemistry(&l_re);
+        assert_eq!(l_st.len(), 1);
+        assert_eq!(l_st[0].label, "(S)");
+
+        let e_but = snapdraw_core::parse_smiles("C/C=C/C").unwrap();
+        let e_res = analyze_molecule(
+            e_but
+                .atoms
+                .iter()
+                .map(|a| AtomInput {
+                    id: a.id.0 as u32,
+                    element: a.element.clone(),
+                    charge: a.charge,
+                    isotope: a.isotope,
+                    x: a.x,
+                    y: a.y,
+                })
+                .collect(),
+            e_but
+                .bonds
+                .iter()
+                .map(|b| BondInput {
+                    a: b.a.0 as u32,
+                    b: b.b.0 as u32,
+                    order: b.order.as_u8(),
+                    stereo: 0,
+                })
+                .collect(),
+        );
+        assert!(
+            e_res.smiles.contains('/') || e_res.smiles.contains('\\'),
+            "(E)-2-butene must emit directional slash: {}",
+            e_res.smiles
+        );
+        let e_re = snapdraw_core::parse_smiles(&e_res.smiles).unwrap();
+        let e_st = snapdraw_core::perceive_stereochemistry(&e_re);
+        assert_eq!(e_st.len(), 1);
+        assert_eq!(e_st[0].label, "(E)");
     }
 }

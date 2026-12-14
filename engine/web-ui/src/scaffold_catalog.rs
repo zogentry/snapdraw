@@ -869,7 +869,7 @@ pub const SCAFFOLDS: &[ScaffoldEntry] = &[
     },
     ScaffoldEntry {
         name: "calix[4]arene core",
-        smarts: "c1cc(Cc2cc(Cc3cc(Cc4cc(Cc1)cc(O)c4)cc(O)c3)cc(O)c2)cc(O)c1",
+        smarts: "c15c(O)c(Cc2c(O)c(Cc3c(O)c(Cc4c(O)c(Cc5)ccc4)ccc3)ccc2)ccc1",
         priority: 78,
         ring_count: 1,
         category: "seven-plus-membered",

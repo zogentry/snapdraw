@@ -996,8 +996,9 @@ fn wire_copy_menu(
             let cb = Rc::clone(on_export);
             listeners.push(Listener::attach(btn.as_ref(), "click", move |e: Event| {
                 e.stop_propagation();
-                cb(None, fmt_id, act);
-                flash_checkmark(&win_c, &chk_c);
+                if cb(None, fmt_id, act) {
+                    flash_checkmark(&win_c, &chk_c);
+                }
                 Ok(())
             })?);
         }

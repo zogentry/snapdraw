@@ -1,6 +1,6 @@
 use super::common::{
     assign_molecule_ids, build_bond_edges, count_distinct_molecules, kekulize_aromatic_bonds,
-    normalize_atom_symbol, IMPORT_CENTER_X, IMPORT_CENTER_Y,
+    normalize_atom_symbol_with_iso, IMPORT_CENTER_X, IMPORT_CENTER_Y,
 };
 use crate::elements::{element_by_atomic_number, element_by_symbol};
 use crate::layout::{normalize_scene_scale, CANONICAL_BOND_LENGTH};
@@ -112,6 +112,14 @@ fn parse_pair_f64(raw: &str) -> Option<(f64, f64)> {
     (x.is_finite() && y.is_finite()).then_some((x, y))
 }
 
+struct NodeFrame {
+    atom_idx: usize,
+    is_nickname: bool,
+    nested_atoms: Vec<RawAtom>,
+    nested_bonds: Vec<RawBond>,
+    nested_has_ext_conn: bool,
+}
+
 #[derive(Default)]
 struct CdxmlParseState {
     raw_atoms: Vec<RawAtom>,
@@ -120,43 +128,15 @@ struct CdxmlParseState {
     raw_rects: Vec<(f64, f64, f64, f64, bool)>,
     raw_texts: Vec<(f64, f64, String)>,
     cdxml_bond_length: Option<f64>,
-    node_stack: Vec<usize>,
+    node_stack: Vec<NodeFrame>,
     text_stack: Vec<OpenText>,
     in_s_tag: bool,
     tag_stack: Vec<String>,
+    skip_fragment_depth: usize,
 }
 
 impl CdxmlParseState {
-    fn handle_close_tag(&mut self, name: &str) {
-        if name == "s" {
-            self.in_s_tag = false;
-        } else if name == "t" {
-            if let Some(done_t) = self.text_stack.pop() {
-                let clean = done_t.text.trim().to_owned();
-                if !clean.is_empty() {
-                    if let Some(a_idx) = done_t.attached_to_atom {
-                        if self.raw_atoms[a_idx].label.is_none() {
-                            let (elem, lbl) = normalize_atom_symbol(&clean);
-                            self.raw_atoms[a_idx].element = elem;
-                            self.raw_atoms[a_idx].label = lbl.or_else(|| {
-                                // Preserve element symbol if multi-atom group wasn't explicit
-                                (clean != self.raw_atoms[a_idx].element).then_some(clean)
-                            });
-                        }
-                    } else {
-                        self.raw_texts.push((done_t.x, done_t.y, clean));
-                    }
-                }
-            }
-        } else if name == "n" && self.tag_stack.last().map(String::as_str) == Some("n") {
-            self.node_stack.pop();
-        }
-        if let Some(pos) = self.tag_stack.iter().rposition(|t| t == name) {
-            self.tag_stack.truncate(pos);
-        }
-    }
-
-    fn push_node_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
+    fn parse_raw_atom(attrs: &HashMap<String, String>) -> RawAtom {
         let xml_id = attrs.get("id").cloned().unwrap_or_default();
         let (x, y) = attrs
             .get("p")
@@ -169,11 +149,11 @@ impl CdxmlParseState {
         let default_sym = element_by_atomic_number(elem_num)
             .map_or("C", |e| e.symbol)
             .to_owned();
-        let (elem, label) = if let Some(lbl) = attrs.get("Label") {
-            let (e, custom) = normalize_atom_symbol(lbl);
-            (e, custom.or_else(|| Some(lbl.clone())))
+        let (elem, label, lbl_iso) = if let Some(lbl) = attrs.get("Label") {
+            let (e, custom, iso) = normalize_atom_symbol_with_iso(lbl, true);
+            (e, custom.or_else(|| Some(lbl.clone())), iso)
         } else {
-            (default_sym, None)
+            (default_sym, None, None)
         };
         let charge: i32 = attrs
             .get("Charge")
@@ -182,9 +162,9 @@ impl CdxmlParseState {
         let isotope: Option<u32> = attrs
             .get("Isotope")
             .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v > 0);
-        let idx = self.raw_atoms.len();
-        self.raw_atoms.push(RawAtom {
+            .filter(|&v| v > 0)
+            .or(lbl_iso);
+        RawAtom {
             xml_id,
             x,
             y,
@@ -192,49 +172,118 @@ impl CdxmlParseState {
             label,
             charge,
             isotope,
+        }
+    }
+
+    fn parse_raw_bond(attrs: &HashMap<String, String>) -> Option<RawBond> {
+        let b_xml = attrs.get("B").cloned().unwrap_or_default();
+        let e_xml = attrs.get("E").cloned().unwrap_or_default();
+        if b_xml.is_empty() || e_xml.is_empty() {
+            return None;
+        }
+        let order_raw = attrs.get("Order").map(String::as_str).unwrap_or("1");
+        let (order, is_arom) = match order_raw {
+            "2" => (BondOrder::Double, false),
+            "3" => (BondOrder::Triple, false),
+            "1.5" => (BondOrder::Single, true),
+            _ => (BondOrder::Single, false),
+        };
+        let disp = attrs.get("Display").map(String::as_str).unwrap_or("");
+        let (stereo, swap_dir) = match disp {
+            "WedgeBegin" | "Bold" => (BondStereo::Wedge, false),
+            "WedgeEnd" => (BondStereo::Wedge, true),
+            "WedgedHashBegin" | "HashBegin" | "Hash" => (BondStereo::Dash, false),
+            "WedgedHashEnd" | "HashEnd" => (BondStereo::Dash, true),
+            "Wavy" if order == BondOrder::Double => (BondStereo::DoubleEither, false),
+            "Wavy" => (BondStereo::Racemic, false),
+            _ => (BondStereo::None, false),
+        };
+        let double_orient = attrs.get("DoublePosition").and_then(|v| match v.as_str() {
+            "Left" => Some(DoubleOrient::Left),
+            "Right" => Some(DoubleOrient::Right),
+            "Center" => Some(DoubleOrient::Center),
+            _ => None,
         });
+        Some(RawBond {
+            b_xml,
+            e_xml,
+            order,
+            is_arom,
+            stereo,
+            swap_dir,
+            double_orient,
+        })
+    }
+
+    fn handle_close_tag(&mut self, name: &str) {
+        let name_lower = name.to_ascii_lowercase();
+        if self.skip_fragment_depth > 0 {
+            if name_lower == "fragment" {
+                self.skip_fragment_depth -= 1;
+            }
+            return;
+        }
+        if name_lower == "s" {
+            self.in_s_tag = false;
+        } else if name_lower == "t" {
+            if let Some(done_t) = self.text_stack.pop() {
+                let clean = done_t.text.trim().to_owned();
+                if !clean.is_empty() {
+                    if let Some(a_idx) = done_t.attached_to_atom {
+                        if self.raw_atoms[a_idx].label.is_none() {
+                            let (elem, lbl, iso) = normalize_atom_symbol_with_iso(&clean, true);
+                            self.raw_atoms[a_idx].element = elem;
+                            self.raw_atoms[a_idx].label = lbl.or_else(|| {
+                                // Preserve element symbol if multi-atom group wasn't explicit
+                                (clean != self.raw_atoms[a_idx].element).then_some(clean)
+                            });
+                            if let Some(m) = iso {
+                                self.raw_atoms[a_idx].isotope.get_or_insert(m);
+                            }
+                        }
+                    } else {
+                        self.raw_texts.push((done_t.x, done_t.y, clean));
+                    }
+                }
+            }
+        } else if name_lower == "n" && self.tag_stack.last().map(String::as_str) == Some("n") {
+            if let Some(frame) = self.node_stack.pop() {
+                let is_superatom = self.raw_atoms[frame.atom_idx].label.is_some()
+                    || frame.is_nickname
+                    || frame.nested_has_ext_conn;
+                if !is_superatom {
+                    self.raw_atoms.extend(frame.nested_atoms);
+                    self.raw_bonds.extend(frame.nested_bonds);
+                }
+            }
+        }
+        if let Some(pos) = self.tag_stack.iter().rposition(|t| t == &name_lower) {
+            self.tag_stack.truncate(pos);
+        }
+    }
+
+    fn push_node_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
+        let is_nickname = attrs
+            .get("NodeType")
+            .is_some_and(|v| v.eq_ignore_ascii_case("Nickname"));
+        let raw_atom = Self::parse_raw_atom(attrs);
+        let idx = self.raw_atoms.len();
+        self.raw_atoms.push(raw_atom);
         if !self_closing {
-            self.node_stack.push(idx);
+            self.node_stack.push(NodeFrame {
+                atom_idx: idx,
+                is_nickname,
+                nested_atoms: Vec::new(),
+                nested_bonds: Vec::new(),
+                nested_has_ext_conn: false,
+            });
             self.tag_stack.push("n".to_owned());
         }
     }
 
     fn push_bond_tag(&mut self, attrs: &HashMap<String, String>, self_closing: bool) {
-        let b_xml = attrs.get("B").cloned().unwrap_or_default();
-        let e_xml = attrs.get("E").cloned().unwrap_or_default();
-        if !b_xml.is_empty() && !e_xml.is_empty() {
-            let order_raw = attrs.get("Order").map(String::as_str).unwrap_or("1");
-            let (order, is_arom) = match order_raw {
-                "2" => (BondOrder::Double, false),
-                "3" => (BondOrder::Triple, false),
-                "1.5" => (BondOrder::Single, true),
-                _ => (BondOrder::Single, false),
-            };
-            let disp = attrs.get("Display").map(String::as_str).unwrap_or("");
-            let (stereo, swap_dir) = match disp {
-                "WedgeBegin" | "Bold" => (BondStereo::Wedge, false),
-                "WedgeEnd" => (BondStereo::Wedge, true),
-                "WedgedHashBegin" | "HashBegin" | "Hash" => (BondStereo::Dash, false),
-                "WedgedHashEnd" | "HashEnd" => (BondStereo::Dash, true),
-                "Wavy" if order == BondOrder::Double => (BondStereo::DoubleEither, false),
-                "Wavy" => (BondStereo::Racemic, false),
-                _ => (BondStereo::None, false),
-            };
-            let double_orient = attrs.get("DoublePosition").and_then(|v| match v.as_str() {
-                "Left" => Some(DoubleOrient::Left),
-                "Right" => Some(DoubleOrient::Right),
-                "Center" => Some(DoubleOrient::Center),
-                _ => None,
-            });
-            self.raw_bonds.push(RawBond {
-                b_xml,
-                e_xml,
-                order,
-                is_arom,
-                stereo,
-                swap_dir,
-                double_orient,
-            });
+        if let Some(bond) = Self::parse_raw_bond(attrs) {
+            self.raw_bonds.push(bond);
         }
         if !self_closing {
             self.tag_stack.push("b".to_owned());
@@ -315,10 +364,38 @@ impl CdxmlParseState {
             Some(sp) => (&tag_body[..sp], &tag_body[sp..]),
             None => (tag_body, ""),
         };
+        let tag_lower = tag_name.to_ascii_lowercase();
         let attrs = parse_xml_attrs(attr_str);
+        if self.skip_fragment_depth > 0 {
+            if tag_lower == "fragment" && !self_closing {
+                self.skip_fragment_depth += 1;
+            } else if let Some(frame) = self.node_stack.last_mut() {
+                if tag_lower == "n" {
+                    if attrs
+                        .get("NodeType")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("ExternalConnectionPoint"))
+                    {
+                        frame.nested_has_ext_conn = true;
+                    } else {
+                        frame.nested_atoms.push(Self::parse_raw_atom(&attrs));
+                    }
+                } else if tag_lower == "b" {
+                    if let Some(b) = Self::parse_raw_bond(&attrs) {
+                        frame.nested_bonds.push(b);
+                    }
+                }
+            }
+            return;
+        }
+        if tag_lower == "fragment" && !self.node_stack.is_empty() {
+            if !self_closing {
+                self.skip_fragment_depth += 1;
+            }
+            return;
+        }
 
-        match tag_name {
-            "CDXML" | "cdxml" => {
+        match tag_lower.as_str() {
+            "cdxml" => {
                 if let Some(bl) = attrs
                     .get("BondLength")
                     .and_then(|v| v.parse::<f64>().ok())
@@ -327,7 +404,7 @@ impl CdxmlParseState {
                     self.cdxml_bond_length = Some(bl);
                 }
                 if !self_closing {
-                    self.tag_stack.push(tag_name.to_owned());
+                    self.tag_stack.push(tag_lower);
                 }
             }
             "n" => self.push_node_tag(&attrs, self_closing),
@@ -341,7 +418,7 @@ impl CdxmlParseState {
                     x,
                     y,
                     text: String::new(),
-                    attached_to_atom: self.node_stack.last().copied(),
+                    attached_to_atom: self.node_stack.last().map(|f| f.atom_idx),
                 });
                 self.tag_stack.push("t".to_owned());
             }
@@ -351,7 +428,7 @@ impl CdxmlParseState {
             }
             "arrow" => self.push_arrow_tag(&attrs, self_closing),
             "graphic" => self.push_graphic_tag(&attrs, self_closing),
-            _ if !self_closing => self.tag_stack.push(tag_name.to_owned()),
+            _ if !self_closing => self.tag_stack.push(tag_lower),
             _ => {}
         }
     }
@@ -362,7 +439,7 @@ fn parse_cdxml_stream(input: &str) -> CdxmlParseState {
     let mut rest = input;
     while let Some(lt) = rest.find('<') {
         let text_before = &rest[..lt];
-        if state.in_s_tag {
+        if state.skip_fragment_depth == 0 && state.in_s_tag {
             if let Some(top_t) = state.text_stack.last_mut() {
                 top_t.text.push_str(&xml_unescape(text_before));
             }
@@ -565,7 +642,7 @@ fn scale_cdxml_overlays(
 
 /// Decode a CambridgeSoft `.cdxml` document into a scaled [`SceneSnapshot`].
 pub fn parse_cdxml(input: &str) -> Result<SceneSnapshot, CoreError> {
-    if !input.contains("<CDXML") && !input.contains("<cdxml") {
+    if !input.to_ascii_lowercase().contains("<cdxml") {
         return Err(CoreError::InvalidInput(
             "Input is not a valid CDXML document.".to_owned(),
         ));

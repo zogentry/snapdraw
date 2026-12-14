@@ -598,6 +598,15 @@ impl SnapChemDrawer {
         Ok(())
     }
 
+    pub fn apply_atom_element(&self, atom_id: AtomId, element: &str) -> Result<(), DrawerError> {
+        self.inner
+            .session
+            .borrow_mut()
+            .apply_atom_element(atom_id, element)?;
+        self.flush_sync_and_notify(true);
+        Ok(())
+    }
+
     pub fn increment_atom_charge(&self, atom_id: AtomId, delta: i32) -> Result<i32, DrawerError> {
         let charge = self
             .inner
@@ -1393,23 +1402,28 @@ impl SnapChemDrawer {
                 let _ = d_imp.import_v3(raw);
             }),
             on_export: Rc::new(move |mol_id, fmt, act| {
-                if let Some(dom) = d_exp.inner.dom.borrow().as_ref() {
+                let exported = if let Some(dom) = d_exp.inner.dom.borrow().as_ref() {
                     let mut sess = d_exp.inner.session.borrow_mut();
-                    dom.handle_export(&mut sess, mol_id, fmt, act);
+                    dom.handle_export(&mut sess, mol_id, fmt, act)
+                } else {
+                    false
+                };
+                if exported {
+                    if let Some(win) = web_sys::window() {
+                        let d_clear_fb = d_exp.clone();
+                        let cb = wasm_bindgen::closure::Closure::once(move || {
+                            if let Some(dom) = d_clear_fb.inner.dom.borrow().as_ref() {
+                                dom.set_export_feedback(None, None);
+                            }
+                        });
+                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            cb.as_ref().unchecked_ref(),
+                            1200,
+                        );
+                        cb.forget();
+                    }
                 }
-                if let Some(win) = web_sys::window() {
-                    let d_clear_fb = d_exp.clone();
-                    let cb = wasm_bindgen::closure::Closure::once(move || {
-                        if let Some(dom) = d_clear_fb.inner.dom.borrow().as_ref() {
-                            dom.set_export_feedback(None, None);
-                        }
-                    });
-                    let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                        cb.as_ref().unchecked_ref(),
-                        1200,
-                    );
-                    cb.forget();
-                }
+                exported
             }),
             on_undo: Rc::new(move || {
                 d_undo.undo();
@@ -1708,7 +1722,7 @@ impl SnapChemDrawer {
             }),
             on_element_select: Rc::new(move |sym, atom_opt| {
                 if let Some(aid) = atom_opt {
-                    let _ = d_esel.apply_atom_label(aid, sym);
+                    let _ = d_esel.apply_atom_element(aid, sym);
                 } else {
                     let _ = d_esel.set_tool(&format!("atom-{sym}"));
                 }
@@ -1742,7 +1756,7 @@ impl SnapChemDrawer {
                     }
                     d_actx.flush_sync_and_notify(false);
                 } else if let Some(el) = act.strip_prefix("el:") {
-                    let _ = d_actx.apply_atom_label(aid, el);
+                    let _ = d_actx.apply_atom_element(aid, el);
                 }
             }),
             on_label_commit: Rc::new(move |aid, lbl| {

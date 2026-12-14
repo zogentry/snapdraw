@@ -1,4 +1,4 @@
-use crate::abbreviations::derive_element_from_label;
+use crate::abbreviations::{derive_element_from_label, normalize_atom_label_meta};
 use crate::elements::element_by_symbol;
 use crate::model::{AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, MoleculeId};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -53,19 +53,39 @@ pub(super) fn count_distinct_molecules(atoms: &[AtomNode]) -> u64 {
     seq.max(1)
 }
 
-pub(super) fn normalize_atom_symbol(raw: &str) -> (String, Option<String>) {
+pub(super) fn normalize_atom_symbol_with_iso(
+    raw: &str,
+    prefer_abbr: bool,
+) -> (String, Option<String>, Option<u32>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "*" {
         return (
             "C".to_owned(),
             (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            None,
         );
     }
+    if trimmed == "D" {
+        return ("H".to_owned(), Some("D".to_owned()), Some(2));
+    }
+    if trimmed == "T" {
+        return ("H".to_owned(), Some("T".to_owned()), Some(3));
+    }
+    if prefer_abbr {
+        let (el, lbl, iso) = normalize_atom_label_meta(trimmed);
+        return (el.to_owned(), lbl, iso);
+    }
     if let Some(el) = element_by_symbol(trimmed) {
-        return (el.symbol.to_owned(), None);
+        return (el.symbol.to_owned(), None, None);
     }
     let derived = derive_element_from_label(trimmed);
-    (derived.to_owned(), Some(trimmed.to_owned()))
+    (derived.to_owned(), Some(trimmed.to_owned()), None)
+}
+
+#[allow(dead_code)]
+pub(super) fn normalize_atom_symbol(raw: &str) -> (String, Option<String>) {
+    let (el, lbl, _) = normalize_atom_symbol_with_iso(raw, false);
+    (el, lbl)
 }
 
 pub(super) fn build_bond_edges(
@@ -225,7 +245,7 @@ fn kekulize_dfs(ctx: &mut BacktrackCtx<'_>, pos: usize) {
     kekulize_dfs(ctx, next_pos + 1);
 }
 
-pub(super) fn kekulize_aromatic_bonds(
+pub(crate) fn kekulize_aromatic_bonds(
     atom_elements: &[&str],
     atom_charges: &[i32],
     atom_aromatic: &[bool],

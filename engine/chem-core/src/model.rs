@@ -1,6 +1,8 @@
 //! Strongly typed scene model and exact SnapDraw v3 (`"3.0.0"`) JSON codec.
 
-use crate::abbreviations::{derive_element_from_label, expand_label_composition};
+use crate::abbreviations::{
+    abbreviation_by_symbol, derive_element_from_label, expand_label_composition,
+};
 use crate::elements::is_element_symbol;
 use crate::ghs::{derive_ghs_pictograms, derive_signal_word, GhsSafetyData};
 use serde::{Deserialize, Serialize};
@@ -766,7 +768,8 @@ pub fn scene_to_v3_json(scene: &SceneSnapshot) -> Result<String, CoreError> {
                 let atom = &scene.atoms[idx];
                 let (label, label_type, element) = match &atom.label {
                     Some(lbl) => {
-                        let lt = if is_element_symbol(lbl) {
+                        let lt = if abbreviation_by_symbol(lbl).is_none() && is_element_symbol(lbl)
+                        {
                             0
                         } else if expand_label_composition(lbl, 1, atom.charge).is_some() {
                             1

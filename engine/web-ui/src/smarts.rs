@@ -75,21 +75,7 @@ pub struct SmartsQuery {
 }
 
 pub fn element_atomic_num(sym: &str) -> Option<u8> {
-    match sym {
-        "H" => Some(1),
-        "B" => Some(5),
-        "C" => Some(6),
-        "N" => Some(7),
-        "O" => Some(8),
-        "F" => Some(9),
-        "Si" => Some(14),
-        "P" => Some(15),
-        "S" => Some(16),
-        "Cl" => Some(17),
-        "Br" => Some(35),
-        "I" => Some(53),
-        _ => None,
-    }
+    snapdraw_core::elements::element_by_symbol(sym).map(|e| e.atomic_number)
 }
 
 impl SmartsQuery {
@@ -718,10 +704,10 @@ mod tests {
                 )
             });
         }
-        // Only the known upstream typo in 'calix[4]arene core' (odd number of '1' closures) may fail.
-        assert!(
-            parsed_scaffolds >= SCAFFOLDS.len() - 1,
-            "too many unparsed scaffolds: {malformed:?}"
+        assert_eq!(
+            parsed_scaffolds,
+            SCAFFOLDS.len(),
+            "unparsed scaffolds: {malformed:?}"
         );
     }
 }
