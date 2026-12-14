@@ -420,13 +420,19 @@ impl DrawerSession {
             self.selected_atom_ids.insert(id);
         }
         for tid in enclosed_texts {
-            self.selected_text_ids.insert(tid);
+            if !self.hidden_molecules.contains(&tid) {
+                self.selected_text_ids.insert(tid);
+            }
         }
         for aid in enclosed_arrows {
-            self.selected_arrow_ids.insert(aid);
+            if !self.hidden_molecules.contains(&aid) {
+                self.selected_arrow_ids.insert(aid);
+            }
         }
         for rid in enclosed_rects {
-            self.selected_rect_ids.insert(rid);
+            if !self.hidden_molecules.contains(&rid) {
+                self.selected_rect_ids.insert(rid);
+            }
         }
         self.selection_version = self.selection_version.wrapping_add(1);
     }
@@ -990,9 +996,18 @@ impl DrawerSession {
     ) {
         if self.active_tool == "eraser" {
             let vis_atoms = self.filter_visible_atoms(enclosed_atoms);
-            let text_set: HashSet<String> = enclosed_texts.into_iter().collect();
-            let arrow_set: HashSet<String> = enclosed_arrows.into_iter().collect();
-            let rect_set: HashSet<String> = enclosed_rects.into_iter().collect();
+            let text_set: HashSet<String> = enclosed_texts
+                .into_iter()
+                .filter(|id| !self.hidden_molecules.contains(id))
+                .collect();
+            let arrow_set: HashSet<String> = enclosed_arrows
+                .into_iter()
+                .filter(|id| !self.hidden_molecules.contains(id))
+                .collect();
+            let rect_set: HashSet<String> = enclosed_rects
+                .into_iter()
+                .filter(|id| !self.hidden_molecules.contains(id))
+                .collect();
             if !self.delete_ids_atomic(&vis_atoms, &text_set, &arrow_set, &rect_set) {
                 self.clear_selection();
             }

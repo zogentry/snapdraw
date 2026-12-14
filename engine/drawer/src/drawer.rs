@@ -1773,6 +1773,9 @@ impl SnapChemDrawer {
                 let changed = {
                     let mut sess = d_phov.inner.session.borrow_mut();
                     let (next_mol, next_text, next_arrow, next_rect) = match id {
+                        Some(s) if sess.hidden_molecules.contains(s.as_str()) => {
+                            (None, None, None, None)
+                        }
                         Some(s) if sess.scene.texts.iter().any(|t| t.id == s) => {
                             (None, Some(s), None, None)
                         }
@@ -1804,12 +1807,7 @@ impl SnapChemDrawer {
                 }
             }),
             on_project_toggle_vis: Rc::new(move |id| {
-                {
-                    let mut sess = d_pvis.inner.session.borrow_mut();
-                    if !sess.hidden_molecules.remove(id) {
-                        sess.hidden_molecules.insert(id.to_owned());
-                    }
-                }
+                d_pvis.inner.session.borrow_mut().toggle_item_visibility(id);
                 d_pvis.flush_sync_and_notify(true);
             }),
             on_project_delete: Rc::new(move |id| {

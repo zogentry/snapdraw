@@ -143,6 +143,9 @@ impl DrawerSession {
         let mut match_entries: Vec<Value> = Vec::new();
 
         for frag in summaries {
+            if self.hidden_molecules.contains(frag.id.as_str()) {
+                continue;
+            }
             if prepared.matches_fragment(&frag, &by_id, &self.scene.bonds) {
                 let ids_u64: Vec<u64> = frag.atom_ids.iter().map(|id| id.0).collect();
                 matched_mols.push(frag.id.0.clone());

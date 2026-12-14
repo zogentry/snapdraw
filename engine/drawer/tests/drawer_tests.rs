@@ -6959,3 +6959,241 @@ fn clean_2d_honors_style_bond_length_setting() {
         "Clean 2D must normalize bond length to style.bond_length_px=36, got {len}"
     );
 }
+
+#[test]
+fn hidden_items_cannot_be_canvas_selected_and_sidebar_click_unhides_and_selects() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 6, "x": 180.0, "y": 220.0 }));
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 2, "x": 380.0, "y": 220.0, "angleDeg": 0.0 }),
+    );
+    sess.execute_drawer_command("arrow.insertDefault", &json!({ "x": 280.0, "y": 220.0 }));
+    sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "THF", "x": 265.0, "y": 175.0 }),
+    );
+    sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 140.0, "y": 150.0, "width": 95.0, "height": 140.0 }),
+    );
+
+    let ring_mol_id = sess.scene.atoms[0].molecule_id.0.clone();
+    let chain_mol_id = sess.scene.atoms[6].molecule_id.0.clone();
+    let ring_a0 = sess.scene.atoms[0].pos();
+    let arrow_id = sess.scene.arrows[0].id.clone();
+    let text_id = sess.scene.texts[0].id.clone();
+    let rect_id = sess.scene.rects[0].id.clone();
+
+    // 1. Hiding already-selected items immediately deselects them
+    sess.select_all();
+    assert_eq!(sess.selected_atom_ids.len(), 9);
+    assert_eq!(sess.selected_arrow_ids.len(), 1);
+    assert_eq!(sess.selected_text_ids.len(), 1);
+    assert_eq!(sess.selected_rect_ids.len(), 1);
+
+    assert!(!sess.toggle_item_visibility(&ring_mol_id));
+    assert!(!sess.toggle_item_visibility(&arrow_id));
+    assert!(!sess.toggle_item_visibility(&text_id));
+    assert!(!sess.toggle_item_visibility(&rect_id));
+
+    assert_eq!(
+        sess.selected_atom_ids.len(),
+        3,
+        "hiding benzene must deselect its 6 atoms while keeping visible propane selected"
+    );
+    assert!(sess.selected_arrow_ids.is_empty());
+    assert!(sess.selected_text_ids.is_empty());
+    assert!(sess.selected_rect_ids.is_empty());
+
+    // 2. Box marquee drag across the ENTIRE canvas must skip hidden molecule, arrow, text, and rect
+    sess.set_tool("select").unwrap();
+    sess.handle_pointer(PointerKind::Down, 80.0, 100.0, 80.0, 100.0, 0, false, false);
+    sess.handle_pointer(
+        PointerKind::Move,
+        500.0,
+        350.0,
+        500.0,
+        350.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(
+        sess.atoms_inside_drag_selection().len(),
+        3,
+        "marquee preview must exclude hidden atoms"
+    );
+    assert!(sess.arrows_inside_drag_selection().is_empty());
+    assert!(sess.texts_inside_drag_selection().is_empty());
+    assert!(sess.rects_inside_drag_selection().is_empty());
+    sess.handle_pointer(PointerKind::Up, 500.0, 350.0, 500.0, 350.0, 0, false, false);
+    assert_eq!(sess.selected_atom_ids.len(), 3);
+    assert!(sess.selected_atom_ids.iter().all(|id| {
+        sess.scene
+            .atoms
+            .iter()
+            .find(|a| a.id == *id)
+            .is_some_and(|a| a.molecule_id.0 == chain_mol_id)
+    }));
+    assert!(sess.selected_arrow_ids.is_empty());
+    assert!(sess.selected_text_ids.is_empty());
+    assert!(sess.selected_rect_ids.is_empty());
+
+    // 3. Lasso drag over hidden benzene coordinates must NOT select hidden atoms
+    sess.set_tool("lasso").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        110.0,
+        140.0,
+        110.0,
+        140.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        260.0,
+        140.0,
+        260.0,
+        140.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        260.0,
+        310.0,
+        260.0,
+        310.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        110.0,
+        310.0,
+        110.0,
+        310.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 110.0, 140.0, 110.0, 140.0, 0, false, false);
+    assert!(
+        sess.selected_atom_ids.is_empty(),
+        "lasso over hidden benzene must select nothing"
+    );
+
+    // 4. Plain click & double-click over hidden benzene atom must NOT select it
+    sess.set_tool("select").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        ring_a0.x,
+        ring_a0.y,
+        ring_a0.x,
+        ring_a0.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        ring_a0.x,
+        ring_a0.y,
+        ring_a0.x,
+        ring_a0.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.selected_atom_ids.is_empty());
+    assert!(!sess.handle_double_click(ring_a0.x, ring_a0.y));
+    assert!(sess.selected_atom_ids.is_empty());
+
+    // 5. Ctrl+A (select_all) must select ONLY visible items
+    sess.select_all();
+    assert_eq!(sess.selected_atom_ids.len(), 3);
+    assert!(sess.selected_arrow_ids.is_empty());
+    assert!(sess.selected_text_ids.is_empty());
+    assert!(sess.selected_rect_ids.is_empty());
+
+    // 6. Hover-delete and Eraser marquee over hidden benzene must NOT delete hidden items
+    sess.clear_selection();
+    sess.handle_pointer(
+        PointerKind::Move,
+        ring_a0.x,
+        ring_a0.y,
+        ring_a0.x,
+        ring_a0.y,
+        0,
+        false,
+        false,
+    );
+    assert!(!sess.delete_hovered_target());
+    assert_eq!(sess.scene.atoms.len(), 9);
+
+    sess.set_tool("eraser").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        110.0,
+        140.0,
+        110.0,
+        140.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        260.0,
+        310.0,
+        260.0,
+        310.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 260.0, 310.0, 260.0, 310.0, 0, false, false);
+    assert_eq!(
+        sess.scene.atoms.len(),
+        9,
+        "eraser marquee over hidden benzene must not delete hidden atoms"
+    );
+    assert_eq!(sess.scene.rects.len(), 1);
+
+    // 7. Substructure search skips hidden benzene
+    let search = sess.search_substructure("c1ccccc1");
+    assert_eq!(search["matchCount"].as_u64(), Some(0));
+    assert!(sess.selected_atom_ids.is_empty());
+
+    // 8. Clicking the hidden row in the project table unhides AND selects it simultaneously
+    sess.select_sidebar_item(&ring_mol_id, false, false);
+    assert!(
+        !sess.hidden_molecules.contains(&ring_mol_id),
+        "clicking hidden molecule row must unhide it"
+    );
+    assert_eq!(
+        sess.selected_atom_ids.len(),
+        6,
+        "clicking hidden molecule row must select its 6 atoms immediately"
+    );
+
+    // Ctrl+click on hidden arrow row unhides AND adds it to selection
+    sess.select_sidebar_item(&arrow_id, false, true);
+    assert!(!sess.hidden_molecules.contains(&arrow_id));
+    assert!(sess.selected_arrow_ids.contains(&arrow_id));
+    assert_eq!(sess.selected_atom_ids.len(), 6);
+
+    // Plain click on hidden text & rect rows unhides + selects each
+    sess.select_sidebar_item(&text_id, false, false);
+    assert!(!sess.hidden_molecules.contains(&text_id));
+    assert!(sess.selected_text_ids.contains(&text_id));
+
+    sess.select_sidebar_item(&rect_id, false, false);
+    assert!(!sess.hidden_molecules.contains(&rect_id));
+    assert!(sess.selected_rect_ids.contains(&rect_id));
+}

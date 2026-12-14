@@ -12,9 +12,9 @@ use snapdraw_core::model::{
     Point, SceneSnapshot, TextNode, VisualRectNode,
 };
 use snapdraw_core::scene::{
-    delete_atoms, delete_bond, delete_molecule, duplicate_atoms, flip_atoms, hit_atom, hit_bond,
-    nudge_atoms, optimal_extension_angle, regular_polygon_blank, resolve_transform_plan,
-    rotate_atoms, FlipAxis, HoverPlan, TransformPlan,
+    delete_atoms, delete_bond, delete_molecule, duplicate_atoms, flip_atoms, nudge_atoms,
+    optimal_extension_angle, regular_polygon_blank, resolve_transform_plan, rotate_atoms, FlipAxis,
+    HoverPlan, TransformPlan,
 };
 use snapdraw_core::stereo::{perceive_stereochemistry, StereoAnnotation};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
@@ -79,10 +79,34 @@ impl DrawerSession {
     }
 
     pub fn select_all(&mut self) {
-        self.selected_atom_ids = self.scene.atoms.iter().map(|a| a.id).collect();
-        self.selected_text_ids = self.scene.texts.iter().map(|t| t.id.clone()).collect();
-        self.selected_arrow_ids = self.scene.arrows.iter().map(|a| a.id.clone()).collect();
-        self.selected_rect_ids = self.scene.rects.iter().map(|r| r.id.clone()).collect();
+        self.selected_atom_ids = self
+            .scene
+            .atoms
+            .iter()
+            .filter(|a| !self.hidden_molecules.contains(a.molecule_id.as_str()))
+            .map(|a| a.id)
+            .collect();
+        self.selected_text_ids = self
+            .scene
+            .texts
+            .iter()
+            .filter(|t| !self.hidden_molecules.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        self.selected_arrow_ids = self
+            .scene
+            .arrows
+            .iter()
+            .filter(|a| !self.hidden_molecules.contains(&a.id))
+            .map(|a| a.id.clone())
+            .collect();
+        self.selected_rect_ids = self
+            .scene
+            .rects
+            .iter()
+            .filter(|r| !self.hidden_molecules.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
         self.selection_version = self.selection_version.wrapping_add(1);
     }
 
@@ -98,6 +122,7 @@ impl DrawerSession {
         self.selected_text_ids.clear();
         self.selected_arrow_ids.clear();
         self.selected_rect_ids.clear();
+        self.hidden_molecules.clear();
         self.sidebar_select_anchor = None;
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
@@ -178,10 +203,14 @@ impl DrawerSession {
         let hovered_atom = self
             .hover
             .target_atom_id
-            .filter(|aid| self.scene.atoms.iter().any(|a| a.id == *aid))
+            .filter(|aid| {
+                self.scene.atoms.iter().any(|a| {
+                    a.id == *aid && !self.hidden_molecules.contains(a.molecule_id.as_str())
+                })
+            })
             .or_else(|| {
                 self.last_pointer_world
-                    .and_then(|p| hit_atom(&self.scene, p.x, p.y).map(|a| a.id))
+                    .and_then(|p| self.hit_visible_atom_id(p.x, p.y))
             });
         if let Some(aid) = hovered_atom {
             self.commit_mutation(|draft| delete_atoms(draft, &[aid]));
@@ -192,10 +221,10 @@ impl DrawerSession {
         let hovered_bond = self
             .hover
             .target_bond_id
-            .filter(|bid| self.scene.bonds.iter().any(|b| b.id == *bid))
+            .filter(|bid| self.visible_bond_at_id(*bid).is_some())
             .or_else(|| {
                 self.last_pointer_world
-                    .and_then(|p| hit_bond(&self.scene, p.x, p.y).map(|b| b.id))
+                    .and_then(|p| self.hit_visible_bond_id(p.x, p.y))
             });
         if let Some(bid) = hovered_bond {
             self.commit_mutation(|draft| {
@@ -208,7 +237,10 @@ impl DrawerSession {
         let hovered_text = self
             .hovered_text_id
             .clone()
-            .filter(|tid| self.scene.texts.iter().any(|t| t.id == *tid))
+            .filter(|tid| {
+                !self.hidden_molecules.contains(tid)
+                    && self.scene.texts.iter().any(|t| t.id == *tid)
+            })
             .or_else(|| {
                 self.last_pointer_world
                     .and_then(|p| self.hit_text(p.x, p.y))
@@ -223,7 +255,10 @@ impl DrawerSession {
         let hovered_arrow = self
             .hovered_arrow_id
             .clone()
-            .filter(|aid| self.scene.arrows.iter().any(|a| a.id == *aid))
+            .filter(|aid| {
+                !self.hidden_molecules.contains(aid)
+                    && self.scene.arrows.iter().any(|a| a.id == *aid)
+            })
             .or_else(|| {
                 self.last_pointer_world
                     .and_then(|p| self.hit_arrow_visible(p.x, p.y))
@@ -237,7 +272,10 @@ impl DrawerSession {
         let hovered_rect = self
             .hovered_rect_id
             .clone()
-            .filter(|rid| self.scene.rects.iter().any(|r| r.id == *rid))
+            .filter(|rid| {
+                !self.hidden_molecules.contains(rid)
+                    && self.scene.rects.iter().any(|r| r.id == *rid)
+            })
             .or_else(|| {
                 self.last_pointer_world
                     .and_then(|p| self.hit_rect_border_visible(p.x, p.y))
