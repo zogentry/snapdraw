@@ -1,8 +1,9 @@
 //! Pure-Rust chemical export helpers (SVG, MDL V2000 MOL, SDF, CDXML, and SMILES) for `snapchem-drawer`.
 
 use crate::render_cache::{
-    bond_to_v3_shape, estimate_text_box_size, PlacedAtomLabel, RenderCache, ATOM_FONT_FAMILY,
-    ATOM_FONT_SIZE, BOND_LENGTH, BOND_SPACING, BOND_THICKNESS, BOND_WEDGE, DOUBLE_BOND_SHORTENING,
+    bond_to_v3_shape, estimate_text_box_size_styled, PlacedAtomLabel, RenderCache,
+    ATOM_FONT_FAMILY, ATOM_FONT_SIZE, BOND_LENGTH, BOND_SPACING, BOND_THICKNESS, BOND_WEDGE,
+    DOUBLE_BOND_SHORTENING,
 };
 use snapdraw_core::elements::{cpk_color, element_by_symbol, is_element_symbol};
 use snapdraw_core::model::{
@@ -304,7 +305,7 @@ fn compute_svg_bounds_with_shapes<'a>(
             continue;
         }
         let (tw, th) = cache.text_boxes.get(&t.id).map_or_else(
-            || estimate_text_box_size(&t.content, t.font_size.unwrap_or(16.0)),
+            || estimate_text_box_size_styled(&t.content, t.font_size.unwrap_or(16.0), t.bold),
             |tb| (tb.width, tb.height),
         );
         min_x = min_x.min(t.x);
@@ -743,9 +744,20 @@ fn write_svg_texts(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(bond_color);
+        let weight_attr = if t.bold { r#" font-weight="bold""# } else { "" };
+        let style_attr = if t.italic {
+            r#" font-style="italic""#
+        } else {
+            ""
+        };
+        let deco_attr = if t.underline {
+            r#" text-decoration="underline""#
+        } else {
+            ""
+        };
         let _ = write!(
             svg,
-            r#"<text x="{:.2}" y="{:.2}" fill="{}" font-family="{}" font-size="{size:.1}">"#,
+            r#"<text x="{:.2}" y="{:.2}" fill="{}" font-family="{}" font-size="{size:.1}"{weight_attr}{style_attr}{deco_attr}>"#,
             t.x,
             t.y + size * 0.85,
             xml_escape(fill),
@@ -1966,6 +1978,9 @@ mod tests {
             font_size: None,
             font_family: None,
             fill: None,
+            bold: false,
+            italic: false,
+            underline: false,
         });
         scene.texts.push(TextNode {
             id: "txt-other".to_owned(),
@@ -1975,6 +1990,9 @@ mod tests {
             font_size: None,
             font_family: None,
             fill: None,
+            bold: false,
+            italic: false,
+            underline: false,
         });
 
         let cache = build_render_cache(&scene, 1, |el, txt, chg, ar| {
@@ -2095,6 +2113,9 @@ mod tests {
             font_size: None,
             font_family: None,
             fill: None,
+            bold: true,
+            italic: true,
+            underline: true,
         });
 
         let cache = build_render_cache(&scene, 1, |el, txt, chg, ar| {
@@ -2107,6 +2128,9 @@ mod tests {
         assert!(mocha_svg.contains("#1e1e2e"));
         assert!(mocha_svg.contains("#cdd6f4"));
         assert!(mocha_svg.contains(cpk_color("O", true)));
+        assert!(mocha_svg.contains(r#"font-weight="bold""#));
+        assert!(mocha_svg.contains(r#"font-style="italic""#));
+        assert!(mocha_svg.contains(r#"text-decoration="underline""#));
 
         // PNG SVG must have NO background <rect>, dark #18181b strokes/text, and light CPK colors.
         let png_svg = export_scene_png_svg(&scene, &cache, ExportScope::All);
@@ -2121,6 +2145,12 @@ mod tests {
         assert!(
             png_svg.contains(r##"fill="#18181b""##),
             "PNG SVG text must use #18181b fill: {png_svg}"
+        );
+        assert!(
+            png_svg.contains(r#"font-weight="bold""#)
+                && png_svg.contains(r#"font-style="italic""#)
+                && png_svg.contains(r#"text-decoration="underline""#),
+            "PNG SVG must preserve text bold/italic/underline attributes: {png_svg}"
         );
         assert!(
             png_svg.contains(cpk_color("O", false)) && png_svg.contains(cpk_color("N", false)),

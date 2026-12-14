@@ -141,6 +141,9 @@ fn core_draw_commands() -> Vec<CommandDescriptor> {
                 ("fontSize".to_owned(), param(ParamType::Number, "Optional font size in px", false, None)),
                 ("fontFamily".to_owned(), param(ParamType::String, "Optional font family", false, None)),
                 ("fill".to_owned(), param(ParamType::String, "Optional CSS fill color", false, None)),
+                ("bold".to_owned(), param(ParamType::Boolean, "Bold text style", false, None)),
+                ("italic".to_owned(), param(ParamType::Boolean, "Italic text style", false, None)),
+                ("underline".to_owned(), param(ParamType::Boolean, "Underline text style", false, None)),
                 ("delete".to_owned(), param(ParamType::Boolean, "Delete the annotation matching id", false, None)),
             ])),
         ),
@@ -160,6 +163,11 @@ fn edit_and_transform_commands() -> Vec<CommandDescriptor> {
                 ("content".to_owned(), param(ParamType::String, "Updated text content", false, None)),
                 ("x".to_owned(), param(ParamType::Number, "Updated world X", false, None)),
                 ("y".to_owned(), param(ParamType::Number, "Updated world Y", false, None)),
+                ("fontSize".to_owned(), param(ParamType::Number, "Updated font size in px", false, None)),
+                ("fill".to_owned(), param(ParamType::String, "Updated CSS fill color", false, None)),
+                ("bold".to_owned(), param(ParamType::Boolean, "Bold text style", false, None)),
+                ("italic".to_owned(), param(ParamType::Boolean, "Italic text style", false, None)),
+                ("underline".to_owned(), param(ParamType::Boolean, "Underline text style", false, None)),
             ])),
         ),
         cmd(
@@ -652,6 +660,22 @@ fn view_settings_tour_commands() -> Vec<CommandDescriptor> {
             ])),
         ),
         cmd(
+            "text.style",
+            "Style Selected Text Annotations",
+            "Update color, font size, font family, bold, italic, or underline across selected text annotations.",
+            CommandCategory::Draw,
+            None,
+            Some(BTreeMap::from([
+                ("fill".to_owned(), param(ParamType::String, "Text hex color", false, None)),
+                ("clearFill".to_owned(), param(ParamType::Boolean, "Reset text color to theme auto", false, None)),
+                ("fontSize".to_owned(), param(ParamType::Number, "Font size in px (8..72)", false, None)),
+                ("fontFamily".to_owned(), param(ParamType::String, "Font family CSS stack", false, None)),
+                ("bold".to_owned(), param(ParamType::Boolean, "Bold text style", false, None)),
+                ("italic".to_owned(), param(ParamType::Boolean, "Italic text style", false, None)),
+                ("underline".to_owned(), param(ParamType::Boolean, "Underline text style", false, None)),
+            ])),
+        ),
+        cmd(
             "text.insertStyled",
             "Insert Styled Text Annotation",
             "Insert a styled free-text annotation honoring current font settings.",
@@ -661,6 +685,9 @@ fn view_settings_tour_commands() -> Vec<CommandDescriptor> {
                 ("content".to_owned(), param(ParamType::String, "Text content", true, None)),
                 ("x".to_owned(), param(ParamType::Number, "Optional world X", false, None)),
                 ("y".to_owned(), param(ParamType::Number, "Optional world Y", false, None)),
+                ("bold".to_owned(), param(ParamType::Boolean, "Bold text style override", false, None)),
+                ("italic".to_owned(), param(ParamType::Boolean, "Italic text style override", false, None)),
+                ("underline".to_owned(), param(ParamType::Boolean, "Underline text style override", false, None)),
             ])),
         ),
         cmd(
@@ -863,6 +890,9 @@ impl DrawerSession {
                 font_size: t.font_size,
                 font_family: t.font_family.clone(),
                 fill: t.fill.clone(),
+                bold: t.bold,
+                italic: t.italic,
+                underline: t.underline,
             })
             .collect();
 

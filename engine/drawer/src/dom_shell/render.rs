@@ -1,7 +1,7 @@
 use super::helpers::css_var;
 use super::DomShell;
 use crate::render_cache::{
-    bond_parts_to_v3_shape, estimate_text_box_size, standalone_element_preview, RenderCache,
+    bond_parts_to_v3_shape, estimate_text_box_size_styled, standalone_element_preview, RenderCache,
     ATOM_FONT_FAMILY, BOND_PERIOD,
 };
 use crate::session::DrawerSession;
@@ -25,7 +25,7 @@ impl DomShell {
             .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok());
         let atom_font_size = session.style.atom_font_size_px;
         session
-            .ensure_render_cache_with_text(
+            .ensure_render_cache_with_styled_text(
                 move |el, text, charge, anchor_right| {
                     if let Ok(vec) = vp.measure_atom_label_anchored(
                         el,
@@ -41,8 +41,8 @@ impl DomShell {
                     }
                     [-8.0, -8.0, 8.0, 8.0]
                 },
-                |content, font_size, font_family| {
-                    measure_canvas_text(&ctx_opt, content, font_size, font_family)
+                |content, font_size, font_family, bold, italic| {
+                    measure_canvas_text(&ctx_opt, content, font_size, font_family, bold, italic)
                 },
             )
             .clone()
@@ -393,7 +393,7 @@ impl DomShell {
         color: &str,
     ) {
         let (w, h) = cache.text_boxes.get(&txt.id).map_or_else(
-            || estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0)),
+            || estimate_text_box_size_styled(&txt.content, txt.font_size.unwrap_or(16.0), txt.bold),
             |tb| (tb.width, tb.height),
         );
         self.viewport
@@ -616,8 +616,9 @@ impl DomShell {
             {
                 continue;
             }
+            let is_selected = session.selected_text_ids.contains(&txt.id);
             let is_hovered = session.hovered_text_id.as_deref() == Some(txt.id.as_str());
-            let fill = if is_hovered {
+            let fill = if is_hovered && (session.active_tool == "eraser" || !is_selected) {
                 if session.active_tool == "eraser" {
                     error_color
                 } else {
@@ -629,7 +630,7 @@ impl DomShell {
                     .or(session.style.text_color.as_deref())
                     .unwrap_or(&palette.atom_default)
             };
-            self.viewport.paint_text(
+            self.viewport.paint_text_styled(
                 txt.x,
                 txt.y,
                 &txt.content,
@@ -638,6 +639,9 @@ impl DomShell {
                     .as_deref()
                     .unwrap_or(&session.style.text_font_family),
                 fill,
+                txt.bold,
+                txt.italic,
+                txt.underline,
             )?;
         }
         Ok(())
@@ -905,10 +909,16 @@ fn measure_canvas_text(
     content: &str,
     font_size: f64,
     font_family: &str,
+    bold: bool,
+    italic: bool,
 ) -> (f64, f64) {
     if let Some(ctx) = ctx_opt {
+        let style_str = if italic { "italic" } else { "normal" };
+        let weight_str = if bold { "700" } else { "normal" };
         ctx.save();
-        ctx.set_font(&format!("normal normal {font_size}px {font_family}"));
+        ctx.set_font(&format!(
+            "{style_str} {weight_str} {font_size}px {font_family}"
+        ));
         let mut lines = 0usize;
         let mut max_w = 0.0_f64;
         for line in content.split('\n') {
@@ -922,5 +932,5 @@ fn measure_canvas_text(
             return (max_w.max(16.0), (lines.max(1) as f64) * font_size * 1.2);
         }
     }
-    estimate_text_box_size(content, font_size)
+    estimate_text_box_size_styled(content, font_size, bold)
 }

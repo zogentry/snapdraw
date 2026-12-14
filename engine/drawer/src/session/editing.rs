@@ -1,5 +1,5 @@
 use super::{BondStyleName, DrawerError, DrawerSession};
-use crate::render_cache::estimate_text_box_size;
+use crate::render_cache::estimate_text_box_size_styled;
 use serde_json::{json, Value};
 use snapdraw_core::abbreviations::derive_element_from_label;
 use snapdraw_core::codec::ChemicalFormat;
@@ -337,8 +337,11 @@ impl DrawerSession {
             }
             for txt in &mut draft.texts {
                 if text_ids.contains(&txt.id) {
-                    let (w, h) =
-                        estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+                    let (w, h) = estimate_text_box_size_styled(
+                        &txt.content,
+                        txt.font_size.unwrap_or(16.0),
+                        txt.bold,
+                    );
                     let (nx, ny) = rot(txt.x + w * 0.5, txt.y + h * 0.5);
                     txt.x = nx - w * 0.5;
                     txt.y = ny - h * 0.5;
@@ -394,8 +397,11 @@ impl DrawerSession {
             }
             for txt in &mut draft.texts {
                 if text_ids.contains(&txt.id) {
-                    let (w, h) =
-                        estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+                    let (w, h) = estimate_text_box_size_styled(
+                        &txt.content,
+                        txt.font_size.unwrap_or(16.0),
+                        txt.bold,
+                    );
                     match axis {
                         FlipAxis::Horizontal => txt.x = 2.0 * pivot.x - (txt.x + w),
                         FlipAxis::Vertical => txt.y = 2.0 * pivot.y - (txt.y + h),
@@ -519,6 +525,9 @@ impl DrawerSession {
                         font_size: src.font_size,
                         font_family: src.font_family,
                         fill: src.fill,
+                        bold: src.bold,
+                        italic: src.italic,
+                        underline: src.underline,
                     });
                 }
             }

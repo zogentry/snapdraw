@@ -1165,6 +1165,7 @@ impl SnapChemDrawer {
         let d_ins_varr = self.clone();
         let d_add_rect = self.clone();
         let d_sh_sty = self.clone();
+        let d_txt_sty = self.clone();
         let d_sub_src = self.clone();
         let d_txt_tgl = self.clone();
         let d_ins_txt = self.clone();
@@ -1262,7 +1263,8 @@ impl SnapChemDrawer {
                     .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
                 {
                     let tag = target.tag_name();
-                    if matches!(tag.as_str(), "INPUT" | "TEXTAREA") || target.is_content_editable()
+                    if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                        || target.is_content_editable()
                     {
                         return;
                     }
@@ -1807,6 +1809,16 @@ impl SnapChemDrawer {
                     .update_selected_shapes(patch);
                 if changed {
                     d_sh_sty.flush_sync_and_notify(true);
+                }
+            }),
+            on_text_style_patch: Rc::new(move |patch| {
+                let changed = d_txt_sty
+                    .inner
+                    .session
+                    .borrow_mut()
+                    .update_selected_texts(patch);
+                if changed {
+                    d_txt_sty.flush_sync_and_notify(true);
                 }
             }),
             on_search_substructure: Rc::new(move |query| {

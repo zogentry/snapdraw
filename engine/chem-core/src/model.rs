@@ -328,6 +328,10 @@ impl ArrowNode {
     }
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A free-text annotation on the canvas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -342,6 +346,12 @@ pub struct TextNode {
     pub font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
 }
 
 impl TextNode {
@@ -355,6 +365,9 @@ impl TextNode {
             font_size: None,
             font_family: None,
             fill: None,
+            bold: false,
+            italic: false,
+            underline: false,
         }
     }
 }
@@ -571,6 +584,12 @@ struct V3Text {
     font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fill: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    underline: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -867,6 +886,9 @@ pub fn scene_to_v3_json(scene: &SceneSnapshot) -> Result<String, CoreError> {
             font_size: text.font_size,
             font_family: text.font_family.clone(),
             fill: text.fill.clone(),
+            bold: text.bold,
+            italic: text.italic,
+            underline: text.underline,
         });
     }
 
@@ -1149,6 +1171,9 @@ pub fn v3_json_to_scene(raw: &str) -> Result<SceneSnapshot, CoreError> {
             font_size: t.font_size,
             font_family: t.font_family,
             fill: t.fill,
+            bold: t.bold,
+            italic: t.italic,
+            underline: t.underline,
         });
     }
 

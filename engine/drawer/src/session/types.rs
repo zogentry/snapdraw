@@ -387,6 +387,29 @@ pub struct ShapeTuningState {
     pub arrow_length: Option<ShapeFieldValue<f64>>,
 }
 
+/// Partial typography/color update applied atomically to selected free-text annotations.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextStylePatch {
+    pub fill: Option<Option<String>>,
+    pub font_size: Option<f64>,
+    pub font_family: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+}
+
+/// Read-only snapshot driving the centered lower-toolbar Text Formatting Bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextTuningState {
+    pub selected_count: usize,
+    pub fill: ShapeFieldValue<Option<String>>,
+    pub font_size: ShapeFieldValue<f64>,
+    pub font_family: ShapeFieldValue<String>,
+    pub bold: ShapeFieldValue<bool>,
+    pub italic: ShapeFieldValue<bool>,
+    pub underline: ShapeFieldValue<bool>,
+}
+
 /// Transient overlay requests triggered programmatically or by UI actions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayRequest {

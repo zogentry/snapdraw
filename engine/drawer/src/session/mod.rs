@@ -17,15 +17,15 @@ pub use types::{
     DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
     SelectionDragSession, SelectionMode, ShapeFieldValue, ShapeHandleDragSession,
     ShapeHandleTarget, ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary,
-    TextDragSession,
+    TextDragSession, TextStylePatch, TextTuningState,
 };
 
 use crate::export::{component_to_mol_block, register_drawer_codecs};
 use crate::help_tour::TourState;
 use crate::render_cache::{
-    bond_parts_to_v3_shape, build_render_cache_with_style, estimate_anchored_label_box,
-    estimate_text_box_size, standalone_element_preview, EditorStyleSettings, PlacedAtomLabel,
-    RenderCache,
+    bond_parts_to_v3_shape, build_render_cache_with_style_and_styled_text,
+    estimate_anchored_label_box, estimate_text_box_size_styled, standalone_element_preview,
+    EditorStyleSettings, PlacedAtomLabel, RenderCache,
 };
 use serde_json::{json, Value};
 use snapdraw_core::codec::CodecRegistry;
@@ -231,11 +231,11 @@ impl DrawerSession {
     }
 
     /// Ensure the cached [`RenderCache`] matches `self.scene_revision` and `self.style_revision`
-    /// using `measure_box` and `measure_text` callbacks.
-    pub fn ensure_render_cache_with_text(
+    /// using `measure_box` and styled `measure_text(content, font_size, font_family, bold, italic)` callbacks.
+    pub fn ensure_render_cache_with_styled_text(
         &mut self,
         measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
-        measure_text: impl FnMut(&str, f64, &str) -> (f64, f64),
+        measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
     ) -> &RenderCache {
         let target_rev = self.cache_revision_key();
         let stale = self
@@ -243,7 +243,7 @@ impl DrawerSession {
             .as_ref()
             .is_none_or(|c| c.revision != target_rev);
         if stale {
-            self.render_cache = Some(build_render_cache_with_style(
+            self.render_cache = Some(build_render_cache_with_style_and_styled_text(
                 &self.scene,
                 target_rev,
                 &self.style,
@@ -254,13 +254,25 @@ impl DrawerSession {
         self.render_cache.as_ref().expect("populated above")
     }
 
+    /// Ensure the cached [`RenderCache`] matches `self.scene_revision` and `self.style_revision`
+    /// using `measure_box` and `measure_text` callbacks.
+    pub fn ensure_render_cache_with_text(
+        &mut self,
+        measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
+        mut measure_text: impl FnMut(&str, f64, &str) -> (f64, f64),
+    ) -> &RenderCache {
+        self.ensure_render_cache_with_styled_text(measure_box, move |c, s, fam, _, _| {
+            measure_text(c, s, fam)
+        })
+    }
+
     /// Ensure the cached [`RenderCache`] matches `self.scene_revision` using `measure_box`.
     pub fn ensure_render_cache_with(
         &mut self,
         measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
     ) -> &RenderCache {
-        self.ensure_render_cache_with_text(measure_box, |content, font_size, _| {
-            estimate_text_box_size(content, font_size)
+        self.ensure_render_cache_with_styled_text(measure_box, |content, font_size, _, bold, _| {
+            estimate_text_box_size_styled(content, font_size, bold)
         })
     }
 

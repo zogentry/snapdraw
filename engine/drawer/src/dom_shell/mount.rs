@@ -10,6 +10,7 @@ use super::panels::{
     wire_settings_listeners, wire_text_panel_listeners,
 };
 use super::shape_tuning::{build_shape_tuning_bar, wire_shape_tuning_listeners};
+use super::text_tuning::{build_text_tuning_bar, wire_text_tuning_listeners};
 use super::{DomActions, DomShell};
 use crate::session::DrawerSession;
 use js_sys::{Array, Function};
@@ -49,7 +50,15 @@ impl DomShell {
 
         let viewport = mount_viewport(&ws.stage_mount, &win, session, &actions, &mut listeners)?;
         let (drawing_tools, toolbar) = mount_chemistry_toolbar(&ws.toolbar_mount, &actions)?;
-        let shape_tuning_dom = build_shape_tuning_bar(&doc, &ws.toolbar_mount)?;
+        let tuning_bars_stack: HtmlElement = doc.create_element("div")?.dyn_into()?;
+        tuning_bars_stack.set_attribute("data-testid", "tuning-bars-stack")?;
+        tuning_bars_stack.set_attribute(
+            "style",
+            "display:none;position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:6px;z-index:25;flex-direction:column;align-items:center;gap:4px;pointer-events:none;max-width:calc(100vw - 24px);",
+        )?;
+        ws.toolbar_mount.append_child(&tuning_bars_stack)?;
+        let shape_tuning_dom = build_shape_tuning_bar(&doc, &tuning_bars_stack)?;
+        let text_tuning_dom = build_text_tuning_bar(&doc, &tuning_bars_stack)?;
         let transform_toolbar = mount_transform_toolbar(&doc, &ws.stage_mount, &actions)?;
         let (molecular_info, molecular_info_ghs, molecular_info_ghs_tooltip) =
             mount_molecular_info(&doc, &ws.stage_mount)?;
@@ -111,6 +120,11 @@ impl DomShell {
         wire_shape_tuning_listeners(
             &shape_tuning_dom,
             &actions.on_shape_style_patch,
+            &mut listeners,
+        )?;
+        wire_text_tuning_listeners(
+            &text_tuning_dom,
+            &actions.on_text_style_patch,
             &mut listeners,
         )?;
         wire_import_listeners(
@@ -228,7 +242,9 @@ impl DomShell {
             viewport,
             drawing_tools,
             toolbar,
+            tuning_bars_stack,
             shape_tuning: shape_tuning_dom,
+            text_tuning: text_tuning_dom,
             transform_toolbar,
             molecular_info,
             molecular_info_ghs,
