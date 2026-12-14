@@ -13,3 +13,18 @@ if [ -n "$bad_svgs" ]; then
   echo "$bad_svgs"
   exit 1
 fi
+
+python3 - <<'PY'
+import glob, json, pathlib, re, sys
+pkg_ver = json.loads(pathlib.Path("package.json").read_text())["version"]
+mismatches = []
+for ct in sorted(glob.glob("engine/*/Cargo.toml")):
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path(ct).read_text(), re.M)
+    ver = m.group(1) if m else "<missing>"
+    if ver != pkg_ver:
+        mismatches.append(f"{ct}={ver}")
+if mismatches:
+    print(f"[pre-commit] ERROR: Manifest version mismatch against package.json={pkg_ver}: {', '.join(mismatches)}", file=sys.stderr)
+    sys.exit(1)
+PY
+

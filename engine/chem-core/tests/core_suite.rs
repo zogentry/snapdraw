@@ -2899,3 +2899,65 @@ fn cdxml_chemdraw_compat_arrows_rects_nested_fragments_stereo_and_bond_length() 
     assert_eq!(scene.texts.len(), 1);
     assert_eq!(scene.texts[0].content, "Pd(OAc)2, 80 C");
 }
+
+#[test]
+fn rect_corner_and_arrow_endpoint_hit_testing_matches_handles() {
+    let rect = VisualRectNode {
+        id: "rect-1".to_owned(),
+        x: 100.0,
+        y: 80.0,
+        width: 140.0,
+        height: 90.0,
+        dashed: true,
+        label: None,
+        stroke: None,
+        fill: None,
+        stroke_width: Some(1.5),
+    };
+    assert_eq!(
+        hit_rect_corner_within(&rect, 102.0, 82.0, HIT_HANDLE_DISTANCE),
+        Some(RectCorner::Nw)
+    );
+    assert_eq!(
+        hit_rect_corner_within(&rect, 238.0, 81.0, HIT_HANDLE_DISTANCE),
+        Some(RectCorner::Ne)
+    );
+    assert_eq!(
+        hit_rect_corner_within(&rect, 101.0, 169.0, HIT_HANDLE_DISTANCE),
+        Some(RectCorner::Sw)
+    );
+    assert_eq!(
+        hit_rect_corner_within(&rect, 242.0, 171.0, HIT_HANDLE_DISTANCE),
+        Some(RectCorner::Se)
+    );
+    assert_eq!(
+        hit_rect_corner_within(&rect, 170.0, 125.0, HIT_HANDLE_DISTANCE),
+        None
+    );
+
+    let arrow = ArrowNode {
+        id: "arrow-1".to_owned(),
+        x1: 50.0,
+        y1: 200.0,
+        x2: 190.0,
+        y2: 200.0,
+        kind: ArrowKind::Visual,
+        pointer_length: None,
+        pointer_width: None,
+        stroke: None,
+        fill: None,
+        stroke_width: Some(2.0),
+    };
+    assert_eq!(
+        hit_arrow_endpoint_within(&arrow, 52.0, 203.0, HIT_HANDLE_DISTANCE),
+        Some(ArrowEndpoint::Tail)
+    );
+    assert_eq!(
+        hit_arrow_endpoint_within(&arrow, 188.0, 197.0, HIT_HANDLE_DISTANCE),
+        Some(ArrowEndpoint::Head)
+    );
+    assert_eq!(
+        hit_arrow_endpoint_within(&arrow, 120.0, 200.0, HIT_HANDLE_DISTANCE),
+        None
+    );
+}

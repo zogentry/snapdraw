@@ -1274,7 +1274,7 @@ impl CanvasViewport {
         Ok(())
     }
 
-    /// Paint a reaction arrow directly in world space.
+    /// Paint a reaction arrow directly in world space using one color for shaft and head.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_arrow(
         &self,
@@ -1287,30 +1287,55 @@ impl CanvasViewport {
         head_len: f64,
         head_width: f64,
     ) -> Result<(), JsValue> {
+        self.paint_arrow_styled(x1, y1, x2, y2, stroke, stroke, width, head_len, head_width)
+    }
+
+    /// Paint a reaction arrow directly in world space with separate shaft `stroke` and arrowhead `fill`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_arrow_styled(
+        &self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        stroke: &str,
+        fill: &str,
+        width: f64,
+        head_len: f64,
+        head_width: f64,
+    ) -> Result<(), JsValue> {
         let dx = x2 - x1;
         let dy = y2 - y1;
         let len = dx.hypot(dy);
         if len < 1e-4 {
             return Ok(());
         }
+        let effective_fill = if fill.trim().is_empty() { stroke } else { fill };
+        let eff_head_len = head_len.max(width * 2.8).min(len);
+        let eff_head_w = head_width.max(width * 2.4);
+        let ux = dx / len;
+        let uy = dy / len;
+        let shaft_trim = (eff_head_len * 0.85).min(len);
         let angle = dy.atan2(dx);
         let ctx = &self.ctx;
         ctx.save();
         ctx.set_stroke_style_str(stroke);
-        ctx.set_fill_style_str(stroke);
+        ctx.set_fill_style_str(effective_fill);
         ctx.set_line_width(width);
-        ctx.set_line_cap("round");
-        ctx.begin_path();
-        ctx.move_to(x1, y1);
-        ctx.line_to(x2, y2);
-        ctx.stroke();
+        ctx.set_line_cap("butt");
+        if len > shaft_trim + 0.5 {
+            ctx.begin_path();
+            ctx.move_to(x1, y1);
+            ctx.line_to(x2 - ux * shaft_trim, y2 - uy * shaft_trim);
+            ctx.stroke();
+        }
 
         ctx.translate(x2, y2)?;
         ctx.rotate(angle)?;
         ctx.begin_path();
         ctx.move_to(0.0, 0.0);
-        ctx.line_to(-head_len, -head_width * 0.5);
-        ctx.line_to(-head_len, head_width * 0.5);
+        ctx.line_to(-eff_head_len, -eff_head_w * 0.5);
+        ctx.line_to(-eff_head_len, eff_head_w * 0.5);
         ctx.close_path();
         ctx.fill();
         ctx.restore();
@@ -1506,6 +1531,17 @@ impl CanvasViewport {
             for (hx, hy) in [(rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh)] {
                 ctx.fill_rect(hx - 3.0, hy - 3.0, 6.0, 6.0);
             }
+        }
+        ctx.restore();
+    }
+
+    pub fn paint_arrow_selection_handles(&self, x1: f64, y1: f64, x2: f64, y2: f64, color: &str) {
+        let ctx = &self.ctx;
+        ctx.save();
+        ctx.set_global_alpha(1.0);
+        ctx.set_fill_style_str(color);
+        for (hx, hy) in [(x1, y1), (x2, y2)] {
+            ctx.fill_rect(hx - 3.0, hy - 3.0, 6.0, 6.0);
         }
         ctx.restore();
     }

@@ -1164,6 +1164,7 @@ impl SnapChemDrawer {
         let d_ins_arr = self.clone();
         let d_ins_varr = self.clone();
         let d_add_rect = self.clone();
+        let d_sh_sty = self.clone();
         let d_sub_src = self.clone();
         let d_txt_tgl = self.clone();
         let d_ins_txt = self.clone();
@@ -1341,10 +1342,26 @@ impl SnapChemDrawer {
                     let _ = d_act.create_default_reaction_arrow(None, None);
                 }
                 "create-visual-arrow" => {
-                    let _ = d_act.create_visual_arrow(None, None);
+                    if let Ok(id) = d_act.create_visual_arrow(None, None) {
+                        d_act.inner.session.borrow_mut().select_arrows(&[id]);
+                        d_act.flush_sync_and_notify(true);
+                    }
                 }
                 "create-visual-rect" => {
-                    let _ = d_act.execute_drawer_command("draw.addRect", json!({}));
+                    let res = d_act.execute_drawer_command("draw.addRect", json!({}));
+                    if let Some(id) = res
+                        .result
+                        .as_ref()
+                        .and_then(|v| v.get("id"))
+                        .and_then(Value::as_str)
+                    {
+                        d_act
+                            .inner
+                            .session
+                            .borrow_mut()
+                            .select_rects(&[id.to_owned()]);
+                        d_act.flush_sync_and_notify(true);
+                    }
                 }
                 _ => {}
             }),
@@ -1761,10 +1778,36 @@ impl SnapChemDrawer {
                 let _ = d_ins_arr.create_default_reaction_arrow(None, None);
             }),
             on_insert_visual_arrow: Rc::new(move || {
-                let _ = d_ins_varr.create_visual_arrow(None, None);
+                if let Ok(id) = d_ins_varr.create_visual_arrow(None, None) {
+                    d_ins_varr.inner.session.borrow_mut().select_arrows(&[id]);
+                    d_ins_varr.flush_sync_and_notify(true);
+                }
             }),
             on_add_rect: Rc::new(move || {
-                let _ = d_add_rect.execute_drawer_command("draw.addRect", json!({}));
+                let res = d_add_rect.execute_drawer_command("draw.addRect", json!({}));
+                if let Some(id) = res
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    d_add_rect
+                        .inner
+                        .session
+                        .borrow_mut()
+                        .select_rects(&[id.to_owned()]);
+                    d_add_rect.flush_sync_and_notify(true);
+                }
+            }),
+            on_shape_style_patch: Rc::new(move |patch| {
+                let changed = d_sh_sty
+                    .inner
+                    .session
+                    .borrow_mut()
+                    .update_selected_shapes(patch);
+                if changed {
+                    d_sh_sty.flush_sync_and_notify(true);
+                }
             }),
             on_search_substructure: Rc::new(move |query| {
                 d_sub_src

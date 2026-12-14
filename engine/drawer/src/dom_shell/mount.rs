@@ -9,6 +9,7 @@ use super::panels::{
     build_import_dialog, build_settings_panel, build_text_panel, wire_import_listeners,
     wire_settings_listeners, wire_text_panel_listeners,
 };
+use super::shape_tuning::{build_shape_tuning_bar, wire_shape_tuning_listeners};
 use super::{DomActions, DomShell};
 use crate::session::DrawerSession;
 use js_sys::{Array, Function};
@@ -48,6 +49,7 @@ impl DomShell {
 
         let viewport = mount_viewport(&ws.stage_mount, &win, session, &actions, &mut listeners)?;
         let (drawing_tools, toolbar) = mount_chemistry_toolbar(&ws.toolbar_mount, &actions)?;
+        let shape_tuning_dom = build_shape_tuning_bar(&doc, &ws.toolbar_mount)?;
         let transform_toolbar = mount_transform_toolbar(&doc, &ws.stage_mount, &actions)?;
         let (molecular_info, molecular_info_ghs, molecular_info_ghs_tooltip) =
             mount_molecular_info(&doc, &ws.stage_mount)?;
@@ -106,6 +108,11 @@ impl DomShell {
         )?;
         wire_settings_listeners(&settings_dom, &nav.settings_btn, &actions, &mut listeners)?;
         wire_text_panel_listeners(&text_dom, &win, &actions, &mut listeners)?;
+        wire_shape_tuning_listeners(
+            &shape_tuning_dom,
+            &actions.on_shape_style_patch,
+            &mut listeners,
+        )?;
         wire_import_listeners(
             &import_dom,
             &nav.open_btn,
@@ -221,6 +228,7 @@ impl DomShell {
             viewport,
             drawing_tools,
             toolbar,
+            shape_tuning: shape_tuning_dom,
             transform_toolbar,
             molecular_info,
             molecular_info_ghs,

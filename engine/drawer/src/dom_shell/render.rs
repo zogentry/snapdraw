@@ -244,6 +244,13 @@ impl DomShell {
                     selection_color,
                     10.0,
                 );
+                self.viewport.paint_arrow_selection_handles(
+                    arr.x1,
+                    arr.y1,
+                    arr.x2,
+                    arr.y2,
+                    selection_color,
+                );
             }
         }
         for rect in &session.scene.rects {
@@ -585,12 +592,19 @@ impl DomShell {
             if session.hidden_molecules.contains(&arrow.id) {
                 continue;
             }
-            self.viewport.paint_arrow(
+            let stroke = arrow.stroke.as_deref().unwrap_or(&palette.bond);
+            let fill = arrow
+                .fill
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(stroke);
+            self.viewport.paint_arrow_styled(
                 arrow.x1,
                 arrow.y1,
                 arrow.x2,
                 arrow.y2,
-                arrow.stroke.as_deref().unwrap_or(&palette.bond),
+                stroke,
+                fill,
                 arrow.stroke_width.unwrap_or(2.0),
                 arrow.pointer_length.unwrap_or(def_ptr_len),
                 arrow.pointer_width.unwrap_or(def_ptr_w),

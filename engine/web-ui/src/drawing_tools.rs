@@ -6,7 +6,7 @@ use wasm_bindgen::prelude::*;
 const MODE_TYPE: &str = r#"
 export type DrawingToolName = 'single' | 'double' | 'mixed-double' | 'triple' | 'wedge' | 'dash' | 'ionic'
     | 'ring-3' | 'ring-4' | 'ring-5' | 'ring-6' | 'ring-7' | 'ring-8' | 'phenyl'
-    | `atom-${string}` | 'charge-plus' | 'charge-minus' | 'eraser';
+    | `atom-${string}` | 'charge-plus' | 'charge-minus' | 'eraser' | 'text';
 "#;
 #[wasm_bindgen]
 extern "C" {
@@ -28,6 +28,7 @@ pub(crate) enum Tool {
     AddCharge,
     RemoveCharge,
     Eraser,
+    Text,
 }
 impl Tool {
     pub(crate) fn name(&self) -> String {
@@ -41,6 +42,7 @@ impl Tool {
             Self::Ionic => "ionic",
             Self::Phenyl => "phenyl",
             Self::Eraser => "eraser",
+            Self::Text => "text",
             Self::AddCharge => "charge-plus",
             Self::RemoveCharge => "charge-minus",
             Self::Ring(n) => return format!("ring-{n}"),
@@ -59,6 +61,7 @@ impl Tool {
             "ionic" => Self::Ionic,
             "phenyl" => Self::Phenyl,
             "eraser" => Self::Eraser,
+            "text" => Self::Text,
             "charge-plus" => Self::AddCharge,
             "charge-minus" => Self::RemoveCharge,
             "ring-3" | "ring-4" | "ring-5" | "ring-6" | "ring-7" | "ring-8" => {

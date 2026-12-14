@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use snapdraw_core::experiment::{ExperimentMoleculeSync, GramsPerMol};
-use snapdraw_core::model::{AtomId, BondId, CoreError, MoleculeId, Point, SceneSnapshot};
+use snapdraw_core::model::{
+    ArrowNode, AtomId, BondId, CoreError, MoleculeId, Point, SceneSnapshot, VisualRectNode,
+};
 use snapdraw_core::registries::{AgentBounds, AppMode, OverlayId};
-use snapdraw_core::scene::HoverPlan;
+use snapdraw_core::scene::{ArrowEndpoint, HoverPlan, RectCorner};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -326,6 +328,65 @@ pub struct RotateSession {
     pub total_deg: f64,
 }
 
+/// Target handle captured at pointer-down for live corner/endpoint resizing.
+#[derive(Debug, Clone)]
+pub enum ShapeHandleTarget {
+    RectCorner {
+        rect_id: String,
+        corner: RectCorner,
+        initial: VisualRectNode,
+    },
+    ArrowEndpoint {
+        arrow_id: String,
+        endpoint: ArrowEndpoint,
+        initial: ArrowNode,
+    },
+}
+
+/// Active corner or endpoint handle drag session committed atomically on release.
+#[derive(Debug, Clone)]
+pub struct ShapeHandleDragSession {
+    pub target: ShapeHandleTarget,
+    pub start_world: Point,
+    pub moved: bool,
+}
+
+/// Partial style/size update applied atomically to selected visual shapes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShapeStylePatch {
+    pub stroke: Option<Option<String>>,
+    pub fill: Option<Option<String>>,
+    pub stroke_width: Option<f64>,
+    pub dashed: Option<bool>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub arrow_length: Option<f64>,
+}
+
+/// Aggregated field value across 1..N selected shapes (standard multi-select inspector semantics).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeFieldValue<T> {
+    /// Every selected shape contributing to this field shares the same value.
+    Same(T),
+    /// Selected shapes disagree on this field; controls display empty/mixed until edited.
+    Mixed,
+}
+
+/// Read-only snapshot driving the centered lower-toolbar Shape Tuning Bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeTuningState {
+    pub has_rect: bool,
+    pub has_arrow: bool,
+    pub selected_count: usize,
+    pub fill: ShapeFieldValue<Option<String>>,
+    pub stroke: ShapeFieldValue<String>,
+    pub stroke_width: ShapeFieldValue<f64>,
+    pub dashed: Option<ShapeFieldValue<bool>>,
+    pub rect_width: Option<ShapeFieldValue<f64>>,
+    pub rect_height: Option<ShapeFieldValue<f64>>,
+    pub arrow_length: Option<ShapeFieldValue<f64>>,
+}
+
 /// Transient overlay requests triggered programmatically or by UI actions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayRequest {
@@ -378,6 +439,7 @@ pub enum InteractionState {
         at: Point,
     },
     Rotating(RotateSession),
+    ShapeHandleDrag(ShapeHandleDragSession),
 }
 
 impl InteractionState {
@@ -424,6 +486,14 @@ impl InteractionState {
     }
 
     #[must_use]
+    pub const fn shape_handle_drag(&self) -> Option<&ShapeHandleDragSession> {
+        match self {
+            Self::ShapeHandleDrag(shd) => Some(shd),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -436,6 +506,7 @@ impl InteractionState {
             Self::TextDrag(_) => "text-drag",
             Self::PendingTextCreate { .. } => "pending-text-create",
             Self::Rotating(_) => "rotating",
+            Self::ShapeHandleDrag(_) => "shape-handle-drag",
         }
     }
 }

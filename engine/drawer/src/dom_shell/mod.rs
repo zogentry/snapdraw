@@ -12,6 +12,7 @@ mod panels;
 mod popovers;
 mod reflow;
 mod render;
+mod shape_tuning;
 mod sync;
 
 use crate::session::BondStyleName;
@@ -44,6 +45,7 @@ pub type ExportCb = Rc<dyn Fn(Option<String>, &str, &str)>;
 pub type ElementSelectCb = Rc<dyn Fn(&str, Option<AtomId>)>;
 pub type TemplateSelectCb = Rc<dyn Fn(&str, Option<f64>, Option<f64>)>;
 pub type TextCommitCb = Rc<dyn Fn(Option<String>, f64, f64, String)>;
+pub type ShapeStyleCb = Rc<dyn Fn(crate::session::ShapeStylePatch)>;
 /// Callback returning status text (`Ok(summary)`) or error message (`Err(msg)`) after auto-importing.
 pub type ImportAutoCb = Rc<dyn Fn(&str, Option<&str>, bool) -> Result<String, String>>;
 /// Callback handling system or internal clipboard paste, returning toast message on success.
@@ -105,6 +107,7 @@ pub struct DomActions {
     pub on_insert_arrow: Rc<dyn Fn()>,
     pub on_insert_visual_arrow: Rc<dyn Fn()>,
     pub on_add_rect: Rc<dyn Fn()>,
+    pub on_shape_style_patch: ShapeStyleCb,
     pub on_search_substructure: Rc<dyn Fn(&str) -> serde_json::Value>,
     pub on_toggle_text_panel: Rc<dyn Fn(Option<bool>)>,
     pub on_insert_styled_text: Rc<dyn Fn(String)>,
@@ -192,6 +195,7 @@ pub struct DomShell {
     viewport: CanvasViewport,
     drawing_tools: DrawingTools,
     toolbar: ChemistryToolbar,
+    shape_tuning: shape_tuning::ShapeTuningBarDom,
     transform_toolbar: TransformToolbar,
     molecular_info: MolecularInfoPanel,
     molecular_info_ghs: Element,

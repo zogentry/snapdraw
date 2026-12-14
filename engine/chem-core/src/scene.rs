@@ -25,6 +25,24 @@ pub const HIT_BOND_DISTANCE: f64 = 8.0;
 pub const HIT_ARROW_DISTANCE: f64 = 8.0;
 /// Visual rectangle border-only hit threshold in world pixels.
 pub const HIT_RECT_BORDER_DISTANCE: f64 = 7.0;
+/// Selection resize handle hit radius in world pixels.
+pub const HIT_HANDLE_DISTANCE: f64 = 8.0;
+
+/// Corner handle identifier on a normalized visual rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RectCorner {
+    Nw,
+    Ne,
+    Sw,
+    Se,
+}
+
+/// Endpoint handle identifier on a directional arrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowEndpoint {
+    Tail,
+    Head,
+}
 
 // ---------- Hit Testing & Geometry ----------
 
@@ -39,6 +57,55 @@ pub fn dist_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> 
     }
     let t = (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0);
     (px - (x1 + t * dx)).hypot(py - (y1 + t * dy))
+}
+
+/// Return whichever normalized corner handle of `rect` is closest to `(wx, wy)` within `tolerance`.
+#[must_use]
+pub fn hit_rect_corner_within(
+    rect: &VisualRectNode,
+    wx: f64,
+    wy: f64,
+    tolerance: f64,
+) -> Option<RectCorner> {
+    let rx0 = rect.x.min(rect.x + rect.width);
+    let rx1 = rect.x.max(rect.x + rect.width);
+    let ry0 = rect.y.min(rect.y + rect.height);
+    let ry1 = rect.y.max(rect.y + rect.height);
+    let corners = [
+        (RectCorner::Se, rx1, ry1),
+        (RectCorner::Nw, rx0, ry0),
+        (RectCorner::Ne, rx1, ry0),
+        (RectCorner::Sw, rx0, ry1),
+    ];
+    let mut best = None;
+    let mut best_dist = tolerance;
+    for (corner, cx, cy) in corners {
+        let d = (wx - cx).hypot(wy - cy);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(corner);
+        }
+    }
+    best
+}
+
+/// Return whichever endpoint (`Head` or `Tail`) of `arrow` is closest to `(wx, wy)` within `tolerance`.
+#[must_use]
+pub fn hit_arrow_endpoint_within(
+    arrow: &ArrowNode,
+    wx: f64,
+    wy: f64,
+    tolerance: f64,
+) -> Option<ArrowEndpoint> {
+    let d_head = (wx - arrow.x2).hypot(wy - arrow.y2);
+    let d_tail = (wx - arrow.x1).hypot(wy - arrow.y1);
+    if d_head <= tolerance && d_head <= d_tail {
+        Some(ArrowEndpoint::Head)
+    } else if d_tail <= tolerance {
+        Some(ArrowEndpoint::Tail)
+    } else {
+        None
+    }
 }
 
 /// Find the closest arrow within [`HIT_ARROW_DISTANCE`] of world coordinates `(wx, wy)`.

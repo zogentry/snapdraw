@@ -723,4 +723,244 @@ impl DrawerSession {
             let _ = self.cancel_interaction();
         }
     }
+
+    /// Apply a partial style/size update across all selected visual rectangles and arrows
+    /// as one atomic undoable edit. Returns `false` if nothing changed.
+    pub fn update_selected_shapes(&mut self, patch: super::ShapeStylePatch) -> bool {
+        if self.selected_rect_ids.is_empty() && self.selected_arrow_ids.is_empty() {
+            return false;
+        }
+        let clean_stroke = patch.stroke.as_ref().map(|opt| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let clean_fill = patch.fill.as_ref().map(|opt| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let clean_sw = patch
+            .stroke_width
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.5, 12.0));
+        let clean_w = patch
+            .width
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(16.0, 4000.0));
+        let clean_h = patch
+            .height
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(16.0, 4000.0));
+        let clean_len = patch
+            .arrow_length
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(16.0, 4000.0));
+
+        let mut draft = self.scene.clone();
+        let mut changed = false;
+
+        for rect in &mut draft.rects {
+            if !self.selected_rect_ids.contains(&rect.id) {
+                continue;
+            }
+            if let Some(ref next_stroke) = clean_stroke {
+                if rect.stroke != *next_stroke {
+                    rect.stroke.clone_from(next_stroke);
+                    changed = true;
+                }
+            }
+            if let Some(ref next_fill) = clean_fill {
+                if rect.fill != *next_fill {
+                    rect.fill.clone_from(next_fill);
+                    changed = true;
+                }
+            }
+            if let Some(sw) = clean_sw {
+                let prev = rect.stroke_width.unwrap_or(1.5);
+                if (prev - sw).abs() > 1e-6 || rect.stroke_width.is_none() {
+                    rect.stroke_width = Some(sw);
+                    changed = true;
+                }
+            }
+            if let Some(dashed) = patch.dashed {
+                if rect.dashed != dashed {
+                    rect.dashed = dashed;
+                    changed = true;
+                }
+            }
+            if clean_w.is_some() || clean_h.is_some() {
+                let nx = rect.x.min(rect.x + rect.width);
+                let ny = rect.y.min(rect.y + rect.height);
+                let nw = clean_w.unwrap_or_else(|| rect.width.abs());
+                let nh = clean_h.unwrap_or_else(|| rect.height.abs());
+                if (rect.x - nx).abs() > 1e-6
+                    || (rect.y - ny).abs() > 1e-6
+                    || (rect.width - nw).abs() > 1e-6
+                    || (rect.height - nh).abs() > 1e-6
+                {
+                    rect.x = nx;
+                    rect.y = ny;
+                    rect.width = nw;
+                    rect.height = nh;
+                    changed = true;
+                }
+            }
+        }
+
+        for arr in &mut draft.arrows {
+            if !self.selected_arrow_ids.contains(&arr.id) {
+                continue;
+            }
+            if let Some(ref next_stroke) = clean_stroke {
+                if arr.stroke != *next_stroke {
+                    arr.stroke.clone_from(next_stroke);
+                    changed = true;
+                }
+            }
+            if let Some(ref next_fill) = clean_fill {
+                if arr.fill != *next_fill {
+                    arr.fill.clone_from(next_fill);
+                    changed = true;
+                }
+            }
+            if let Some(sw) = clean_sw {
+                let prev = arr.stroke_width.unwrap_or(2.0);
+                if (prev - sw).abs() > 1e-6 || arr.stroke_width.is_none() {
+                    arr.stroke_width = Some(sw);
+                    changed = true;
+                }
+            }
+            if let Some(target_len) = clean_len {
+                let dx = arr.x2 - arr.x1;
+                let dy = arr.y2 - arr.y1;
+                let cur_len = dx.hypot(dy);
+                let (ux, uy) = if cur_len > 1e-4 {
+                    (dx / cur_len, dy / cur_len)
+                } else {
+                    (1.0, 0.0)
+                };
+                let nx2 = arr.x1 + ux * target_len;
+                let ny2 = arr.y1 + uy * target_len;
+                if (arr.x2 - nx2).abs() > 1e-6 || (arr.y2 - ny2).abs() > 1e-6 {
+                    arr.x2 = nx2;
+                    arr.y2 = ny2;
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+        snapdraw_core::scene::reconcile_fragment_ownership(&mut draft);
+        self.history.commit(draft.clone());
+        self.scene = draft;
+        self.after_scene_change(true);
+        true
+    }
+
+    /// Return aggregated shape tuning controls across all selected shapes (`None` for pure atoms or text).
+    ///
+    /// Follows standard multi-select inspector rules: any field where all contributing selected shapes
+    /// agree returns [`super::ShapeFieldValue::Same`]; any field where they disagree returns
+    /// [`super::ShapeFieldValue::Mixed`].
+    #[must_use]
+    pub fn selected_shape_tuning_state(
+        &self,
+        default_rect_stroke: &str,
+        default_arrow_stroke: &str,
+    ) -> Option<super::ShapeTuningState> {
+        use super::ShapeFieldValue;
+
+        fn merge_eq<T: PartialEq>(acc: &mut Option<ShapeFieldValue<T>>, val: T) {
+            match acc {
+                None => *acc = Some(ShapeFieldValue::Same(val)),
+                Some(ShapeFieldValue::Same(prev)) if *prev == val => {}
+                Some(_) => *acc = Some(ShapeFieldValue::Mixed),
+            }
+        }
+
+        fn merge_f64(acc: &mut Option<ShapeFieldValue<f64>>, val: f64, eps: f64) {
+            match acc {
+                None => *acc = Some(ShapeFieldValue::Same(val)),
+                Some(ShapeFieldValue::Same(prev)) if (*prev - val).abs() <= eps => {}
+                Some(_) => *acc = Some(ShapeFieldValue::Mixed),
+            }
+        }
+
+        let norm_opt_color = |raw: Option<&str>| -> Option<String> {
+            raw.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+
+        let mut has_rect = false;
+        let mut has_arrow = false;
+        let mut selected_count = 0usize;
+        let mut fill_acc: Option<ShapeFieldValue<Option<String>>> = None;
+        let mut stroke_acc: Option<ShapeFieldValue<String>> = None;
+        let mut sw_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut dashed_acc: Option<ShapeFieldValue<bool>> = None;
+        let mut rw_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut rh_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut alen_acc: Option<ShapeFieldValue<f64>> = None;
+
+        for r in &self.scene.rects {
+            if !self.selected_rect_ids.contains(&r.id) {
+                continue;
+            }
+            has_rect = true;
+            selected_count += 1;
+            merge_eq(&mut fill_acc, norm_opt_color(r.fill.as_deref()));
+            let stroke = norm_opt_color(r.stroke.as_deref())
+                .unwrap_or_else(|| default_rect_stroke.to_ascii_lowercase());
+            merge_eq(&mut stroke_acc, stroke);
+            let sw = r
+                .stroke_width
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.5);
+            merge_f64(&mut sw_acc, sw, 1e-3);
+            merge_eq(&mut dashed_acc, r.dashed);
+            merge_f64(&mut rw_acc, r.width.abs(), 0.5);
+            merge_f64(&mut rh_acc, r.height.abs(), 0.5);
+        }
+
+        for a in &self.scene.arrows {
+            if !self.selected_arrow_ids.contains(&a.id) {
+                continue;
+            }
+            has_arrow = true;
+            selected_count += 1;
+            merge_eq(&mut fill_acc, norm_opt_color(a.fill.as_deref()));
+            let stroke = norm_opt_color(a.stroke.as_deref())
+                .unwrap_or_else(|| default_arrow_stroke.to_ascii_lowercase());
+            merge_eq(&mut stroke_acc, stroke);
+            let sw = a
+                .stroke_width
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(2.0);
+            merge_f64(&mut sw_acc, sw, 1e-3);
+            merge_f64(&mut alen_acc, (a.x2 - a.x1).hypot(a.y2 - a.y1), 0.5);
+        }
+
+        if selected_count == 0 {
+            return None;
+        }
+
+        Some(super::ShapeTuningState {
+            has_rect,
+            has_arrow,
+            selected_count,
+            fill: fill_acc.unwrap_or(ShapeFieldValue::Mixed),
+            stroke: stroke_acc.unwrap_or(ShapeFieldValue::Mixed),
+            stroke_width: sw_acc.unwrap_or(ShapeFieldValue::Mixed),
+            dashed: dashed_acc,
+            rect_width: rw_acc,
+            rect_height: rh_acc,
+            arrow_length: alen_acc,
+        })
+    }
 }

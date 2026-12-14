@@ -482,11 +482,19 @@ fn write_svg_visual_rects(
         } else {
             ""
         };
+        let fill_opacity_attr = if fill != "none"
+            && !fill.trim_start().starts_with("rgba(")
+            && !fill.trim_start().starts_with("hsla(")
+        {
+            r#" fill-opacity="0.14""#
+        } else {
+            ""
+        };
         let esc_stroke = xml_escape(stroke);
         let esc_fill = xml_escape(fill);
         let _ = write!(
             svg,
-            r#"<rect x="{rx:.2}" y="{ry:.2}" width="{rw:.2}" height="{rh:.2}" rx="4" fill="{esc_fill}" stroke="{esc_stroke}" stroke-width="{sw:.2}"{dash}/>"#
+            r#"<rect x="{rx:.2}" y="{ry:.2}" width="{rw:.2}" height="{rh:.2}" rx="4" fill="{esc_fill}"{fill_opacity_attr} stroke="{esc_stroke}" stroke-width="{sw:.2}"{dash}/>"#
         );
         if let Some(lbl) = rect
             .label
@@ -507,7 +515,7 @@ fn write_svg_visual_rects(
 fn write_svg_arrows(
     svg: &mut String,
     scene: &SceneSnapshot,
-    esc_bond: &str,
+    bond_color: &str,
     arrow_filter: Option<&HashSet<String>>,
 ) {
     for r in &scene.arrows {
@@ -520,25 +528,59 @@ fn write_svg_arrows(
         let dy = r.y2 - r.y1;
         let len = dx.hypot(dy);
         if len > 1e-4 {
+            let stroke = r
+                .stroke
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(bond_color);
+            let fill = r
+                .fill
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(stroke);
+            let sw = r
+                .stroke_width
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(2.0);
+            let head_len = r
+                .pointer_length
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(10.0)
+                .max(sw * 2.8)
+                .min(len);
+            let head_half_w = r
+                .pointer_width
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(9.0)
+                .max(sw * 2.4)
+                * 0.5;
+            let esc_stroke = xml_escape(stroke);
+            let esc_fill = xml_escape(fill);
             let ux = dx / len;
             let uy = dy / len;
             let nx = -uy;
             let ny = ux;
-            let hx = r.x2 - ux * 10.0;
-            let hy = r.y2 - uy * 10.0;
+            let shaft_trim = (head_len * 0.85).min(len);
+            let sx2 = r.x2 - ux * shaft_trim;
+            let sy2 = r.y2 - uy * shaft_trim;
+            let hx = r.x2 - ux * head_len;
+            let hy = r.y2 - uy * head_len;
+            if len > shaft_trim + 0.5 {
+                let _ = write!(
+                    svg,
+                    r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{esc_stroke}" stroke-width="{sw:.2}" stroke-linecap="butt"/>"#,
+                    r.x1, r.y1, sx2, sy2,
+                );
+            }
             let _ = write!(
                 svg,
-                r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}"/><polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{esc_bond}" stroke="none"/>"#,
-                r.x1,
-                r.y1,
+                r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{esc_fill}" stroke="none"/>"#,
                 r.x2,
                 r.y2,
-                r.x2,
-                r.y2,
-                hx + nx * 4.5,
-                hy + ny * 4.5,
-                hx - nx * 4.5,
-                hy - ny * 4.5,
+                hx + nx * head_half_w,
+                hy + ny * head_half_w,
+                hx - nx * head_half_w,
+                hy - ny * head_half_w,
             );
         }
     }
@@ -856,7 +898,7 @@ fn export_scene_svg_internal(
         write_svg_arrows(
             &mut svg,
             scene,
-            &esc_bond,
+            bond_color,
             matches!(scope, ExportScope::Selection { .. })
                 .then_some(filters.arrows)
                 .flatten(),

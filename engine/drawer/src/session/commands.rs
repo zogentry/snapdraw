@@ -1,5 +1,5 @@
 use super::annotations::VisualRectSpec;
-use super::{BondStyleName, DrawerError, DrawerSession, OverlayRequest};
+use super::{BondStyleName, DrawerError, DrawerSession, OverlayRequest, ShapeStylePatch};
 use crate::export::{export_scene_cdxml, export_scene_sdf};
 use crate::help_tour::search_help_categories;
 use serde_json::{json, Value};
@@ -78,6 +78,7 @@ impl DrawerSession {
                 let cleared = self.clear_visual_rects();
                 Ok(json!({ "cleared": cleared, "rectCount": self.scene.rects.len() }))
             }
+            "shape.style" => self.cmd_shape_style(args),
             "text.update" => self.cmd_text_update(args),
             "text.delete" => self.cmd_text_delete(args),
             "text.insertStyled" => self.cmd_text_insert_styled(args),
@@ -525,6 +526,45 @@ impl DrawerSession {
         Ok(json!({
             "id": id,
             "rectCount": self.scene.rects.len(),
+        }))
+    }
+
+    fn cmd_shape_style(&mut self, args: &Value) -> Result<Value, DrawerError> {
+        let mut patch = ShapeStylePatch::default();
+        if let Some(stroke) = args.get("stroke").and_then(Value::as_str) {
+            patch.stroke = Some(Some(stroke.to_owned()));
+        }
+        if args.get("clearFill").and_then(Value::as_bool) == Some(true) {
+            patch.fill = Some(None);
+        } else if let Some(v) = args.get("fill") {
+            if v.is_null() {
+                patch.fill = Some(None);
+            } else if let Some(s) = v.as_str() {
+                patch.fill = Some(Some(s.to_owned()));
+            }
+        }
+        if let Some(sw) = args.get("strokeWidth").and_then(Value::as_f64) {
+            patch.stroke_width = Some(sw);
+        }
+        if let Some(dashed) = args.get("dashed").and_then(Value::as_bool) {
+            patch.dashed = Some(dashed);
+        }
+        if let Some(w) = args.get("width").and_then(Value::as_f64) {
+            patch.width = Some(w);
+        }
+        if let Some(h) = args.get("height").and_then(Value::as_f64) {
+            patch.height = Some(h);
+        }
+        if let Some(l) = args.get("arrowLength").and_then(Value::as_f64) {
+            patch.arrow_length = Some(l);
+        }
+        let changed = self.update_selected_shapes(patch);
+        let sel_rects: Vec<&str> = self.selected_rect_ids.iter().map(String::as_str).collect();
+        let sel_arrows: Vec<&str> = self.selected_arrow_ids.iter().map(String::as_str).collect();
+        Ok(json!({
+            "changed": changed,
+            "selectedRectIds": sel_rects,
+            "selectedArrowIds": sel_arrows,
         }))
     }
 
