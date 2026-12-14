@@ -1,5 +1,5 @@
 use super::{DrawerError, DrawerSession, InteractionState, OverlayRequest, RotateSession};
-use crate::render_cache::estimate_text_box_size;
+use crate::render_cache::estimate_text_box_size_styled;
 use snapdraw_core::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
@@ -284,7 +284,17 @@ impl DrawerSession {
         let size = Some(self.style.text_font_size_px);
         let family = Some(self.style.text_font_family.clone());
         let fill = self.style.text_color.clone();
-        self.commit_new_text(x, y, content, size, family, fill)
+        self.commit_new_text_styled(
+            x,
+            y,
+            content,
+            size,
+            family,
+            fill,
+            self.style.text_bold,
+            self.style.text_italic,
+            false,
+        )
     }
 
     /// Return `[x, y, width, height]` for a [`TextNode`] using `render_cache` when available
@@ -298,7 +308,11 @@ impl DrawerSession {
         {
             return [txt.x, txt.y, tb.width, tb.height];
         }
-        let (w, h) = estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+        let (w, h) = estimate_text_box_size_styled(
+            &txt.content,
+            txt.font_size.unwrap_or(self.style.text_font_size_px),
+            txt.bold,
+        );
         [txt.x, txt.y, w, h]
     }
 
@@ -335,6 +349,33 @@ impl DrawerSession {
         font_family: Option<String>,
         fill: Option<String>,
     ) -> Result<String, DrawerError> {
+        self.commit_new_text_styled(
+            wx,
+            wy,
+            content,
+            font_size,
+            font_family,
+            fill,
+            false,
+            false,
+            false,
+        )
+    }
+
+    /// Create a new [`TextNode`] with explicit `bold`/`italic`/`underline` styling at `(wx, wy)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_new_text_styled(
+        &mut self,
+        wx: f64,
+        wy: f64,
+        content: &str,
+        font_size: Option<f64>,
+        font_family: Option<String>,
+        fill: Option<String>,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+    ) -> Result<String, DrawerError> {
         if !wx.is_finite() || !wy.is_finite() {
             return Err(DrawerError::InvalidInput(
                 "Text coordinates must be finite.".to_owned(),
@@ -358,6 +399,9 @@ impl DrawerSession {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             fill: fill.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            bold,
+            italic,
+            underline,
         };
         self.active_editing_text_id = None;
         self.commit_mutation(|draft| draft.texts.push(node));
@@ -671,7 +715,11 @@ impl DrawerSession {
         }
         for txt in &mut self.scene.texts {
             if let Some(&orig) = session.origin_texts.get(&txt.id) {
-                let (w, h) = estimate_text_box_size(&txt.content, txt.font_size.unwrap_or(16.0));
+                let (w, h) = estimate_text_box_size_styled(
+                    &txt.content,
+                    txt.font_size.unwrap_or(self.style.text_font_size_px),
+                    txt.bold,
+                );
                 let p = rotate_pt(Point::new(orig.x + w * 0.5, orig.y + h * 0.5));
                 txt.x = p.x - w * 0.5;
                 txt.y = p.y - h * 0.5;
@@ -962,5 +1010,188 @@ impl DrawerSession {
             rect_height: rh_acc,
             arrow_length: alen_acc,
         })
+    }
+
+    /// Apply a partial typography/color update across all selected free-text annotations
+    /// as one atomic undoable edit. Returns `false` if nothing changed.
+    pub fn update_selected_texts(&mut self, patch: super::TextStylePatch) -> bool {
+        if self.selected_text_ids.is_empty() {
+            return false;
+        }
+        let clean_fill = patch.fill.as_ref().map(|opt| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let clean_size = patch
+            .font_size
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(8.0, 72.0));
+        let clean_family = patch
+            .font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let mut draft = self.scene.clone();
+        let mut changed = false;
+
+        for txt in &mut draft.texts {
+            if !self.selected_text_ids.contains(&txt.id) {
+                continue;
+            }
+            if let Some(ref next_fill) = clean_fill {
+                if txt.fill != *next_fill {
+                    txt.fill.clone_from(next_fill);
+                    changed = true;
+                }
+            }
+            if let Some(size) = clean_size {
+                let prev = txt
+                    .font_size
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(self.style.text_font_size_px);
+                if (prev - size).abs() > 1e-6 {
+                    txt.font_size = Some(size);
+                    changed = true;
+                }
+            }
+            if let Some(ref fam) = clean_family {
+                if txt.font_family.as_deref() != Some(fam.as_str()) {
+                    txt.font_family = Some(fam.clone());
+                    changed = true;
+                }
+            }
+            if let Some(b) = patch.bold {
+                if txt.bold != b {
+                    txt.bold = b;
+                    changed = true;
+                }
+            }
+            if let Some(i) = patch.italic {
+                if txt.italic != i {
+                    txt.italic = i;
+                    changed = true;
+                }
+            }
+            if let Some(u) = patch.underline {
+                if txt.underline != u {
+                    txt.underline = u;
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+        snapdraw_core::scene::reconcile_fragment_ownership(&mut draft);
+        self.history.commit(draft.clone());
+        self.scene = draft;
+        self.after_scene_change(true);
+        true
+    }
+
+    /// Return aggregated text formatting controls across all selected free-text annotations
+    /// (`None` when no text annotations are selected).
+    #[must_use]
+    pub fn selected_text_tuning_state(
+        &self,
+        _default_color: &str,
+    ) -> Option<super::TextTuningState> {
+        use super::ShapeFieldValue;
+
+        fn merge_eq<T: PartialEq>(acc: &mut Option<ShapeFieldValue<T>>, val: T) {
+            match acc {
+                None => *acc = Some(ShapeFieldValue::Same(val)),
+                Some(ShapeFieldValue::Same(prev)) if *prev == val => {}
+                Some(_) => *acc = Some(ShapeFieldValue::Mixed),
+            }
+        }
+
+        fn merge_f64(acc: &mut Option<ShapeFieldValue<f64>>, val: f64, eps: f64) {
+            match acc {
+                None => *acc = Some(ShapeFieldValue::Same(val)),
+                Some(ShapeFieldValue::Same(prev)) if (*prev - val).abs() <= eps => {}
+                Some(_) => *acc = Some(ShapeFieldValue::Mixed),
+            }
+        }
+
+        let norm_opt_color = |raw: Option<&str>| -> Option<String> {
+            raw.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+
+        let mut selected_count = 0usize;
+        let mut fill_acc: Option<ShapeFieldValue<Option<String>>> = None;
+        let mut size_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut family_acc: Option<ShapeFieldValue<String>> = None;
+        let mut bold_acc: Option<ShapeFieldValue<bool>> = None;
+        let mut italic_acc: Option<ShapeFieldValue<bool>> = None;
+        let mut underline_acc: Option<ShapeFieldValue<bool>> = None;
+
+        for t in &self.scene.texts {
+            if !self.selected_text_ids.contains(&t.id) {
+                continue;
+            }
+            selected_count += 1;
+            merge_eq(&mut fill_acc, norm_opt_color(t.fill.as_deref()));
+            let size = t
+                .font_size
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(self.style.text_font_size_px);
+            merge_f64(&mut size_acc, size, 1e-3);
+            let raw_fam = t
+                .font_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.style.text_font_family);
+            merge_eq(&mut family_acc, canonical_text_font_family(raw_fam));
+            merge_eq(&mut bold_acc, t.bold);
+            merge_eq(&mut italic_acc, t.italic);
+            merge_eq(&mut underline_acc, t.underline);
+        }
+
+        if selected_count == 0 {
+            return None;
+        }
+
+        Some(super::TextTuningState {
+            selected_count,
+            fill: fill_acc.unwrap_or(ShapeFieldValue::Mixed),
+            font_size: size_acc.unwrap_or(ShapeFieldValue::Mixed),
+            font_family: family_acc.unwrap_or(ShapeFieldValue::Mixed),
+            bold: bold_acc.unwrap_or(ShapeFieldValue::Mixed),
+            italic: italic_acc.unwrap_or(ShapeFieldValue::Mixed),
+            underline: underline_acc.unwrap_or(ShapeFieldValue::Mixed),
+        })
+    }
+}
+
+fn canonical_text_font_family(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "inter, system-ui, -apple-system, sans-serif"
+        || lower == "inter, system-ui, sans-serif"
+        || lower == "sans"
+        || lower == "sans-serif"
+    {
+        "Inter, system-ui, sans-serif".to_owned()
+    } else if lower == "ui-monospace, sfmono-regular, menlo, monospace"
+        || lower == "mono"
+        || lower == "monospace"
+    {
+        "ui-monospace, SFMono-Regular, Menlo, monospace".to_owned()
+    } else if lower == "georgia, serif"
+        || lower == r#"georgia, "times new roman", serif"#
+        || lower == "serif"
+    {
+        r#"Georgia, "Times New Roman", serif"#.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }

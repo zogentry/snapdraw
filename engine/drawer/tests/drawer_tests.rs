@@ -2049,6 +2049,9 @@ fn v3_save_load_roundtrip_preserves_every_scene_field_and_snapshot() {
             font_size: Some(18.0),
             font_family: Some("Georgia, serif".to_owned()),
             fill: Some("#2563eb".to_owned()),
+            bold: false,
+            italic: false,
+            underline: false,
         },
         TextNode {
             id: "text-2".to_owned(),
@@ -2058,6 +2061,9 @@ fn v3_save_load_roundtrip_preserves_every_scene_field_and_snapshot() {
             font_size: None,
             font_family: None,
             fill: None,
+            bold: false,
+            italic: false,
+            underline: false,
         },
     ];
 
@@ -4592,4 +4598,166 @@ fn shape_handle_drag_resizes_rect_and_arrow_with_shift_snap_escape_and_undo() {
     assert!(sess.undo());
     assert!((sess.scene.arrows[0].x2 - hx).abs() < 1e-6);
     assert!((sess.scene.arrows[0].y2 - hy).abs() < 1e-6);
+}
+
+#[test]
+fn text_tuning_updates_styles_clamps_skips_noops_and_handles_mixed_selection() {
+    use snapdraw_drawer::{TextStylePatch, TextTuningState};
+
+    let mut sess = DrawerSession::default();
+    let t1_res = sess.execute_drawer_command(
+        "draw.text",
+        &json!({ "content": "Pd(OAc)2, 80 °C", "x": 140.0, "y": 110.0 }),
+    );
+    assert!(t1_res.ok);
+    let t1_id = t1_res.result.unwrap()["id"].as_str().unwrap().to_owned();
+
+    let rect_res = sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 80.0, "y": 80.0, "width": 120.0, "height": 80.0 }),
+    );
+    let rect_id = rect_res.result.unwrap()["id"].as_str().unwrap().to_owned();
+
+    // Selecting only a shape keeps text tuning hidden (`None`).
+    sess.select_rects(std::slice::from_ref(&rect_id));
+    assert!(sess.selected_text_tuning_state("#111827").is_none());
+
+    // Selecting text exposes default TextTuningState.
+    sess.select_texts(std::slice::from_ref(&t1_id));
+    let st0: TextTuningState = sess
+        .selected_text_tuning_state("#111827")
+        .expect("selected text should expose TextTuningState");
+    assert_eq!(st0.selected_count, 1);
+    assert_eq!(st0.fill, ShapeFieldValue::Same(None));
+    assert_eq!(st0.font_size, ShapeFieldValue::Same(16.0));
+    assert_eq!(
+        st0.font_family,
+        ShapeFieldValue::Same("Inter, system-ui, sans-serif".to_owned())
+    );
+    assert_eq!(st0.bold, ShapeFieldValue::Same(false));
+    assert_eq!(st0.italic, ShapeFieldValue::Same(false));
+    assert_eq!(st0.underline, ShapeFieldValue::Same(false));
+
+    // Apply formatting + clamping (240 -> 72, 2 -> 8) and skip duplicate no-op.
+    assert!(sess.update_selected_texts(TextStylePatch {
+        fill: Some(Some("#2563eb".to_owned())),
+        font_size: Some(240.0),
+        font_family: Some(r#"Georgia, "Times New Roman", serif"#.to_owned()),
+        bold: Some(true),
+        italic: Some(true),
+        underline: Some(true),
+    }));
+    assert!((sess.scene.texts[0].font_size.unwrap() - 72.0).abs() < 1e-6);
+    assert!(sess.update_selected_texts(TextStylePatch {
+        font_size: Some(2.0),
+        ..Default::default()
+    }));
+    assert!((sess.scene.texts[0].font_size.unwrap() - 8.0).abs() < 1e-6);
+    assert!(sess.update_selected_texts(TextStylePatch {
+        font_size: Some(22.0),
+        ..Default::default()
+    }));
+    assert!(!sess.update_selected_texts(TextStylePatch {
+        fill: Some(Some("#2563eb".to_owned())),
+        font_size: Some(22.0),
+        font_family: Some(r#"Georgia, "Times New Roman", serif"#.to_owned()),
+        bold: Some(true),
+        italic: Some(true),
+        underline: Some(true),
+    }));
+
+    // Editing content via text.update preserves bold/italic/underline.
+    let upd = sess.execute_drawer_command(
+        "text.update",
+        &json!({ "id": t1_id, "content": "Pd2(dba)3, 90 °C" }),
+    );
+    assert!(upd.ok);
+    assert!(
+        sess.scene.texts[0].bold && sess.scene.texts[0].italic && sess.scene.texts[0].underline
+    );
+
+    // Clear color -> None + Undo/Redo works atomically.
+    sess.select_texts(std::slice::from_ref(&t1_id));
+    let clear_res = sess.execute_drawer_command("text.style", &json!({ "clearFill": true }));
+    assert!(clear_res.ok);
+    assert_eq!(sess.scene.texts[0].fill, None);
+    assert!(sess.undo());
+    assert_eq!(sess.scene.texts[0].fill.as_deref(), Some("#2563eb"));
+    assert!(sess.redo());
+    assert_eq!(sess.scene.texts[0].fill, None);
+
+    // Re-apply explicit fill and verify SVG & PNG SVG emit bold/italic/underline attributes.
+    assert!(sess.update_selected_texts(TextStylePatch {
+        fill: Some(Some("#2563eb".to_owned())),
+        ..Default::default()
+    }));
+    let cache = sess.ensure_render_cache_headless().clone();
+    let svg = export_scene_svg_scoped(&sess.scene, &cache, false, "#111827", "", ExportScope::All);
+    assert!(svg.contains(r#"font-weight="bold""#), "{svg}");
+    assert!(svg.contains(r#"font-style="italic""#), "{svg}");
+    assert!(svg.contains(r#"text-decoration="underline""#), "{svg}");
+    let png_svg = export_scene_png_svg(&sess.scene, &cache, ExportScope::All);
+    assert!(
+        png_svg.contains(r#"font-weight="bold""#)
+            && png_svg.contains(r#"font-style="italic""#)
+            && png_svg.contains(r#"text-decoration="underline""#),
+        "{png_svg}"
+    );
+
+    // Copy/paste & duplicate preserve bold/italic/underline.
+    assert!(sess.copy_selection());
+    assert!(sess.paste_clipboard().is_ok());
+    assert_eq!(sess.scene.texts.len(), 2);
+    assert!(
+        sess.scene.texts[1].bold && sess.scene.texts[1].italic && sess.scene.texts[1].underline
+    );
+
+    // Multi-select texts with diverging styles -> Mixed -> align both cleanly.
+    let t2_res = sess.execute_drawer_command(
+        "draw.text",
+        &json!({
+            "content": "THF, 12 h",
+            "x": 260.0,
+            "y": 160.0,
+            "fontSize": 14.0,
+            "fontFamily": "ui-monospace, SFMono-Regular, Menlo, monospace",
+            "bold": false,
+            "italic": false,
+            "underline": false,
+        }),
+    );
+    let t2_id = t2_res.result.unwrap()["id"].as_str().unwrap().to_owned();
+    sess.select_texts(&[t1_id.clone(), t2_id.clone()]);
+    let mixed = sess
+        .selected_text_tuning_state("#111827")
+        .expect("multi-selected texts expose state");
+    assert_eq!(mixed.selected_count, 2);
+    assert_eq!(mixed.fill, ShapeFieldValue::Mixed);
+    assert_eq!(mixed.font_size, ShapeFieldValue::Mixed);
+    assert_eq!(mixed.font_family, ShapeFieldValue::Mixed);
+    assert_eq!(mixed.bold, ShapeFieldValue::Mixed);
+    assert_eq!(mixed.italic, ShapeFieldValue::Mixed);
+    assert_eq!(mixed.underline, ShapeFieldValue::Mixed);
+
+    // Align bold + size -> Mixed becomes Same while untouched fields remain Mixed.
+    assert!(sess.update_selected_texts(TextStylePatch {
+        bold: Some(true),
+        font_size: Some(18.0),
+        ..Default::default()
+    }));
+    let aligned = sess.selected_text_tuning_state("#111827").unwrap();
+    assert_eq!(aligned.bold, ShapeFieldValue::Same(true));
+    assert_eq!(aligned.font_size, ShapeFieldValue::Same(18.0));
+    assert_eq!(aligned.italic, ShapeFieldValue::Mixed);
+
+    // Simultaneous shape + text selection exposes BOTH tuning states independently.
+    let sel_both = sess.execute_drawer_command(
+        "selection.set",
+        &json!({ "rectIds": [rect_id], "textIds": [t1_id, t2_id] }),
+    );
+    assert!(sel_both.ok);
+    assert!(sess
+        .selected_shape_tuning_state("#10b981", "#111827")
+        .is_some());
+    assert!(sess.selected_text_tuning_state("#111827").is_some());
 }

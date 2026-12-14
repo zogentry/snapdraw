@@ -242,12 +242,18 @@ pub fn estimate_anchored_label_box(
 /// Pure-Rust fallback bounding box `(width, height)` for a free-text annotation.
 #[must_use]
 pub fn estimate_text_box_size(content: &str, font_size: f64) -> (f64, f64) {
+    estimate_text_box_size_styled(content, font_size, false)
+}
+
+/// Pure-Rust fallback bounding box `(width, height)` accounting for bold glyph width.
+#[must_use]
+pub fn estimate_text_box_size_styled(content: &str, font_size: f64, bold: bool) -> (f64, f64) {
     let size = if font_size.is_finite() && font_size > 0.0 {
         font_size
     } else {
         16.0
     };
-    let char_unit = size * 0.62;
+    let char_unit = size * if bold { 0.66 } else { 0.62 };
     let mut lines = 0usize;
     let mut max_w = 0.0_f64;
     for line in content.split('\n') {
@@ -261,21 +267,23 @@ pub fn estimate_text_box_size(content: &str, font_size: f64) -> (f64, f64) {
 
 fn collect_text_boxes(
     scene: &SceneSnapshot,
-    measure_text: &mut impl FnMut(&str, f64, &str) -> (f64, f64),
+    default_font_size: f64,
+    default_font_family: &str,
+    measure_text: &mut impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
 ) -> BTreeMap<String, PlacedTextBox> {
     let mut text_boxes = BTreeMap::new();
     for txt in &scene.texts {
         let size = txt
             .font_size
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(16.0);
+            .unwrap_or(default_font_size);
         let family = txt
             .font_family
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(ATOM_FONT_FAMILY);
-        let (raw_w, raw_h) = measure_text(&txt.content, size, family);
+            .unwrap_or(default_font_family);
+        let (raw_w, raw_h) = measure_text(&txt.content, size, family, txt.bold, txt.italic);
         let width = if raw_w.is_finite() && raw_w > 0.0 {
             raw_w
         } else {
@@ -851,9 +859,12 @@ pub fn build_render_cache(
     revision: u64,
     measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
 ) -> RenderCache {
-    build_render_cache_with_text(scene, revision, measure_box, |content, font_size, _| {
-        estimate_text_box_size(content, font_size)
-    })
+    build_render_cache_with_styled_text(
+        scene,
+        revision,
+        measure_box,
+        |content, font_size, _, bold, _| estimate_text_box_size_styled(content, font_size, bold),
+    )
 }
 
 /// Build a full [`RenderCache`] with both atom label clearance measurement and
@@ -863,6 +874,37 @@ pub fn build_render_cache_with_text(
     revision: u64,
     measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
     mut measure_text: impl FnMut(&str, f64, &str) -> (f64, f64),
+) -> RenderCache {
+    build_render_cache_with_styled_text(scene, revision, measure_box, move |c, s, fam, _, _| {
+        measure_text(c, s, fam)
+    })
+}
+
+/// Build a full [`RenderCache`] with both atom label clearance measurement and
+/// style-aware free-text measurement `(content, font_size, font_family, bold, italic)`.
+pub fn build_render_cache_with_styled_text(
+    scene: &SceneSnapshot,
+    revision: u64,
+    measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
+    measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
+) -> RenderCache {
+    build_render_cache_inner(
+        scene,
+        revision,
+        16.0,
+        ATOM_FONT_FAMILY,
+        measure_box,
+        measure_text,
+    )
+}
+
+fn build_render_cache_inner(
+    scene: &SceneSnapshot,
+    revision: u64,
+    default_font_size: f64,
+    default_font_family: &str,
+    measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
+    mut measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
 ) -> RenderCache {
     let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
     let mut adj: HashMap<AtomId, Vec<AtomId>> = HashMap::with_capacity(scene.atoms.len());
@@ -884,7 +926,12 @@ pub fn build_render_cache_with_text(
         }
     }
 
-    let text_boxes = collect_text_boxes(scene, &mut measure_text);
+    let text_boxes = collect_text_boxes(
+        scene,
+        default_font_size,
+        default_font_family,
+        &mut measure_text,
+    );
     let (bond_shapes, bond_orients, bond_obstacles) = build_bond_obstacles(scene, &by_id, &adj);
     let PlacementOutputs {
         formatted_labels,
@@ -1357,9 +1404,34 @@ pub fn build_render_cache_with_style(
     revision: u64,
     style: &EditorStyleSettings,
     measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
-    measure_text: impl FnMut(&str, f64, &str) -> (f64, f64),
+    mut measure_text: impl FnMut(&str, f64, &str) -> (f64, f64),
 ) -> RenderCache {
-    let mut cache = build_render_cache_with_text(scene, revision, measure_box, measure_text);
+    build_render_cache_with_style_and_styled_text(
+        scene,
+        revision,
+        style,
+        measure_box,
+        move |c, s, fam, _, _| measure_text(c, s, fam),
+    )
+}
+
+/// Build a [`RenderCache`] honoring [`EditorStyleSettings`] with style-aware text measurement.
+#[must_use]
+pub fn build_render_cache_with_style_and_styled_text(
+    scene: &snapdraw_core::model::SceneSnapshot,
+    revision: u64,
+    style: &EditorStyleSettings,
+    measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
+    measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
+) -> RenderCache {
+    let mut cache = build_render_cache_inner(
+        scene,
+        revision,
+        style.text_font_size_px,
+        &style.text_font_family,
+        measure_box,
+        measure_text,
+    );
     let pad_delta = style.label_clearance_px - ATOM_LABEL_PAD_X;
     if pad_delta.abs() > 1e-6 {
         for rect in cache.atom_clip_rects.values_mut() {
@@ -1548,6 +1620,9 @@ mod tests {
             font_size: Some(16.0),
             font_family: None,
             fill: None,
+            bold: false,
+            italic: false,
+            underline: false,
         });
 
         let cache = build_render_cache(&scene, 1, |el, txt, chg, ar| {

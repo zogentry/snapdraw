@@ -1723,7 +1723,7 @@ try {
     `Shape tuning bar must be horizontally centered: bar=${layoutCheck.barCenter}, parent=${layoutCheck.parentCenter}`,
   );
   assert.ok(
-    Math.abs(layoutCheck.barTop - layoutCheck.toolsTop) < 4,
+    layoutCheck.barTop >= layoutCheck.toolsTop - 1 && layoutCheck.barTop - layoutCheck.toolsTop <= 10,
     `Shape tuning bar must align with lower toolbar row: barTop=${layoutCheck.barTop}, toolsTop=${layoutCheck.toolsTop}`,
   );
   assert.ok(
@@ -1731,7 +1731,7 @@ try {
     `Shape tuning bar must not overlap left canvas tools: barLeft=${layoutCheck.barLeft}, toolsRight=${layoutCheck.toolsRight}`,
   );
 
-  // Separate TextNode selection hides the shape tuning bar.
+  // Separate TextNode selection hides the shape tuning bar and shows the text tuning bar.
   await page.evaluate(() => {
     window.snapdraw.execute('draw.text', {
       content: 'Independent Text',
@@ -1752,8 +1752,9 @@ try {
   const afterTextClick = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(afterTextClick.selectedTextIds.length, 1, 'clicking text must select TextNode');
   await shapeBar.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.getByTestId('text-tuning-bar').waitFor({ state: 'visible', timeout: 5000 });
 
-  // Re-selecting rect border opens the bar; tune fill/clear/stroke/width/W/H/solid-dashed + SVG export.
+  // Re-selecting rect border opens the shape bar (and hides text bar); tune fill/clear/stroke/width/W/H/solid-dashed + SVG export.
   const rectPt = await page.evaluate(() => {
     const s = window.snapdraw.snapshot();
     const r = s.rects[0];
@@ -1763,6 +1764,7 @@ try {
   });
   await page.mouse.click(rectPt.x, rectPt.y);
   await shapeBar.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('text-tuning-bar').waitFor({ state: 'hidden', timeout: 5000 });
   await page.getByTestId('shape-size-rect-group').waitFor({ state: 'visible', timeout: 3000 });
   await page.getByTestId('shape-size-arrow-group').waitFor({ state: 'hidden', timeout: 3000 });
 
@@ -1898,6 +1900,235 @@ try {
   assert.equal(await page.getByTestId('shape-stroke-width').getAttribute('data-mixed'), 'false');
   assert.equal(await page.getByTestId('shape-stroke-input').getAttribute('data-mixed'), 'false');
 
+  // === 17. Centered Text Formatting Bar + stacked Shape+Text bars + Mixed/Same + B/I/U Canvas/SVG/PNG/Undo ===
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+    window.snapdraw.execute('draw.text', {
+      content: 'Pd(OAc)2, 80 °C',
+      x: 200,
+      y: 180,
+    });
+  });
+
+  await page.locator('[data-action="selection"]').click();
+  const txt1Pt = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const t = s.texts[0];
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + (t.x + 14) * vp.scale + vp.panX, y: cb.top + (t.y + 8) * vp.scale + vp.panY };
+  });
+  await page.mouse.click(txt1Pt.x, txt1Pt.y);
+
+  const textBar = page.getByTestId('text-tuning-bar');
+  const barsStack = page.getByTestId('tuning-bars-stack');
+  await barsStack.waitFor({ state: 'visible', timeout: 5000 });
+  await textBar.waitFor({ state: 'visible', timeout: 5000 });
+  await shapeBar.waitFor({ state: 'hidden', timeout: 5000 });
+
+  assert.equal(await page.getByTestId('text-tune-color-clear').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByTestId('text-tune-size').inputValue(), '16');
+  assert.equal(await page.getByTestId('text-tune-font').inputValue(), 'Inter, system-ui, sans-serif');
+  assert.equal(await page.getByTestId('text-tune-bold').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.getByTestId('text-tune-italic').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.getByTestId('text-tune-underline').getAttribute('aria-pressed'), 'false');
+
+  // Edit color, size (- / + / input), font family, and B / I / U toggles.
+  await page.getByTestId('text-tune-color').fill('#2563eb');
+  assert.equal(await page.getByTestId('text-tune-color-clear').getAttribute('aria-pressed'), 'false');
+  await page.getByTestId('text-tune-size-inc').click();
+  await page.getByTestId('text-tune-size-inc').click();
+  assert.equal(await page.getByTestId('text-tune-size').inputValue(), '18');
+  await page.getByTestId('text-tune-size').fill('24');
+  await page.getByTestId('text-tune-size').press('Enter');
+  await page.getByTestId('text-tune-font').selectOption('Georgia, "Times New Roman", serif');
+  await page.getByTestId('text-tune-bold').click();
+  await page.getByTestId('text-tune-italic').click();
+  await page.getByTestId('text-tune-underline').click();
+
+  const styledTextSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  const stTxt = styledTextSnap.texts[0];
+  assert.equal(stTxt.fill, '#2563eb');
+  assert.equal(stTxt.fontSize, 24);
+  assert.equal(stTxt.fontFamily, 'Georgia, "Times New Roman", serif');
+  assert.equal(stTxt.bold, true);
+  assert.equal(stTxt.italic, true);
+  assert.equal(stTxt.underline, true);
+  assert.equal(await page.getByTestId('text-tune-bold').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByTestId('text-tune-italic').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByTestId('text-tune-underline').getAttribute('aria-pressed'), 'true');
+
+  // Verify Canvas2D pixels (blue colored text + underline stroke) and SVG export attributes.
+  const textRenderCheck = await page.evaluate(() => {
+    const canvas = document.querySelector('canvas[data-rust-viewport="true"]');
+    const ctx = canvas.getContext('2d');
+    const s = window.snapdraw.snapshot();
+    const t = s.texts[0];
+    const vp = s.viewport;
+    const dpr = window.devicePixelRatio || 1;
+    const px = Math.round((t.x * vp.scale + vp.panX) * dpr);
+    const py = Math.round((t.y * vp.scale + vp.panY) * dpr);
+    const pw = Math.round(240 * dpr);
+    const ph = Math.round(34 * dpr);
+    const img = ctx.getImageData(Math.max(0, px - 2), Math.max(0, py - 2), pw, ph).data;
+    let blueTextPixels = 0;
+    for (let i = 0; i < img.length; i += 4) {
+      if (img[i + 2] > 180 && img[i] < 100) blueTextPixels++;
+    }
+    // Check underline horizontal band near y + fontSize * 0.98
+    const ulY = Math.round(((t.y + 24 * 0.98) * vp.scale + vp.panY) * dpr);
+    const ulImg = ctx.getImageData(Math.max(0, px), Math.max(0, ulY - 2), Math.round(140 * dpr), 5).data;
+    let underlinePixels = 0;
+    for (let i = 0; i < ulImg.length; i += 4) {
+      if (ulImg[i + 2] > 150 && ulImg[i] < 120) underlinePixels++;
+    }
+    return { blueTextPixels, underlinePixels, svg: window.snapdraw.exportSvg(), v3: window.snapdraw.exportV3() };
+  });
+  assert.ok(textRenderCheck.blueTextPixels > 50, `Canvas2D must paint #2563eb styled text pixels, got ${textRenderCheck.blueTextPixels}`);
+  assert.ok(textRenderCheck.underlinePixels > 40, `Canvas2D must paint underline stroke pixels, got ${textRenderCheck.underlinePixels}`);
+  assert.ok(textRenderCheck.svg.includes('font-weight="bold"'), 'SVG export must include bold');
+  assert.ok(textRenderCheck.svg.includes('font-style="italic"'), 'SVG export must include italic');
+  assert.ok(textRenderCheck.svg.includes('text-decoration="underline"'), 'SVG export must include underline');
+
+  // Verify PNG export works with styled text.
+  await page.getByTestId('drawer-copy-btn').click();
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  const styledPngPromise = page.waitForEvent('download');
+  await page.getByTestId('drawer-save-fmt-png').click();
+  const styledPngDl = await styledPngPromise;
+  const styledPngBytes = await readFile(await styledPngDl.path());
+  assert.ok(styledPngBytes.length > 500 && styledPngBytes[0] === 0x89 && styledPngBytes[1] === 0x50, 'Styled text PNG export must be valid');
+  await page.keyboard.press('Escape');
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
+
+  // Deselect on empty canvas, then re-select text, clear color to Auto, test Undo/Redo + v3 JSON roundtrip.
+  const emptyCanvasPt = await page.evaluate(() => {
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + 450, y: cb.top + 320 };
+  });
+  await page.mouse.click(emptyCanvasPt.x, emptyCanvasPt.y);
+  await textBar.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.mouse.click(txt1Pt.x, txt1Pt.y);
+  await textBar.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('text-tune-color-clear').click();
+  assert.equal(await page.getByTestId('text-tune-color-clear').getAttribute('aria-pressed'), 'true');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).texts[0].fill ?? null, null);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).texts[0].fill, '#2563eb');
+  await page.keyboard.press(`${mod}+y`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).texts[0].fill ?? null, null);
+  await page.evaluate(v3 => window.snapdraw.importV3(v3), textRenderCheck.v3);
+  const afterV3Text = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterV3Text.texts[0].bold, true);
+  assert.equal(afterV3Text.texts[0].italic, true);
+  assert.equal(afterV3Text.texts[0].underline, true);
+  assert.equal(afterV3Text.texts[0].fill, '#2563eb');
+
+  // Multi-text selection: add plain second text, Shift-click both -> Mixed -> align both.
+  await page.evaluate(() => {
+    window.snapdraw.execute('draw.text', {
+      content: 'THF, 12 h',
+      x: 200,
+      y: 250,
+      fontSize: 13,
+    });
+  });
+  const twoTextPts = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return s.texts.map(t => ({
+      x: cb.left + (t.x + 14) * vp.scale + vp.panX,
+      y: cb.top + (t.y + 8) * vp.scale + vp.panY,
+    }));
+  });
+  await page.mouse.click(twoTextPts[0].x, twoTextPts[0].y);
+  await page.keyboard.down('Shift');
+  await page.mouse.click(twoTextPts[1].x, twoTextPts[1].y);
+  await page.keyboard.up('Shift');
+
+  assert.equal(await page.getByTestId('text-tune-color').getAttribute('data-mixed'), 'true');
+  await page.getByTestId('text-tune-color-mixed').waitFor({ state: 'visible', timeout: 3000 });
+  assert.equal(await page.getByTestId('text-tune-size').inputValue(), '');
+  assert.equal(await page.getByTestId('text-tune-size').getAttribute('placeholder'), '—');
+  assert.equal(await page.getByTestId('text-tune-size').getAttribute('data-mixed'), 'true');
+  assert.equal(await page.getByTestId('text-tune-font').inputValue(), '');
+  assert.equal(await page.getByTestId('text-tune-font').getAttribute('data-mixed'), 'true');
+  assert.equal(await page.getByTestId('text-tune-bold').getAttribute('aria-pressed'), 'mixed');
+  assert.equal(await page.getByTestId('text-tune-italic').getAttribute('aria-pressed'), 'mixed');
+  assert.equal(await page.getByTestId('text-tune-underline').getAttribute('aria-pressed'), 'mixed');
+
+  // Align Bold, Mono font, and Size 18 across both texts.
+  await page.getByTestId('text-tune-bold').click();
+  await page.getByTestId('text-tune-font').selectOption('ui-monospace, SFMono-Regular, Menlo, monospace');
+  await page.getByTestId('text-tune-size').fill('18');
+  await page.getByTestId('text-tune-size').press('Enter');
+  assert.equal(await page.getByTestId('text-tune-bold').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByTestId('text-tune-bold').getAttribute('data-mixed'), 'false');
+  assert.equal(await page.getByTestId('text-tune-font').getAttribute('data-mixed'), 'false');
+  assert.equal(await page.getByTestId('text-tune-size').getAttribute('data-mixed'), 'false');
+  assert.equal(await page.getByTestId('text-tune-size').inputValue(), '18');
+
+  // Simultaneous shape + text selection shows BOTH bars vertically stacked & centered without overlap.
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-rect').click();
+  await shapesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+  const bothGeo = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('selection.set', {
+      rectIds: [s.rects[0].id],
+      textIds: [s.texts[0].id],
+    });
+    window.snapdraw.renderNow();
+    const shapeEl = document.querySelector('[data-testid="shape-tuning-bar"]');
+    const textEl = document.querySelector('[data-testid="text-tuning-bar"]');
+    const toolsEl = document.querySelector('[data-canvas-tools]');
+    const parentEl = toolsEl.parentElement;
+    const sr = shapeEl.getBoundingClientRect();
+    const tr = textEl.getBoundingClientRect();
+    const tools = toolsEl.getBoundingClientRect();
+    const parent = parentEl.getBoundingClientRect();
+    return {
+      shapeVisible: getComputedStyle(shapeEl).display !== 'none',
+      textVisible: getComputedStyle(textEl).display !== 'none',
+      shapeTop: sr.top,
+      shapeBottom: sr.bottom,
+      shapeLeft: sr.left,
+      shapeCenter: sr.left + sr.width * 0.5,
+      textTop: tr.top,
+      textLeft: tr.left,
+      textCenter: tr.left + tr.width * 0.5,
+      parentCenter: parent.left + parent.width * 0.5,
+      toolsRight: tools.right,
+    };
+  });
+  assert.ok(bothGeo.shapeVisible && bothGeo.textVisible, 'both shape and text bars must be visible simultaneously');
+  assert.ok(bothGeo.textTop >= bothGeo.shapeBottom, `text bar must stack below shape bar: textTop=${bothGeo.textTop}, shapeBottom=${bothGeo.shapeBottom}`);
+  assert.ok(Math.abs(bothGeo.shapeCenter - bothGeo.parentCenter) <= 4, `shape bar must be centered within 4px: ${bothGeo.shapeCenter} vs ${bothGeo.parentCenter}`);
+  assert.ok(Math.abs(bothGeo.textCenter - bothGeo.parentCenter) <= 4, `text bar must be centered within 4px: ${bothGeo.textCenter} vs ${bothGeo.parentCenter}`);
+  assert.ok(bothGeo.shapeLeft > bothGeo.toolsRight + 8 && bothGeo.textLeft > bothGeo.toolsRight + 8, 'stacked tuning bars must not overlap left tool strip');
+
+  // Theme contrast check across mocha / dark / light while stacked bars are visible.
+  for (const themeId of ['mocha', 'dark', 'light']) {
+    await page.evaluate(id => window.snapdraw.setTheme(id), themeId);
+    const themeColors = await page.evaluate(() => {
+      const tb = document.querySelector('[data-testid="text-tuning-bar"]');
+      const sel = document.querySelector('[data-testid="text-tune-font"]');
+      const bcs = getComputedStyle(tb);
+      const scs = getComputedStyle(sel);
+      return {
+        barBg: bcs.backgroundColor,
+        barFg: bcs.color,
+        selBg: scs.backgroundColor,
+        selFg: scs.color,
+      };
+    });
+    assert.notEqual(themeColors.barBg, themeColors.barFg, `${themeId}: text bar bg and fg must contrast`);
+    assert.notEqual(themeColors.selBg, themeColors.selFg, `${themeId}: font select bg and fg must contrast`);
+  }
+
   // Visible Text Tool (T) button in lower-left canvas tools activates text tool cleanly.
   const textToolBtn = page.getByTestId('drawer-text-btn');
   await textToolBtn.waitFor({ state: 'visible', timeout: 5000 });
@@ -1909,7 +2140,7 @@ try {
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape tuning, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

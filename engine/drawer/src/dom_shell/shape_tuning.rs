@@ -29,7 +29,7 @@ pub struct ShapeTuningBarDom {
     pub stroke_width_state: Rc<Cell<Option<f64>>>,
 }
 
-fn normalize_hex_color(raw: Option<&str>, fallback: &str) -> String {
+pub(super) fn normalize_hex_color(raw: Option<&str>, fallback: &str) -> String {
     let parse = |s: &str| -> Option<String> {
         let t = s.trim();
         let hex = t.strip_prefix('#')?;
@@ -54,16 +54,15 @@ fn format_compact_num(val: f64, decimals: usize) -> String {
     if !val.is_finite() {
         return String::new();
     }
-    let rounded = if (val - val.round()).abs() < 1e-4 {
+    if (val - val.round()).abs() < 1e-4 {
         format!("{:.0}", val.round())
     } else {
         let s = format!("{val:.decimals$}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    };
-    rounded
+    }
 }
 
-fn append_divider(doc: &Document, parent: &Element) -> Result<(), JsValue> {
+pub(super) fn append_divider(doc: &Document, parent: &Element) -> Result<(), JsValue> {
     let div = doc.create_element("span")?;
     div.set_attribute("aria-hidden", "true")?;
     div.set_attribute(
@@ -74,7 +73,7 @@ fn append_divider(doc: &Document, parent: &Element) -> Result<(), JsValue> {
     Ok(())
 }
 
-fn make_compact_btn(
+pub(super) fn make_compact_btn(
     doc: &Document,
     testid: &str,
     title: &str,
@@ -92,7 +91,7 @@ fn make_compact_btn(
     Ok(btn)
 }
 
-fn make_number_input(
+pub(super) fn make_number_input(
     doc: &Document,
     testid: &str,
     title: &str,
@@ -119,9 +118,10 @@ fn make_number_input(
     Ok(inp)
 }
 
-fn make_color_swatch(
+pub(super) fn make_color_swatch(
     doc: &Document,
     testid: &str,
+    mixed_testid: Option<&str>,
     title: &str,
 ) -> Result<(Element, HtmlInputElement, HtmlElement), JsValue> {
     let wrap = doc.create_element("span")?;
@@ -140,6 +140,9 @@ fn make_color_swatch(
     )?;
     let badge: HtmlElement = doc.create_element("span")?.dyn_into()?;
     badge.set_attribute("aria-hidden", "true")?;
+    if let Some(mtid) = mixed_testid {
+        badge.set_attribute("data-testid", mtid)?;
+    }
     badge.set_attribute(
         "style",
         "position:absolute;inset:0;display:none;align-items:center;justify-content:center;pointer-events:none;font-size:11px;font-weight:700;color:var(--foreground,var(--text-primary));opacity:0.75;",
@@ -152,18 +155,18 @@ fn make_color_swatch(
 
 pub fn build_shape_tuning_bar(
     doc: &Document,
-    toolbar_mount: &HtmlElement,
+    stack_mount: &HtmlElement,
 ) -> Result<ShapeTuningBarDom, JsValue> {
     let root: HtmlElement = doc.create_element("div")?.dyn_into()?;
     root.set_attribute("data-testid", "shape-tuning-bar")?;
     root.set_attribute("role", "toolbar")?;
     root.set_attribute("aria-label", "Shape Style Controls")?;
     root.set_class_name(
-        "items-center gap-1.5 px-2 py-1 bg-elevated text-foreground rounded-b-md text-[11px] shadow-sm whitespace-nowrap",
+        "items-center gap-1.5 px-2 py-1 bg-elevated text-foreground rounded-md text-[11px] shadow-sm whitespace-nowrap",
     );
     root.set_attribute(
         "style",
-        "position:absolute;top:100%;left:50%;transform:translateX(-50%);z-index:15;display:none;border-left:1px solid var(--frame-border);border-right:1px solid var(--frame-border);border-bottom:1px solid var(--frame-border);",
+        "display:none;pointer-events:auto;background:var(--bg-elevated, var(--elevated));color:var(--text-primary, var(--foreground));border:1px solid var(--frame-border);",
     )?;
 
     // 1. Fill color + clear (none/transparent) toggle
@@ -173,7 +176,7 @@ pub fn build_shape_tuning_bar(
     fill_lbl.set_class_name("opacity-75 font-medium select-none");
     fill_lbl.set_text_content(Some("Fill"));
     let (fill_wrap, fill_input, fill_mixed_badge) =
-        make_color_swatch(doc, "shape-fill-input", "Shape Fill Color")?;
+        make_color_swatch(doc, "shape-fill-input", None, "Shape Fill Color")?;
     let fill_clear_btn =
         make_compact_btn(doc, "shape-fill-clear", "Clear fill (transparent)", "×")?;
     fill_group.append_child(&fill_lbl)?;
@@ -189,7 +192,7 @@ pub fn build_shape_tuning_bar(
     stroke_lbl.set_class_name("opacity-75 font-medium select-none");
     stroke_lbl.set_text_content(Some("Stroke"));
     let (stroke_wrap, stroke_input, stroke_mixed_badge) =
-        make_color_swatch(doc, "shape-stroke-input", "Shape Stroke Color")?;
+        make_color_swatch(doc, "shape-stroke-input", None, "Shape Stroke Color")?;
     stroke_group.append_child(&stroke_lbl)?;
     stroke_group.append_child(&stroke_wrap)?;
     root.append_child(&stroke_group)?;
@@ -291,7 +294,7 @@ pub fn build_shape_tuning_bar(
     dashed_group.append_child(&dashed_toggle_btn)?;
     root.append_child(&dashed_group)?;
 
-    toolbar_mount.append_child(&root)?;
+    stack_mount.append_child(&root)?;
 
     Ok(ShapeTuningBarDom {
         root,
@@ -315,7 +318,7 @@ pub fn build_shape_tuning_bar(
     })
 }
 
-fn attach_number_input_commit<F>(
+pub(super) fn attach_number_input_commit<F>(
     inp: &HtmlInputElement,
     commit_fn: F,
     listeners: &mut Vec<Listener>,
@@ -537,7 +540,7 @@ pub fn wire_shape_tuning_listeners(
     Ok(())
 }
 
-fn sync_number_field(
+pub(super) fn sync_number_field(
     inp: &HtmlInputElement,
     is_focused: bool,
     field: &ShapeFieldValue<f64>,

@@ -79,6 +79,7 @@ impl DrawerSession {
                 Ok(json!({ "cleared": cleared, "rectCount": self.scene.rects.len() }))
             }
             "shape.style" => self.cmd_shape_style(args),
+            "text.style" => self.cmd_text_style(args),
             "text.update" => self.cmd_text_update(args),
             "text.delete" => self.cmd_text_delete(args),
             "text.insertStyled" => self.cmd_text_insert_styled(args),
@@ -357,18 +358,24 @@ impl DrawerSession {
                     font_size: patch.font_size,
                     font_family: patch.font_family,
                     fill: patch.fill,
+                    bold: patch.bold.unwrap_or(false),
+                    italic: patch.italic.unwrap_or(false),
+                    underline: patch.underline.unwrap_or(false),
                 };
                 self.clear_selection();
                 self.commit_mutation(|draft| draft.texts.push(node));
                 cid
             }
-            None => self.commit_new_text(
+            None => self.commit_new_text_styled(
                 x,
                 y,
                 &content,
                 patch.font_size,
                 patch.font_family,
                 patch.fill,
+                patch.bold.unwrap_or(false),
+                patch.italic.unwrap_or(false),
+                patch.underline.unwrap_or(false),
             )?,
         };
         Ok(json!({
@@ -480,6 +487,25 @@ impl DrawerSession {
         let wx = args.get("x").and_then(Value::as_f64);
         let wy = args.get("y").and_then(Value::as_f64);
         let id = self.insert_styled_text(wx, wy, content)?;
+        let bold = args.get("bold").and_then(Value::as_bool);
+        let italic = args.get("italic").and_then(Value::as_bool);
+        let underline = args.get("underline").and_then(Value::as_bool);
+        if bold.is_some() || italic.is_some() || underline.is_some() {
+            let tid = id.clone();
+            self.commit_mutation(|draft| {
+                if let Some(t) = draft.texts.iter_mut().find(|t| t.id == tid) {
+                    if let Some(b) = bold {
+                        t.bold = b;
+                    }
+                    if let Some(it) = italic {
+                        t.italic = it;
+                    }
+                    if let Some(ul) = underline {
+                        t.underline = ul;
+                    }
+                }
+            });
+        }
         Ok(json!({
             "textId": id,
             "textCount": self.scene.texts.len(),
@@ -565,6 +591,40 @@ impl DrawerSession {
             "changed": changed,
             "selectedRectIds": sel_rects,
             "selectedArrowIds": sel_arrows,
+        }))
+    }
+
+    fn cmd_text_style(&mut self, args: &Value) -> Result<Value, DrawerError> {
+        let mut patch = super::TextStylePatch::default();
+        if args.get("clearFill").and_then(Value::as_bool) == Some(true) {
+            patch.fill = Some(None);
+        } else if let Some(v) = args.get("fill") {
+            if v.is_null() {
+                patch.fill = Some(None);
+            } else if let Some(s) = v.as_str() {
+                patch.fill = Some(Some(s.to_owned()));
+            }
+        }
+        if let Some(fs) = args.get("fontSize").and_then(Value::as_f64) {
+            patch.font_size = Some(fs);
+        }
+        if let Some(ff) = args.get("fontFamily").and_then(Value::as_str) {
+            patch.font_family = Some(ff.to_owned());
+        }
+        if let Some(b) = args.get("bold").and_then(Value::as_bool) {
+            patch.bold = Some(b);
+        }
+        if let Some(i) = args.get("italic").and_then(Value::as_bool) {
+            patch.italic = Some(i);
+        }
+        if let Some(u) = args.get("underline").and_then(Value::as_bool) {
+            patch.underline = Some(u);
+        }
+        let changed = self.update_selected_texts(patch);
+        let sel_texts: Vec<&str> = self.selected_text_ids.iter().map(String::as_str).collect();
+        Ok(json!({
+            "changed": changed,
+            "selectedTextIds": sel_texts,
         }))
     }
 
@@ -708,13 +768,71 @@ impl DrawerSession {
                     self.clear_selection();
                 } else if args.get("all").and_then(Value::as_bool) == Some(true) {
                     self.select_all();
-                } else if let Some(arr) = args.get("atomIds").and_then(Value::as_array) {
-                    let ids: Vec<AtomId> =
-                        arr.iter().filter_map(Value::as_u64).map(AtomId).collect();
-                    self.select_atoms(&ids);
+                } else {
+                    let atom_ids = args.get("atomIds").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .map(AtomId)
+                            .collect::<Vec<_>>()
+                    });
+                    let text_ids = args.get("textIds").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    });
+                    let rect_ids = args.get("rectIds").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    });
+                    let arrow_ids = args.get("arrowIds").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    });
+                    if atom_ids.is_some()
+                        || text_ids.is_some()
+                        || rect_ids.is_some()
+                        || arrow_ids.is_some()
+                    {
+                        self.clear_selection();
+                        if let Some(ids) = atom_ids {
+                            self.selected_atom_ids = ids.into_iter().collect();
+                        }
+                        if let Some(ids) = text_ids {
+                            let valid: std::collections::HashSet<&str> =
+                                self.scene.texts.iter().map(|t| t.id.as_str()).collect();
+                            self.selected_text_ids = ids
+                                .into_iter()
+                                .filter(|id| valid.contains(id.as_str()))
+                                .collect();
+                        }
+                        if let Some(ids) = rect_ids {
+                            let valid: std::collections::HashSet<&str> =
+                                self.scene.rects.iter().map(|r| r.id.as_str()).collect();
+                            self.selected_rect_ids = ids
+                                .into_iter()
+                                .filter(|id| valid.contains(id.as_str()))
+                                .collect();
+                        }
+                        if let Some(ids) = arrow_ids {
+                            let valid: std::collections::HashSet<&str> =
+                                self.scene.arrows.iter().map(|a| a.id.as_str()).collect();
+                            self.selected_arrow_ids = ids
+                                .into_iter()
+                                .filter(|id| valid.contains(id.as_str()))
+                                .collect();
+                        }
+                        self.selection_version = self.selection_version.wrapping_add(1);
+                    }
                 }
                 let selected: Vec<u64> = self.selected_atom_ids.iter().map(|id| id.0).collect();
-                Ok(json!({ "selectedAtomIds": selected }))
+                let selected_texts: Vec<&str> =
+                    self.selected_text_ids.iter().map(String::as_str).collect();
+                Ok(json!({ "selectedAtomIds": selected, "selectedTextIds": selected_texts }))
             }
             "transform.rotate" => {
                 let degrees = args
@@ -1098,6 +1216,9 @@ struct TextPatch {
     font_size: Option<f64>,
     font_family: Option<String>,
     fill: Option<String>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
 }
 
 fn parse_text_patch(args: &Value) -> TextPatch {
@@ -1132,6 +1253,9 @@ fn parse_text_patch(args: &Value) -> TextPatch {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        bold: args.get("bold").and_then(Value::as_bool),
+        italic: args.get("italic").and_then(Value::as_bool),
+        underline: args.get("underline").and_then(Value::as_bool),
     }
 }
 
@@ -1153,5 +1277,14 @@ fn apply_text_patch(t: &mut TextNode, patch: TextPatch) {
     }
     if let Some(fl) = patch.fill {
         t.fill = Some(fl);
+    }
+    if let Some(b) = patch.bold {
+        t.bold = b;
+    }
+    if let Some(it) = patch.italic {
+        t.italic = it;
+    }
+    if let Some(ul) = patch.underline {
+        t.underline = ul;
     }
 }

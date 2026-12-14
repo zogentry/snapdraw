@@ -1342,6 +1342,54 @@ impl CanvasViewport {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_text_styled(
+        &self,
+        x: f64,
+        y: f64,
+        content: &str,
+        font_size: f64,
+        font_family: &str,
+        fill: &str,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+    ) -> Result<(), JsValue> {
+        let style_str = if italic { "italic" } else { "normal" };
+        let weight_str = if bold { "700" } else { "normal" };
+        let ctx = &self.ctx;
+        ctx.save();
+        ctx.set_font(&format!(
+            "{style_str} {weight_str} {font_size}px {font_family}"
+        ));
+        ctx.set_text_baseline("top");
+        ctx.set_text_align("left");
+        ctx.set_fill_style_str(fill);
+        if underline {
+            ctx.set_stroke_style_str(fill);
+            ctx.set_line_width((font_size * 0.075).max(1.0));
+            ctx.set_line_cap("butt");
+        }
+        for (i, line) in content.split('\n').enumerate() {
+            let line_y = y + i as f64 * font_size * 1.2;
+            ctx.fill_text(line, x, line_y)?;
+            if underline && !line.is_empty() {
+                if let Ok(m) = ctx.measure_text(line) {
+                    let w = m.width();
+                    if w.is_finite() && w > 0.0 {
+                        let ul_y = line_y + font_size * 0.98;
+                        ctx.begin_path();
+                        ctx.move_to(x, ul_y);
+                        ctx.line_to(x + w, ul_y);
+                        ctx.stroke();
+                    }
+                }
+            }
+        }
+        ctx.restore();
+        Ok(())
+    }
+
     pub fn paint_text(
         &self,
         x: f64,
@@ -1351,17 +1399,17 @@ impl CanvasViewport {
         font_family: &str,
         fill: &str,
     ) -> Result<(), JsValue> {
-        let ctx = &self.ctx;
-        ctx.save();
-        ctx.set_font(&format!("normal normal {}px {}", font_size, font_family));
-        ctx.set_text_baseline("top");
-        ctx.set_text_align("left");
-        ctx.set_fill_style_str(fill);
-        for (i, line) in content.split('\n').enumerate() {
-            ctx.fill_text(line, x, y + i as f64 * font_size * 1.2)?;
-        }
-        ctx.restore();
-        Ok(())
+        self.paint_text_styled(
+            x,
+            y,
+            content,
+            font_size,
+            font_family,
+            fill,
+            false,
+            false,
+            false,
+        )
     }
 
     /// Paint a bold, thicker-stroke stereochemistry descriptor (`(R)`, `(S)`, `(E)`, `(Z)`)

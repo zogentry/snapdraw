@@ -243,15 +243,30 @@ fn v3_json_round_trip_and_validation() {
         font_size: Some(16.0),
         font_family: Some("Georgia".to_owned()),
         fill: Some("#111827".to_owned()),
+        bold: true,
+        italic: true,
+        underline: false,
     });
+    scene
+        .texts
+        .push(TextNode::new("text-2", 80.0, 90.0, "plain"));
 
     let v3 = scene_to_v3_json(&scene).unwrap();
     assert!(v3.contains("\"3.0.0\""));
+    assert!(v3.contains("\"bold\": true"));
+    assert!(v3.contains("\"italic\": true"));
+    assert!(!v3.contains("\"underline\""));
     let parsed = v3_json_to_scene(&v3).unwrap();
     assert_eq!(parsed.atoms, scene.atoms);
     assert_eq!(parsed.bonds, scene.bonds);
     assert_eq!(parsed.arrows, scene.arrows);
     assert_eq!(parsed.texts, scene.texts);
+    assert!(!parsed.texts[1].bold && !parsed.texts[1].italic && !parsed.texts[1].underline);
+
+    // Old SceneSnapshot/TextNode JSON without bold/italic/underline deserializes with false
+    let legacy_node: TextNode =
+        serde_json::from_str(r#"{"id":"legacy-1","x":10,"y":20,"content":"MeOH"}"#).unwrap();
+    assert!(!legacy_node.bold && !legacy_node.italic && !legacy_node.underline);
 
     // Reject wrong version & malformed inputs
     assert!(matches!(
@@ -912,6 +927,9 @@ fn registries_themes_panels_overlays_keymaps_and_agent_dtos() {
             font_size: Some(16.0),
             font_family: None,
             fill: None,
+            bold: false,
+            italic: false,
+            underline: false,
         }],
         reagent_rows: Vec::new(),
         panels: notebook_panels.list().to_vec(),

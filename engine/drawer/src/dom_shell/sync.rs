@@ -37,7 +37,7 @@ impl DomShell {
         self.sync_role_badges(session, &fragments)?;
         self.sync_stereo_labels(session)?;
         self.sync_transform_toolbar(session)?;
-        self.sync_shape_tuning_bar(session);
+        self.sync_tuning_bars(session);
         self.sync_molecular_info(session)?;
 
         Ok(())
@@ -645,10 +645,31 @@ impl DomShell {
         )
     }
 
-    fn sync_shape_tuning_bar(&self, session: &DrawerSession) {
-        let bond_default = &session.theme_registry.active().canvas.bond;
-        let state = session.selected_shape_tuning_state("#10b981", bond_default);
-        super::shape_tuning::sync_shape_tuning_bar(&self.doc, &self.shape_tuning, state.as_ref());
+    fn sync_tuning_bars(&self, session: &DrawerSession) {
+        let canvas = &session.theme_registry.active().canvas;
+        let shape_state = session.selected_shape_tuning_state("#10b981", &canvas.bond);
+        let text_default_color = session
+            .style
+            .text_color
+            .as_deref()
+            .unwrap_or(&canvas.atom_default);
+        let text_state = session.selected_text_tuning_state(text_default_color);
+        super::shape_tuning::sync_shape_tuning_bar(
+            &self.doc,
+            &self.shape_tuning,
+            shape_state.as_ref(),
+        );
+        super::text_tuning::sync_text_tuning_bar(
+            &self.doc,
+            &self.text_tuning,
+            text_state.as_ref(),
+            text_default_color,
+        );
+        let show_stack = shape_state.is_some() || text_state.is_some();
+        let _ = self
+            .tuning_bars_stack
+            .style()
+            .set_property("display", if show_stack { "flex" } else { "none" });
     }
 
     fn sync_molecular_info(&mut self, session: &DrawerSession) -> Result<(), JsValue> {
