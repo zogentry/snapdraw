@@ -24,22 +24,25 @@ impl DomShell {
             .flatten()
             .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok());
         let atom_font_size = session.style.atom_font_size_px;
+        let label_weight = session.style.label_weight;
+        let pad = atom_font_size * 0.55;
         session
             .ensure_render_cache_with_styled_text(
                 move |el, text, charge, anchor_right| {
-                    if let Ok(vec) = vp.measure_atom_label_anchored(
+                    if let Ok(vec) = vp.measure_atom_label_anchored_weighted(
                         el,
                         text,
                         charge,
                         anchor_right,
                         atom_font_size,
                         ATOM_FONT_FAMILY,
+                        label_weight,
                     ) {
                         if vec.len() == 4 {
                             return [vec[0], vec[1], vec[2], vec[3]];
                         }
                     }
-                    [-8.0, -8.0, 8.0, 8.0]
+                    [-pad, -pad, pad, pad]
                 },
                 |content, font_size, font_family, bold, italic| {
                     measure_canvas_text(&ctx_opt, content, font_size, font_family, bold, italic)
@@ -580,7 +583,7 @@ impl DomShell {
                 palette.atom_default.as_str()
             };
             if let Some(lbl) = cache.formatted_labels.get(&atom.id) {
-                self.viewport.paint_atom_label_anchored(
+                self.viewport.paint_atom_label_anchored_weighted(
                     atom.x + lbl.dx,
                     atom.y + lbl.dy,
                     &atom.element,
@@ -590,28 +593,31 @@ impl DomShell {
                     atom_color,
                     session.style.atom_font_size_px,
                     ATOM_FONT_FAMILY,
+                    session.style.label_weight,
                     1.0,
                 )?;
             }
             if let Some(chg) = cache.placed_charges.get(&atom.id) {
                 if chg.circled {
-                    self.viewport.paint_formal_charge(
+                    self.viewport.paint_formal_charge_weighted(
                         chg.x,
                         chg.y,
                         chg.charge,
                         session.style.atom_font_size_px * 0.78,
                         ATOM_FONT_FAMILY,
+                        session.style.label_weight,
                         atom_color,
                     )?;
                 } else {
                     let sup_size =
                         (session.style.atom_font_size_px * SUPERSCRIPT_FONT_RATIO).max(7.5);
-                    self.viewport.paint_charge_glyph(
+                    self.viewport.paint_charge_glyph_weighted(
                         chg.x,
                         chg.y,
                         &chg.text,
                         sup_size,
                         ATOM_FONT_FAMILY,
+                        session.style.label_weight,
                         atom_color,
                         1.0,
                     )?;
@@ -852,7 +858,7 @@ impl DomShell {
                 } else {
                     palette.ghost.as_str()
                 };
-                self.viewport.paint_atom_label_anchored(
+                self.viewport.paint_atom_label_anchored_weighted(
                     pt.x,
                     pt.y,
                     el,
@@ -862,6 +868,7 @@ impl DomShell {
                     atom_color,
                     session.style.atom_font_size_px,
                     ATOM_FONT_FAMILY,
+                    session.style.label_weight,
                     0.55,
                 )?;
             }
@@ -929,7 +936,7 @@ impl DomShell {
         } else {
             palette.atom_default.as_str()
         };
-        self.viewport.paint_atom_label_anchored(
+        self.viewport.paint_atom_label_anchored_weighted(
             pt.x,
             pt.y,
             el,
@@ -939,6 +946,7 @@ impl DomShell {
             atom_color,
             session.style.atom_font_size_px,
             ATOM_FONT_FAMILY,
+            session.style.label_weight,
             0.55,
         )?;
         Ok(())
@@ -1102,6 +1110,23 @@ impl DomShell {
         }
         let stereo_color = if is_dark { "#93c5fd" } else { "#1d4ed8" };
         for st in &cache.placed_stereo_labels {
+            if let Some(aid) = st.atom_id {
+                if session.scene.atoms.iter().any(|a| {
+                    a.id == aid && session.hidden_molecules.contains(a.molecule_id.as_str())
+                }) {
+                    continue;
+                }
+            } else if let Some(bid) = st.bond_id {
+                if session.scene.bonds.iter().any(|b| {
+                    b.id == bid
+                        && session.scene.atoms.iter().any(|a| {
+                            (a.id == b.a || a.id == b.b)
+                                && session.hidden_molecules.contains(a.molecule_id.as_str())
+                        })
+                }) {
+                    continue;
+                }
+            }
             self.viewport.paint_stereo_label(
                 st.x,
                 st.y,

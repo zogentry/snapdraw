@@ -1204,6 +1204,9 @@ impl DrawerSession {
             self.hovered_text_id = None;
             self.hovered_arrow_id = None;
             self.hovered_rect_id = None;
+            if self.space_held {
+                self.space_pan_used = true;
+            }
             self.hover = HoverPlan::empty();
             self.interaction = InteractionState::Panning {
                 start_screen: screen,

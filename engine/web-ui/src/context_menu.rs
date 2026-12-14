@@ -51,7 +51,7 @@ const TILE:&str="flex items-center justify-center w-8 h-8 rounded-sm transition-
 const CHARGE:&str="text-foreground text-[16px] font-semibold hover:shadow-sm active:shadow-[inset_0_1px_1px_rgba(16,22,26,0.1)]";
 const ATOM: &str = "text-foreground text-[14px] font-semibold font-mono focus:outline-none";
 const BOND:&str="flex flex-col items-center justify-center gap-0.5 transition-[background-color,box-shadow] duration-200 ease-in-out text-foreground text-[10px] font-sans cursor-pointer rounded-sm hover:bg-[var(--hover)] hover:shadow-sm active:bg-[var(--active)] active:shadow-[inset_0_1px_1px_rgba(16,22,26,0.1)] px-1.5 py-1 min-w-[44px]";
-const LIST:&str="flex items-center justify-between transition-[background-color,box-shadow] duration-200 ease-in-out text-foreground text-[12px] font-sans cursor-pointer hover:bg-[var(--hover)] hover:shadow-sm active:bg-[var(--active)] active:shadow-[inset_0_1px_1px_rgba(16,22,26,0.1)] w-full px-3 py-1.5";
+const LIST:&str="flex items-center justify-between whitespace-nowrap transition-[background-color,box-shadow] duration-200 ease-in-out text-foreground text-[12px] font-sans cursor-pointer hover:bg-[var(--hover)] hover:shadow-sm active:bg-[var(--active)] active:shadow-[inset_0_1px_1px_rgba(16,22,26,0.1)] w-full px-3 py-1.5";
 
 fn node(parent: &Element, tag: &str, class: &str, text: &str) -> UiResult<Element> {
     let doc = parent.owner_document().ok_or("No menu document")?;
@@ -103,7 +103,7 @@ fn atom_menu(
     active: &str,
     atomic_number: u32,
 ) -> UiResult<HtmlElement> {
-    let grid = row(panel, "px-1.5 py-1 w-[146px]")?;
+    let grid = row(panel, "px-1.5 py-1 min-w-[146px]")?;
     let charge = row(&grid, "flex gap-0.5 justify-center")?;
     for item in items
         .iter()
@@ -160,9 +160,14 @@ fn atom_menu(
         b.set_text_content(Some(&item.label));
     }
     let slot = row(&grid, "relative px-1")?.dyn_into::<HtmlElement>()?;
-    let lines = row(&grid, "min-w-[8rem]")?;
-    for i in items.iter().filter(|i| i.kind == "text" && i.key == "P") {
-        list_button(&lines, i)?;
+    let text_items: Vec<_> = items.iter().filter(|i| i.kind == "text").collect();
+    if !text_items.is_empty() {
+        row(&grid, "h-px mx-1 my-1")?
+            .set_attribute("style", "background-color:var(--frame-border)")?;
+        let actions_box = row(&grid, "flex flex-col")?;
+        for item in text_items {
+            list_button(&actions_box, item)?;
+        }
     }
     Ok(slot)
 }
@@ -235,22 +240,30 @@ impl DrawingContextMenu {
         atomic_number: u32,
         choose: MenuChoice,
     ) -> UiResult<Self> {
-        let doc = web_sys::window()
-            .and_then(|w| w.document())
-            .ok_or("No menu document")?;
+        let win = web_sys::window().ok_or("No menu window")?;
+        let doc = win.document().ok_or("No menu document")?;
         let root = doc.create_element("div")?;
         let backdrop = row(&root, "fixed inset-0 z-[60]")?;
+        backdrop.set_attribute("data-testid", "context-menu-backdrop")?;
         let panel = row(
             &root,
             "fixed z-[70] py-1 bg-elevated rounded-[3px] shadow-lg",
         )?;
+        panel.set_attribute("data-testid", "context-menu-panel")?;
+        panel.set_attribute("role", "menu")?;
+        let raw_x = if position.x().is_finite() {
+            position.x()
+        } else {
+            16.0
+        };
+        let raw_y = if position.y().is_finite() {
+            position.y()
+        } else {
+            16.0
+        };
         panel.set_attribute(
             "style",
-            &format!(
-                "left:{}px;top:{}px;border:1px solid var(--frame-border)",
-                position.x(),
-                position.y()
-            ),
+            &format!("left:{raw_x:.1}px;top:{raw_y:.1}px;border:1px solid var(--frame-border)"),
         )?;
         let array: &Array = definitions.as_ref();
         let items: Vec<_> = array
@@ -283,6 +296,34 @@ impl DrawingContextMenu {
         };
         let listeners = bind(&doc, &backdrop, &panel, label.as_ref(), items, choose)?;
         doc.body().ok_or("No document body")?.append_child(&root)?;
+
+        // Clamp panel inside viewport bounds so menus near right/bottom edges remain visible.
+        let rect = panel.get_bounding_client_rect();
+        let vw = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1024.0);
+        let vh = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(768.0);
+        let max_left = (vw - rect.width() - 8.0).max(8.0);
+        let max_top = (vh - rect.height() - 8.0).max(8.0);
+        let clamped_x = raw_x.clamp(8.0, max_left);
+        let clamped_y = raw_y.clamp(8.0, max_top);
+        if (clamped_x - raw_x).abs() > 0.5 || (clamped_y - raw_y).abs() > 0.5 {
+            panel.set_attribute(
+                "style",
+                &format!(
+                    "left:{clamped_x:.1}px;top:{clamped_y:.1}px;border:1px solid var(--frame-border)"
+                ),
+            )?;
+        }
+
         Ok(Self {
             root,
             label,
@@ -322,7 +363,12 @@ fn bind(
         }
         Ok(())
     })?;
-    let mut listeners = vec![click];
+    let panel_ctx = Listener::attach(panel, "contextmenu", |event| {
+        event.prevent_default();
+        event.stop_propagation();
+        Ok(())
+    })?;
+    let mut listeners = vec![click, panel_ctx];
     for name in ["click", "contextmenu"] {
         let close = choose.clone();
         listeners.push(Listener::attach(backdrop, name, move |event| {
@@ -348,10 +394,24 @@ fn bind(
         let key = event.key();
         if key == "Escape" {
             event.prevent_default();
+            event.stop_propagation();
             choose.call0(&JsValue::UNDEFINED)?;
-        } else if let Some(item) = items.iter().find(|i| i.key.eq_ignore_ascii_case(&key)) {
-            event.prevent_default();
-            choose.call1(&JsValue::UNDEFINED, &(item.index as u32).into())?;
+        } else if !event.ctrl_key() && !event.meta_key() && !event.alt_key() {
+            if let Some(item) = items.iter().find(|i| {
+                let expected = i.key.strip_prefix('⌘').unwrap_or(&i.key);
+                if expected.is_empty() {
+                    return false;
+                }
+                if expected.eq_ignore_ascii_case("Del") {
+                    matches!(key.as_str(), "Delete" | "Backspace")
+                } else {
+                    expected.eq_ignore_ascii_case(&key)
+                }
+            }) {
+                event.prevent_default();
+                event.stop_propagation();
+                choose.call1(&JsValue::UNDEFINED, &(item.index as u32).into())?;
+            }
         }
         Ok(())
     })?);

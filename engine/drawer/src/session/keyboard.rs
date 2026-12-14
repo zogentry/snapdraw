@@ -1,8 +1,11 @@
-use super::{BondStyleName, DrawerSession};
-use snapdraw_core::model::{BondOrder, BondStereo};
+use super::{BondStyleName, DrawerSession, OverlayRequest};
+use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, Point};
+use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::{
-    apply_hover_plan_with_cycle, plan_hover_with_cycle_state, DrawingTool, FlipAxis, HoverMode,
+    apply_hover_plan_with_cycle, dist_to_segment, plan_hover_with_cycle_state, DrawingTool,
+    FlipAxis, HoverMode, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
 };
+use std::collections::HashMap;
 
 impl DrawerSession {
     fn refresh_hover_at_key(&mut self) {
@@ -21,16 +24,33 @@ impl DrawerSession {
     ) -> bool {
         self.shift_held = shift;
         if key == " " {
-            if ctrl_or_meta || alt {
+            if ctrl_or_meta
+                || alt
+                || self.help_open
+                || self.settings_open
+                || self.text_panel_open
+                || self.tour.active
+                || self.text_editor_open
+                || self.overlay_registry.is_open(OverlayId::ElementPicker)
+                || self.overlay_registry.is_open(OverlayId::RingTemplatePicker)
+            {
                 return false;
             }
             if !self.interaction.is_panning() {
+                if self.overlay_registry.is_open(OverlayId::ContextMenu) {
+                    self.space_held = false;
+                    self.space_pan_used = true;
+                    self.close_all_overlays();
+                    return true;
+                }
                 if let Some(aid) = self.hovered_atom_for_key() {
                     self.space_held = false;
+                    self.space_pan_used = true;
                     return self.request_context_menu_for(Some(aid), None);
                 }
             }
             self.space_held = true;
+            self.space_pan_used = false;
             return true;
         }
         if key == "Shift" {
@@ -56,7 +76,8 @@ impl DrawerSession {
             return false;
         }
         if key == "?" {
-            self.help_open = !self.help_open;
+            let next = !self.help_open;
+            self.set_help_open(next);
             return true;
         }
         if key == "Enter" {
@@ -81,6 +102,15 @@ impl DrawerSession {
             return true;
         }
         if self.handle_selection_key(key, &lower, shift) {
+            return true;
+        }
+        if lower == "c" {
+            if let Some(aid) = self.hovered_atom_for_key() {
+                let _ = self.apply_atom_element(aid, "C");
+                self.refresh_hover_at_key();
+            } else {
+                self.recenter_view();
+            }
             return true;
         }
         if let Some(tool) = tool_shortcut_for(&lower, !self.has_any_selection()) {
@@ -280,13 +310,21 @@ impl DrawerSession {
     }
 
     fn handle_escape_key(&mut self) -> bool {
-        if self.help_open || self.settings_open || self.text_panel_open || self.tour.active {
+        if self.help_open
+            || self.settings_open
+            || self.text_panel_open
+            || self.tour.active
+            || self.overlay_registry.is_open(OverlayId::ContextMenu)
+            || self.overlay_registry.is_open(OverlayId::ElementPicker)
+            || self.overlay_registry.is_open(OverlayId::RingTemplatePicker)
+        {
             self.help_open = false;
             self.settings_open = false;
             self.text_panel_open = false;
             if self.tour.active {
                 self.tour.close(false);
             }
+            self.close_all_overlays();
             return true;
         }
         if self.cancel_interaction() {
@@ -369,13 +407,159 @@ impl DrawerSession {
     pub fn handle_key_up(&mut self, key: &str, shift: bool) {
         self.shift_held = shift;
         if key == " " {
+            let was_held = self.space_held;
+            let was_pan = self.space_pan_used;
             self.space_held = false;
+            self.space_pan_used = false;
+            if was_held
+                && !was_pan
+                && self.interaction.is_idle()
+                && !self.help_open
+                && !self.settings_open
+                && !self.text_panel_open
+                && !self.tour.active
+                && !self.text_editor_open
+                && !self.overlay_registry.is_open(OverlayId::ElementPicker)
+                && !self.overlay_registry.is_open(OverlayId::RingTemplatePicker)
+            {
+                self.trigger_space_context_menu();
+            }
         }
         if key == "Shift" {
             if let Some(p) = self.last_pointer_world {
                 self.hover = self.compute_hover_at(p.x, p.y);
             }
         }
+    }
+
+    fn trigger_space_context_menu(&mut self) {
+        if self.overlay_registry.is_open(OverlayId::ContextMenu) {
+            self.close_all_overlays();
+            return;
+        }
+        if !self.overlay_registry.is_enabled(OverlayId::ContextMenu) {
+            return;
+        }
+
+        let mut atom_id = self.hover.target_atom_id.filter(|aid| {
+            self.scene
+                .atoms
+                .iter()
+                .find(|a| a.id == *aid)
+                .is_some_and(|a| !self.hidden_molecules.contains(a.molecule_id.as_str()))
+        });
+        let mut bond_id = if atom_id.is_some() {
+            None
+        } else {
+            self.hover
+                .target_bond_id
+                .filter(|bid| self.visible_bond_at_id(*bid).is_some())
+        };
+        let (wx, wy) = if let Some(p) = self.last_pointer_world {
+            if atom_id.is_none() && bond_id.is_none() {
+                atom_id = self.hit_visible_atom_id(p.x, p.y);
+                if atom_id.is_none() {
+                    bond_id = self.hit_visible_bond_id(p.x, p.y);
+                }
+            }
+            (p.x, p.y)
+        } else {
+            if atom_id.is_none() && bond_id.is_none() && self.selected_atom_ids.len() == 1 {
+                atom_id = self.selected_atom_ids.iter().copied().next().filter(|aid| {
+                    self.scene
+                        .atoms
+                        .iter()
+                        .find(|a| a.id == *aid)
+                        .is_some_and(|a| !self.hidden_molecules.contains(a.molecule_id.as_str()))
+                });
+            }
+            if let Some(aid) = atom_id {
+                self.scene
+                    .atoms
+                    .iter()
+                    .find(|a| a.id == aid)
+                    .map_or((220.0, 180.0), |a| (a.x, a.y))
+            } else {
+                let c = self
+                    .camera
+                    .screen_to_world(self.camera.width * 0.5, self.camera.height * 0.5);
+                (c.x, c.y)
+            }
+        };
+
+        let anchor = if let Some(aid) = atom_id {
+            self.scene
+                .atoms
+                .iter()
+                .find(|a| a.id == aid)
+                .map_or(Point::new(wx, wy), |a| Point::new(a.x, a.y))
+        } else if let Some(bid) = bond_id {
+            self.visible_bond_at_id(bid)
+                .unwrap_or_else(|| Point::new(wx, wy))
+        } else {
+            Point::new(wx, wy)
+        };
+        let scr = self.camera.world_to_screen(anchor.x, anchor.y);
+        self.overlay_registry.set_open(OverlayId::ContextMenu, true);
+        self.pending_overlay = OverlayRequest::ContextMenu {
+            atom_id,
+            bond_id,
+            wx: anchor.x,
+            wy: anchor.y,
+            client_x: scr.x,
+            client_y: scr.y,
+        };
+    }
+
+    fn hit_visible_atom_id(&self, wx: f64, wy: f64) -> Option<AtomId> {
+        let mut best: Option<AtomId> = None;
+        let mut best_dist = HIT_ATOM_RADIUS;
+        for atom in &self.scene.atoms {
+            if self.hidden_molecules.contains(atom.molecule_id.as_str()) {
+                continue;
+            }
+            let d = (atom.x - wx).hypot(atom.y - wy);
+            if d <= best_dist {
+                best_dist = d;
+                best = Some(atom.id);
+            }
+        }
+        best
+    }
+
+    fn hit_visible_bond_id(&self, wx: f64, wy: f64) -> Option<BondId> {
+        let by_id: HashMap<AtomId, &AtomNode> =
+            self.scene.atoms.iter().map(|a| (a.id, a)).collect();
+        let mut best: Option<BondId> = None;
+        let mut best_dist = HIT_BOND_DISTANCE;
+        for bond in &self.scene.bonds {
+            let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
+                continue;
+            };
+            if self.hidden_molecules.contains(a1.molecule_id.as_str())
+                || self.hidden_molecules.contains(a2.molecule_id.as_str())
+            {
+                continue;
+            }
+            let d = dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y);
+            if d <= best_dist {
+                best_dist = d;
+                best = Some(bond.id);
+            }
+        }
+        best
+    }
+
+    fn visible_bond_at_id(&self, bid: BondId) -> Option<Point> {
+        let bond: &BondEdge = self.scene.bonds.iter().find(|b| b.id == bid)?;
+        let a1 = self.scene.atoms.iter().find(|a| a.id == bond.a)?;
+        let a2 = self.scene.atoms.iter().find(|a| a.id == bond.b)?;
+        if self.hidden_molecules.contains(a1.molecule_id.as_str())
+            || self.hidden_molecules.contains(a2.molecule_id.as_str())
+        {
+            return None;
+        }
+        Some(Point::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5))
     }
 }
 
@@ -401,7 +585,6 @@ fn tool_shortcut_for(lower: &str, no_selected_atoms: bool) -> Option<&'static st
 
 fn element_hotkey_for(lower: &str) -> Option<&'static str> {
     match lower {
-        "c" => Some("C"),
         "n" => Some("N"),
         "o" => Some("O"),
         "s" => Some("S"),

@@ -178,11 +178,11 @@ impl RingTemplatePickerDialog {
 
         let modal = doc.create_element("div")?;
         modal.set_class_name(
-            "fixed z-[80] p-4 bg-elevated border border-frame-border rounded-lg shadow-xl top-1/2 left-1/2 max-h-[80vh] overflow-hidden flex flex-col min-w-[700px] max-w-[750px]",
+            "fixed z-[80] p-4 bg-elevated border border-frame-border rounded-lg shadow-xl top-1/2 left-1/2 max-h-[80vh] overflow-hidden flex flex-col max-w-[750px]",
         );
         modal.set_attribute(
             "style",
-            "position: fixed; z-index: 80; top: 50%; left: 50%; transform: translate(-50%, -50%);",
+            "position: fixed; z-index: 80; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(750px, calc(100vw - 24px));",
         )?;
         modal.set_attribute("role", "dialog")?;
         modal.set_attribute("aria-label", "Ring Templates")?;
@@ -216,7 +216,7 @@ impl RingTemplatePickerDialog {
 
         // Category filter bar
         let cat_bar = doc.create_element("div")?;
-        cat_bar.set_class_name("flex flex-shrink-0 rounded-[3px] shadow-sm overflow-hidden mb-3");
+        cat_bar.set_class_name("flex flex-shrink-0 rounded-[3px] shadow-sm overflow-x-auto mb-3");
         cat_bar.set_attribute("style", "border: 1px solid var(--frame-border);")?;
         let mut category_buttons = Vec::with_capacity(CATEGORIES.len());
         for &(val, label) in CATEGORIES {

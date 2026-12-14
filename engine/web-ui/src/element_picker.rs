@@ -137,7 +137,7 @@ impl ElementPicker {
         let root = doc.create_element("div")?;
         let backdrop = node(&doc, &root, "div", "fixed inset-0 z-[75] bg-black/50", "")?;
         backdrop.set_attribute("data-dismiss", "backdrop")?;
-        let panel=node(&doc,&root,"div","fixed z-[80] p-4 bg-elevated border border-frame-border rounded-lg shadow-xl top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2","")?;
+        let panel=node(&doc,&root,"div","fixed z-[80] p-4 bg-elevated border border-frame-border rounded-lg shadow-xl top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 max-w-[95vw] max-h-[90vh] overflow-x-auto overflow-y-auto","")?;
         panel.set_attribute("role", "dialog")?;
         panel.set_attribute("aria-label", "Select Element")?;
         let header = node(
@@ -163,7 +163,7 @@ impl ElementPicker {
         )?;
         dismiss.set_attribute("aria-label", "Close")?;
         dismiss.set_attribute("data-dismiss", "close")?;
-        let grid = node(&doc, &panel, "div", "grid gap-0.5", "")?;
+        let grid = node(&doc, &panel, "div", "grid gap-0.5 min-w-[620px]", "")?;
         grid.set_attribute("style","grid-template-columns:repeat(18,minmax(34px,1fr));grid-template-rows:repeat(10,minmax(34px,1fr))")?;
         let mut cells = Vec::with_capacity(103);
         for row in 1..=10 {

@@ -6,7 +6,7 @@ use snapdraw_core::ionic::{
     counterion_key, next_counterion, parent_charge_for_counterion, preferred_charge_mode,
     ChargeMode, COUNTERION_CYCLE,
 };
-use snapdraw_core::layout::clean_scene_2d;
+use snapdraw_core::layout::clean_scene_2d_with_bond_length;
 use snapdraw_core::model::{
     ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId,
     Point, SceneSnapshot, TextNode, VisualRectNode,
@@ -973,7 +973,8 @@ impl DrawerSession {
         }
         let sel: Option<HashSet<AtomId>> = (!self.selected_atom_ids.is_empty())
             .then(|| self.selected_atom_ids.iter().copied().collect());
-        let cleaned = clean_scene_2d(&self.scene, sel.as_ref());
+        let cleaned =
+            clean_scene_2d_with_bond_length(&self.scene, sel.as_ref(), self.style.bond_length_px);
         let changed = cleaned.atoms != self.scene.atoms;
         if changed {
             self.commit_mutation(|draft| {
@@ -1326,6 +1327,7 @@ impl DrawerSession {
     }
 
     pub fn zoom_to_fit_max(&mut self, max_scale: f64) {
+        self.hover = super::HoverPlan::empty();
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_y = f64::INFINITY;
@@ -1333,7 +1335,10 @@ impl DrawerSession {
         let mut has_visible = false;
 
         for a in &self.scene.atoms {
-            if self.hidden_molecules.contains(a.molecule_id.as_str()) {
+            if self.hidden_molecules.contains(a.molecule_id.as_str())
+                || !a.x.is_finite()
+                || !a.y.is_finite()
+            {
                 continue;
             }
             has_visible = true;
@@ -1343,7 +1348,12 @@ impl DrawerSession {
             max_y = max_y.max(a.y);
         }
         for arr in &self.scene.arrows {
-            if self.hidden_molecules.contains(&arr.id) {
+            if self.hidden_molecules.contains(&arr.id)
+                || !arr.x1.is_finite()
+                || !arr.y1.is_finite()
+                || !arr.x2.is_finite()
+                || !arr.y2.is_finite()
+            {
                 continue;
             }
             has_visible = true;
@@ -1356,15 +1366,23 @@ impl DrawerSession {
             if self.hidden_molecules.contains(&txt.id) {
                 continue;
             }
-            has_visible = true;
             let [tx, ty, tw, th] = self.text_bounds(txt);
+            if !tx.is_finite() || !ty.is_finite() || !tw.is_finite() || !th.is_finite() {
+                continue;
+            }
+            has_visible = true;
             min_x = min_x.min(tx);
             max_x = max_x.max(tx + tw);
             min_y = min_y.min(ty);
             max_y = max_y.max(ty + th);
         }
         for r in &self.scene.rects {
-            if self.hidden_molecules.contains(&r.id) {
+            if self.hidden_molecules.contains(&r.id)
+                || !r.x.is_finite()
+                || !r.y.is_finite()
+                || !r.width.is_finite()
+                || !r.height.is_finite()
+            {
                 continue;
             }
             has_visible = true;
@@ -1378,7 +1396,7 @@ impl DrawerSession {
             max_y = max_y.max(ry1);
         }
 
-        if !has_visible {
+        if !has_visible || !min_x.is_finite() || !min_y.is_finite() {
             self.camera.reset();
             return;
         }

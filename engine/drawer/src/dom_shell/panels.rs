@@ -511,8 +511,8 @@ fn populate_arrows_pane(
             min: "50",
             max: "200",
             step: "10",
-            val: "90",
-            val_txt: "90px",
+            val: "65",
+            val_txt: "65px",
             helper: None,
         },
     )?;
@@ -530,7 +530,7 @@ fn populate_arrows_pane(
             ("settings-arrow-head-medium", "Medium"),
             ("settings-arrow-head-large", "Large"),
         ],
-        1,
+        0,
         "w-full",
     )
     .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -546,7 +546,7 @@ fn populate_arrows_pane(
     let arrow_color_p = doc.create_element("p")?;
     arrow_color_p.set_class_name("text-sm text-foreground-muted");
     arrow_color_p.set_text_content(Some(
-        "Arrows automatically match bond colors from the editor theme (bond_stroke_color property)",
+        "Arrows automatically match bond colors from the active editor theme.",
     ));
     arrow_color_card.append_child(&arrow_color_p)?;
     arrow_color_wrap.append_child(&arrow_color_lbl)?;

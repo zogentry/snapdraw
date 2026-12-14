@@ -832,9 +832,25 @@ impl CanvasViewport {
         font_family: &str,
         color: &str,
     ) -> Result<(), JsValue> {
+        self.paint_formal_charge_weighted(x, y, charge, font_size, font_family, 700, color)
+    }
+
+    /// Paint a formal charge badge with an explicit CSS font weight (`400..=700`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_formal_charge_weighted(
+        &self,
+        x: f64,
+        y: f64,
+        charge: i32,
+        font_size: f64,
+        font_family: &str,
+        font_weight: u16,
+        color: &str,
+    ) -> Result<(), JsValue> {
         if charge == 0 {
             return Ok(());
         }
+        let weight = normalize_font_weight(font_weight);
         let ctx = &self.ctx;
         let sign = if charge > 0 { "+" } else { "−" };
         let abs_c = charge.unsigned_abs();
@@ -852,7 +868,7 @@ impl CanvasViewport {
             ctx.stroke();
         }
         ctx.set_fill_style_str(color);
-        let badge_font = format!("700 {}px {}", font_size * 0.85, font_family);
+        let badge_font = format!("{weight} {}px {}", font_size * 0.85, font_family);
         ctx.set_font(&badge_font);
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
@@ -886,14 +902,31 @@ impl CanvasViewport {
         color: &str,
         alpha: f64,
     ) -> Result<(), JsValue> {
+        self.paint_charge_glyph_weighted(x, y, text, font_size, font_family, 700, color, alpha)
+    }
+
+    /// Paint an independent formal-charge glyph with an explicit CSS font weight (`400..=700`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_charge_glyph_weighted(
+        &self,
+        x: f64,
+        y: f64,
+        text: &str,
+        font_size: f64,
+        font_family: &str,
+        font_weight: u16,
+        color: &str,
+        alpha: f64,
+    ) -> Result<(), JsValue> {
         if text.is_empty() {
             return Ok(());
         }
+        let weight = normalize_font_weight(font_weight);
         let ctx = &self.ctx;
         ctx.save();
         ctx.set_global_alpha(alpha.clamp(0.0, 1.0));
         ctx.set_fill_style_str(color);
-        ctx.set_font(&format!("700 {}px {}", font_size, font_family));
+        ctx.set_font(&format!("{weight} {}px {}", font_size, font_family));
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
         let dy = ctx
@@ -926,16 +959,41 @@ impl CanvasViewport {
         font_size: f64,
         font_family: &str,
     ) -> Result<Vec<f64>, JsValue> {
-        if text.is_empty() {
-            return Ok(vec![0.0, 0.0, 0.0, 0.0]);
-        }
-        let metrics = self.measure_anchored_layout(
+        self.measure_atom_label_anchored_weighted(
             element,
             text,
             charge,
             anchor_right,
             font_size,
             font_family,
+            700,
+        )
+    }
+
+    /// Measure the exact asymmetric clearance box `[min_x, min_y, max_x, max_y]` relative to `(0, 0)`
+    /// for an anchored atom label with an explicit CSS font weight (`400..=700`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_atom_label_anchored_weighted(
+        &self,
+        element: &str,
+        text: &str,
+        charge: i32,
+        anchor_right: bool,
+        font_size: f64,
+        font_family: &str,
+        font_weight: u16,
+    ) -> Result<Vec<f64>, JsValue> {
+        if text.is_empty() {
+            return Ok(vec![0.0, 0.0, 0.0, 0.0]);
+        }
+        let metrics = self.measure_anchored_layout_weighted(
+            element,
+            text,
+            charge,
+            anchor_right,
+            font_size,
+            font_family,
+            font_weight,
         )?;
         Ok(metrics.clip_rect.to_vec())
     }
@@ -991,22 +1049,55 @@ impl CanvasViewport {
         font_family: &str,
         alpha: f64,
     ) -> Result<Vec<f64>, JsValue> {
+        self.paint_atom_label_anchored_weighted(
+            x,
+            y,
+            element,
+            text,
+            charge,
+            anchor_right,
+            color,
+            font_size,
+            font_family,
+            700,
+            alpha,
+        )
+    }
+
+    /// Paint an anchored atom label with an explicit CSS font weight (`400..=700`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_atom_label_anchored_weighted(
+        &self,
+        x: f64,
+        y: f64,
+        element: &str,
+        text: &str,
+        charge: i32,
+        anchor_right: bool,
+        color: &str,
+        font_size: f64,
+        font_family: &str,
+        font_weight: u16,
+        alpha: f64,
+    ) -> Result<Vec<f64>, JsValue> {
         if text.is_empty() {
             return Ok(vec![x, y, 0.0, 0.0]);
         }
-        let metrics = self.measure_anchored_layout(
+        let weight = normalize_font_weight(font_weight);
+        let metrics = self.measure_anchored_layout_weighted(
             element,
             text,
             charge,
             anchor_right,
             font_size,
             font_family,
+            weight,
         )?;
-        let main_font = format!("700 {}px {}", font_size, font_family);
+        let main_font = format!("{weight} {}px {}", font_size, font_family);
         let sub_size = (font_size * SUBSCRIPT_FONT_RATIO).max(8.0);
-        let sub_font = format!("700 {}px {}", sub_size, font_family);
+        let sub_font = format!("{weight} {}px {}", sub_size, font_family);
         let sup_size = (font_size * SUPERSCRIPT_FONT_RATIO).max(7.5);
-        let sup_font = format!("700 {}px {}", sup_size, font_family);
+        let sup_font = format!("{weight} {}px {}", sup_size, font_family);
         let ctx = &self.ctx;
         ctx.save();
         ctx.set_global_alpha(alpha.clamp(0.0, 1.0));
@@ -1832,8 +1923,18 @@ fn paint_local_bond_kind(
     Ok(())
 }
 
+fn normalize_font_weight(weight: u16) -> u16 {
+    match weight {
+        ..=449 => 400,
+        450..=549 => 500,
+        550..=649 => 600,
+        _ => 700,
+    }
+}
+
 impl CanvasViewport {
-    fn measure_anchored_layout(
+    #[allow(clippy::too_many_arguments)]
+    fn measure_anchored_layout_weighted(
         &self,
         element: &str,
         text: &str,
@@ -1841,14 +1942,16 @@ impl CanvasViewport {
         anchor_right: bool,
         font_size: f64,
         font_family: &str,
+        font_weight: u16,
     ) -> Result<AnchoredLabelMetrics, JsValue> {
+        let weight = normalize_font_weight(font_weight);
         let ctx = &self.ctx;
         ctx.save();
-        let main_font = format!("700 {}px {}", font_size, font_family);
+        let main_font = format!("{weight} {}px {}", font_size, font_family);
         let sub_size = (font_size * SUBSCRIPT_FONT_RATIO).max(8.0);
-        let sub_font = format!("700 {}px {}", sub_size, font_family);
+        let sub_font = format!("{weight} {}px {}", sub_size, font_family);
         let sup_size = (font_size * SUPERSCRIPT_FONT_RATIO).max(7.5);
-        let sup_font = format!("700 {}px {}", sup_size, font_family);
+        let sup_font = format!("{weight} {}px {}", sup_size, font_family);
         let mut measure_err: Option<JsValue> = None;
         let metrics = compute_anchored_layout_with(
             element,

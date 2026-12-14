@@ -71,3 +71,181 @@
 @layer utilities {
   .top-12 { top: 3rem; }
 }
+
+/* Pure-Rust UI utility classes missing from precompiled snapdraw.css */
+.peer:checked ~ .peer-checked\:bg-accent {
+  background-color: var(--accent-primary);
+}
+.peer:checked ~ .peer-checked\:border-accent {
+  border-color: var(--accent-primary);
+}
+.peer:focus-visible ~ .peer-focus-visible\:ring-accent {
+  --tw-ring-color: var(--accent-primary);
+}
+.peer:focus-visible ~ .peer-focus-visible\:ring-offset-surface {
+  --tw-ring-offset-color: var(--surface);
+}
+.bg-accent\/10 {
+  background-color: color-mix(in oklab, var(--accent-primary) 10%, transparent);
+}
+.bg-accent\/20 {
+  background-color: color-mix(in oklab, var(--accent-primary) 20%, transparent);
+}
+.hover\:bg-accent\/20:hover {
+  background-color: color-mix(in oklab, var(--accent-primary) 20%, transparent);
+}
+.hover\:bg-accent\/30:hover {
+  background-color: color-mix(in oklab, var(--accent-primary) 30%, transparent);
+}
+.hover\:bg-accent\/50:hover {
+  background-color: color-mix(in oklab, var(--accent-primary) 50%, transparent);
+}
+.hover\:bg-accent\/90:hover {
+  background-color: color-mix(in oklab, var(--accent-primary) 90%, transparent);
+}
+.bg-primary\/10 {
+  background-color: color-mix(in oklab, var(--accent-primary) 10%, transparent);
+}
+.hover\:bg-primary\/20:hover {
+  background-color: color-mix(in oklab, var(--accent-primary) 20%, transparent);
+}
+.\!bg-primary\/20 {
+  background-color: color-mix(in oklab, var(--accent-primary) 20%, transparent) !important;
+}
+.hover\:\!bg-primary\/25:hover {
+  background-color: color-mix(in oklab, var(--accent-primary) 25%, transparent) !important;
+}
+.border-primary {
+  border-color: var(--accent-primary);
+}
+.ring-primary {
+  --tw-ring-color: var(--accent-primary);
+}
+.border-l-accent {
+  border-left-color: var(--accent-primary);
+}
+.hover\:border-l-accent:hover {
+  border-left-color: var(--accent-primary);
+}
+.hover\:border-accent:hover {
+  border-color: var(--accent-primary);
+}
+.text-muted-foreground,
+.text-foreground-muted {
+  color: var(--foreground-muted);
+}
+.text-muted-foreground\/50 {
+  color: color-mix(in oklab, var(--foreground-muted) 50%, transparent);
+}
+.placeholder\:text-muted::placeholder,
+.placeholder\:text-muted-foreground::placeholder,
+.placeholder\:text-foreground-muted::placeholder,
+.placeholder-foreground-muted::placeholder {
+  color: var(--foreground-muted);
+}
+.hover\:text-foreground:hover {
+  color: var(--foreground);
+}
+.border-frame-border {
+  border-color: var(--frame-border);
+}
+.border-b-background-primary {
+  border-bottom-color: var(--frame-border);
+}
+.hover\:bg-frame-border:hover {
+  background-color: var(--frame-border);
+}
+.hover\:bg-header:hover {
+  background-color: var(--header);
+}
+.hover\:bg-elevated:hover {
+  background-color: var(--elevated);
+}
+.hover\:bg-hover\/30:hover {
+  background-color: var(--hover);
+}
+.bg-surface\/75,
+.dark .dark\:bg-surface\/75 {
+  background-color: color-mix(in oklab, var(--surface) 75%, transparent);
+}
+.border-default\/30 {
+  border-color: color-mix(in oklab, var(--border) 30%, transparent);
+}
+.bg-muted\/20 {
+  background-color: color-mix(in oklab, var(--foreground-muted) 12%, transparent);
+}
+.bg-muted\/30 {
+  background-color: color-mix(in oklab, var(--foreground-muted) 18%, transparent);
+}
+.bg-muted\/50 {
+  background-color: color-mix(in oklab, var(--foreground-muted) 25%, transparent);
+}
+.border-muted {
+  border-color: var(--foreground-muted);
+}
+.hover\:bg-muted:hover,
+.hover\:bg-muted\/30:hover,
+.hover\:bg-muted\/40:hover,
+.hover\:bg-muted\/50:hover,
+.hover\:bg-muted\/80:hover {
+  background-color: var(--hover);
+}
+.hover\:bg-error\/20:hover {
+  background-color: color-mix(in oklab, var(--accent-error) 20%, transparent);
+}
+.hover\:bg-error\/80:hover {
+  background-color: color-mix(in oklab, var(--accent-error) 80%, transparent);
+}
+.bg-black\/45,
+.bg-black\/50 {
+  background-color: var(--overlay-backdrop, color-mix(in oklab, var(--foreground) 45%, transparent));
+}
+.bg-surface\/80 {
+  background-color: color-mix(in oklab, var(--surface) 80%, transparent);
+}
+.bg-background\/80 {
+  background-color: color-mix(in oklab, var(--background) 80%, transparent);
+}
+.rounded-\[5px\] {
+  border-radius: 5px;
+}
+.rounded-b-md {
+  border-bottom-left-radius: 0.375rem;
+  border-bottom-right-radius: 0.375rem;
+}
+.rounded-br-md {
+  border-bottom-right-radius: 0.375rem;
+}
+.gap-2\.5 {
+  gap: 0.625rem;
+}
+.max-w-\[440px\] {
+  max-width: 440px;
+}
+.min-w-\[152px\] {
+  min-width: 152px;
+}
+.opacity-45 {
+  opacity: 0.45;
+}
+.opacity-75 {
+  opacity: 0.75;
+}
+.z-\[95\] {
+  z-index: 95;
+}
+.z-\[1000\] {
+  z-index: 1000;
+}
+.z-\[1001\] {
+  z-index: 1001;
+}
+.focus-custom:focus {
+  outline: none;
+}
+.settings-panel-dropdown input[type="range"] {
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+

@@ -2832,8 +2832,12 @@ try {
   await page.keyboard.down('Space');
   assert.equal(await page.evaluate(() => document.querySelector('canvas[data-rust-viewport="true"]').style.cursor), 'grab');
   await page.keyboard.up('Space');
+  // Off-atom Space tap opens canvas context menu (PR #24); Escape dismisses it cleanly
+  await page.getByTestId('context-menu-panel').waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await page.getByTestId('context-menu-panel').waitFor({ state: 'hidden', timeout: 5000 });
 
-  // Verify recenter-button tooltip removes (C)
+  // Verify recenter-button tooltip
   assert.equal(await page.getByTestId('recenter-button').getAttribute('title'), 'Center View');
 
   // Shift+R rotates -15°
@@ -2958,11 +2962,318 @@ try {
     `shared central naphthalene bond must flip cleanly between sides: left=${JSON.stringify(napLeftCen)} right=${JSON.stringify(napRightCen)}`,
   );
 
+  // === 20. Settings UI & Live Reactivity, Context Menu Clamping & Spacebar, Copy Hover, Help/Tour, Center View (C) ===
+  // 20a. C key centers off-origin view when not hovering an atom, and assigns Carbon when hovering an atom
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('tool.select', { tool: 'single' });
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, x: 1800, y: 1200 });
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('atom.setLabel', { atomId: s.atoms[0].id, label: 'N' });
+  });
+  await page.mouse.move(stageBox.x + 25, stageBox.y + 80);
+  await page.keyboard.press('c');
+  const cRecentered = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return s.atoms.every(a => {
+      const lx = a.screenX - cb.left;
+      const ly = a.screenY - cb.top;
+      return lx >= 44 && lx <= cb.width - 44 && ly >= 52 && ly <= cb.height - 44;
+    });
+  });
+  assert.ok(cRecentered, 'pressing C on empty canvas must recenter off-origin molecule');
+
+  // Hovering atom N + pressing C restores Carbon
+  const hoveredAtomN = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[0];
+  await page.mouse.move(hoveredAtomN.screenX, hoveredAtomN.screenY);
+  await page.keyboard.press('c');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].element, 'C');
+
+  // Canvas right-click -> Center View action works cleanly
+  await page.evaluate(() => {
+    window.snapdraw.execute('view.pan', { dx: -700, dy: 400 });
+  });
+  await page.mouse.click(stageBox.x + 40, stageBox.y + 80, { button: 'right' });
+  const ctxPanel = page.getByTestId('context-menu-panel');
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await ctxPanel.getByRole('button', { name: /Center View/i }).click();
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  const afterCtxRecenter = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return s.atoms.every(a => {
+      const lx = a.screenX - cb.left;
+      const ly = a.screenY - cb.top;
+      return lx >= 44 && lx <= cb.width - 44 && ly >= 52 && ly <= cb.height - 44;
+    });
+  });
+  assert.ok(afterCtxRecenter, 'canvas context menu Center View must center off-screen structure');
+
+  // 20b. Context menu clamps inside right/bottom viewport edge and does not leak key shortcuts to canvas
+  const vpSize = page.viewportSize();
+  await page.getByTestId('sidebar-toggle').click();
+  const fullStageBox = await page.locator('[data-testid="rust-canvas-stage"] canvas').first().boundingBox();
+  await page.mouse.click(fullStageBox.x + fullStageBox.width - 8, fullStageBox.y + fullStageBox.height - 8, { button: 'right' });
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  const clampedCtxBox = await ctxPanel.boundingBox();
+  assert.ok(
+    clampedCtxBox && clampedCtxBox.x + clampedCtxBox.width <= vpSize.width - 6 && clampedCtxBox.y + clampedCtxBox.height <= vpSize.height - 6,
+    `context menu near bottom-right corner must stay inside viewport, got ${JSON.stringify(clampedCtxBox)} vs ${JSON.stringify(vpSize)}`,
+  );
+  await page.keyboard.press('Escape');
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.getByTestId('sidebar-toggle').click();
+
+  // Spacebar tap on hovered atom opens Atom Context Menu & pressing Escape/Space closes without pan
+  const atomForSpace = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[0];
+  await page.mouse.move(atomForSpace.screenX, atomForSpace.screenY);
+  await page.keyboard.press(' ');
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  const labelInput = page.getByTestId('context-label-input');
+  await labelInput.waitFor({ state: 'visible', timeout: 5000 });
+  await labelInput.fill('O');
+  await labelInput.press('Enter');
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms[0].element, 'O');
+
+  // Bond context menu shortcut 'w' updates bond to wedge WITHOUT changing active tool to 'wedge'
+  const bTarget = (await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const a1 = s.atoms.find(a => a.id === s.bonds[1].a);
+    const a2 = s.atoms.find(a => a.id === s.bonds[1].b);
+    return { mx: 0.5 * (a1.screenX + a2.screenX), my: 0.5 * (a1.screenY + a2.screenY) };
+  }));
+  await page.mouse.click(bTarget.mx, bTarget.my, { button: 'right' });
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('w');
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  const afterBondKey = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterBondKey.bonds[1].stereo, 1);
+  assert.equal(afterBondKey.activeTool, 'single', 'bond context menu shortcut must not leak w to activeTool');
+
+  // 20c. Settings panel: Switch track CSS, all 3 tabs, live canvas + SVG reactivity, clamping & localStorage persistence
+  const measureCanvasRedAndTotalInk = () => page.evaluate(() => {
+    const c = document.querySelector('canvas[data-rust-viewport="true"]');
+    const ctx = c.getContext('2d');
+    const data = ctx.getImageData(0, 0, c.width, c.height).data;
+    let totalInk = 0;
+    let redInk = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      if (r < 245 || g < 245 || b < 245) totalInk++;
+      if (r > 180 && g < 110 && b < 110) redInk++;
+    }
+    return { totalInk, redInk };
+  });
+  const canvasBeforeSettings = await measureCanvasRedAndTotalInk();
+  assert.ok(canvasBeforeSettings.redInk > 5, `expected CPK red ink for O before disabling CPK, got ${canvasBeforeSettings.redInk}`);
+
+  await page.getByTestId('drawer-settings-btn').click();
+  const settingsPanel = page.getByTestId('drawer-settings-panel');
+  await settingsPanel.waitFor({ state: 'visible', timeout: 5000 });
+  const switchVisual = await page.evaluate(() => {
+    const chk = document.querySelector('[data-testid="settings-use-cpk"]');
+    const track = chk.nextElementSibling;
+    const trackBgChecked = getComputedStyle(track).backgroundColor;
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent-primary').trim();
+    return { checked: chk.checked, trackBgChecked, accent };
+  });
+  assert.equal(switchVisual.checked, true);
+  assert.notEqual(switchVisual.trackBgChecked, 'rgba(0, 0, 0, 0)', 'checked switch track must have visible accent background');
+
+  // Toggle CPK off -> switch track changes & canvas/SVG use monochrome ink; Atom Font Size & Label Weight update live
+  await page.locator('label[for="cpk-colors"]').click();
+  const afterCpkOff = await measureCanvasRedAndTotalInk();
+  assert.equal(afterCpkOff.redInk, 0, `disabling CPK must remove red O ink on canvas immediately, got ${afterCpkOff.redInk}`);
+
+  await page.getByTestId('settings-atom-font-size').evaluate(el => {
+    el.value = '24';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.getByTestId('settings-label-weight').evaluate(el => {
+    el.value = '3';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.getByTestId('settings-tab-bonds').click();
+  await page.getByTestId('settings-bond-thickness').evaluate(el => {
+    el.value = '3';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.getByTestId('settings-bond-wedge').evaluate(el => {
+    el.value = '10';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const canvasAfterHeavyStyle = await measureCanvasRedAndTotalInk();
+  assert.ok(
+    canvasAfterHeavyStyle.totalInk > canvasBeforeSettings.totalInk * 1.2,
+    `canvas ink must grow noticeably on 24px bold font / 3px bond / 10px wedge: before=${canvasBeforeSettings.totalInk}, after=${canvasAfterHeavyStyle.totalInk}`,
+  );
+  // Switch back to Atoms tab -> Regular (400) & 22px for SVG + reload assertions
+  await page.getByTestId('settings-tab-atoms').click();
+  await page.getByTestId('settings-atom-font-size').evaluate(el => {
+    el.value = '22';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.getByTestId('settings-label-weight').evaluate(el => {
+    el.value = '0';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const canvasAfterRegularWeight = await measureCanvasRedAndTotalInk();
+  assert.ok(
+    canvasAfterRegularWeight.totalInk < canvasAfterHeavyStyle.totalInk,
+    `Regular (400) label weight + 22px must render lighter than Bold (700) + 24px: regular=${canvasAfterRegularWeight.totalInk}, heavy=${canvasAfterHeavyStyle.totalInk}`,
+  );
+  await page.getByTestId('settings-tab-arrows').click();
+  await page.getByTestId('settings-arrow-length').evaluate(el => {
+    el.value = '120';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.getByTestId('settings-arrow-head-large').click();
+
+  // Verify SVG export reflects live Settings controls
+  await page.evaluate(() => { window.__unexpectedWriteTexts = []; });
+  await page.getByTestId('drawer-copy-btn').click();
+  await settingsPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  const copySvgItem = page.getByTestId('drawer-copy-fmt-svg');
+  await copySvgItem.hover();
+  await page.waitForFunction(
+    () => getComputedStyle(document.querySelector('[data-testid="drawer-copy-fmt-svg"]')).backgroundColor !== 'rgba(0, 0, 0, 0)',
+    null,
+    { timeout: 3000 },
+  );
+  const copyMenuItemStyle = await copySvgItem.evaluate(el => ({
+    cursor: getComputedStyle(el).cursor,
+    bg: getComputedStyle(el).backgroundColor,
+  }));
+  assert.equal(copyMenuItemStyle.cursor, 'pointer');
+  assert.notEqual(copyMenuItemStyle.bg, 'rgba(0, 0, 0, 0)', 'hovered copy menu item must show hover highlight');
+  await copySvgItem.click();
+  await page.waitForFunction(() => (window.__unexpectedWriteTexts || []).some(t => t.includes('<svg')), null, { timeout: 5000 });
+  const styledSvg = await page.evaluate(() => window.__unexpectedWriteTexts.find(t => t.includes('<svg')) || '');
+  assert.ok(styledSvg.includes('font-size="22.0"'), `expected 22.0 atom font size in SVG: ${styledSvg}`);
+  assert.ok(styledSvg.includes('font-weight="400"'), `expected 400 label weight in SVG: ${styledSvg}`);
+  assert.ok(styledSvg.includes('stroke-width="3.00"'), `expected 3.00 bond thickness in SVG: ${styledSvg}`);
+  assert.ok(!styledSvg.includes('#ef4444') && !styledSvg.includes('#dc2626'), 'CPK=off must render O in monochrome ink');
+  await page.keyboard.press('Escape');
+
+  // Verify settings persist across reload via localStorage, then cleanly reset
+  await page.reload();
+  await page.waitForFunction(() => typeof window.snapdraw !== 'undefined' && typeof window.snapdraw.execute === 'function', null, { timeout: 15000 });
+  const persistedSettings = await page.evaluate(() => window.snapdraw.execute('settings.get', {}).result);
+  assert.equal(persistedSettings.style.atomFontSizePx, 22);
+  assert.equal(persistedSettings.style.labelWeight, 400);
+  assert.equal(persistedSettings.style.useCpkColors, false);
+  assert.equal(persistedSettings.style.bondThicknessPx, 3);
+  assert.equal(persistedSettings.style.arrowLengthPx, 120);
+  assert.equal(persistedSettings.style.arrowHeadSize, 'large');
+
+  await page.evaluate(() => window.snapdraw.execute('settings.reset', {}));
+  assert.equal(await page.evaluate(() => localStorage.getItem('snapdraw-settings')), null);
+
+  // 20d. Help modal search, Tour step 1..11 including arrow/visual-shapes fallback & Ring Templates narrow viewport fit
+  await page.getByTestId('drawer-help-btn').click();
+  const helpModal = page.getByTestId('drawer-help-modal');
+  await helpModal.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('help-start-tour-btn').click();
+  await helpModal.waitFor({ state: 'hidden', timeout: 5000 });
+  const tourTooltip = page.getByTestId('tour-tooltip');
+  await tourTooltip.waitFor({ state: 'visible', timeout: 5000 });
+  for (let s = 1; s < 8; s++) {
+    await page.getByTestId('tour-next-btn').click();
+  }
+  // Step 8 (Reaction Arrows) must highlight visual-shapes-btn with non-zero spotlight ring in standalone mode
+  const ringStyle = await page.getByTestId('tour-spotlight-ring').evaluate(el => ({
+    display: getComputedStyle(el).display,
+    w: el.getBoundingClientRect().width,
+  }));
+  assert.equal(ringStyle.display, 'block');
+  assert.ok(ringStyle.w > 20, `expected non-zero spotlight ring on standalone step 8, got ${ringStyle.w}`);
+  await page.getByTestId('tour-skip-btn').click();
+  await tourTooltip.waitFor({ state: 'hidden', timeout: 5000 });
+
+  // Narrow viewport Ring Templates dialog must stay inside viewport without overflowing
+  await page.setViewportSize({ width: 520, height: 680 });
+  await page.mouse.click(120, 260, { button: 'right' });
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await ctxPanel.getByRole('button', { name: /Ring Templates/i }).click();
+  await tplDialog.waitFor({ state: 'visible', timeout: 5000 });
+  const narrowTplBox = await tplDialog.boundingBox();
+  assert.ok(narrowTplBox && narrowTplBox.x >= 0 && narrowTplBox.x + narrowTplBox.width <= 520, `Ring Templates dialog overflowed 520px viewport: ${JSON.stringify(narrowTplBox)}`);
+  await page.keyboard.press('Escape');
+  await tplDialog.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.setViewportSize(vpSize);
+
+  // 20e. Atom Cycle Counterion menu item, canvas 'a' Select All, right-click text/arrow Delete, MolecularInfo & ProjectTable backgrounds, Popover mutual exclusion
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, x: 260, y: 240 });
+    window.snapdraw.execute('arrow.insertDefault', { x: 400, y: 240 });
+    window.snapdraw.execute('draw.text', { content: 'DMSO', x: 380, y: 270 });
+  });
+
+  // Verify MolecularInfoPanel has non-transparent bg-surface/75
+  const molInfoBg = await page.getByTestId('molecular-info-overlay').evaluate(el => getComputedStyle(el).backgroundColor);
+  assert.notEqual(molInfoBg, 'rgba(0, 0, 0, 0)', 'MolecularInfoPanel must have visible bg-surface/75 background');
+
+  // Canvas context menu 'a' key triggers Select All -> sidebar row gets !bg-primary/20 highlight
+  await page.mouse.click(stageBox.x + 40, stageBox.y + 80, { button: 'right' });
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await page.keyboard.press('a');
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 6, 'context menu A shortcut must Select All');
+  const selRowBg = await page.locator('[data-testid^="canvas-item-row-"]').first().evaluate(el => getComputedStyle(el).backgroundColor);
+  assert.notEqual(selRowBg, 'rgba(0, 0, 0, 0)', 'selected sidebar row must have non-transparent !bg-primary/20 background');
+
+  // Atom context menu Cycle Counterion creates counterion fragment
+  const cAtom0 = (await page.evaluate(() => window.snapdraw.snapshot())).atoms[0];
+  await page.mouse.click(cAtom0.screenX, cAtom0.screenY, { button: 'right' });
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await ctxPanel.getByRole('button', { name: /Cycle Counterion/i }).click();
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.ok((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length > 6, 'Cycle Counterion must add counterion');
+
+  // Right-click text -> Delete Text removes text
+  const txtPt = (await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const t = s.texts[0];
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + t.x * s.viewport.scale + s.viewport.panX + 12, y: cb.top + t.y * s.viewport.scale + s.viewport.panY + 8 };
+  }));
+  await page.mouse.click(txtPt.x, txtPt.y, { button: 'right' });
+  await ctxPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await ctxPanel.getByRole('button', { name: /Delete Text/i }).click();
+  await ctxPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).textCount, 0, 'right-click Delete Text must delete text');
+
+  // Popover mutual exclusion: Visual Shapes -> Settings -> Help -> Copy -> Settings never stack simultaneously
+  await page.getByTestId('visual-shapes-btn').click();
+  await page.getByTestId('visual-shapes-menu').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-settings-btn').click();
+  await settingsPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('visual-shapes-menu').waitFor({ state: 'hidden', timeout: 5000 });
+  await page.getByTestId('drawer-help-btn').click();
+  await helpModal.waitFor({ state: 'visible', timeout: 5000 });
+  await settingsPanel.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await helpModal.waitFor({ state: 'hidden', timeout: 5000 });
+  await page.getByTestId('drawer-copy-btn').click();
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-settings-btn').click();
+  await settingsPanel.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
+  await page.keyboard.press('Escape');
+  await settingsPanel.waitFor({ state: 'hidden', timeout: 5000 });
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();
