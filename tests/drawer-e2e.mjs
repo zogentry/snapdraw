@@ -83,7 +83,10 @@ try {
   await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
   await page.getByTestId('drawer-copy-fmt-smiles').click();
   const toastAfterCopy = await page.getByTestId('drawer-toast').innerText();
-  assert.ok(/Copied SMILES/i.test(toastAfterCopy), `expected copy toast, got "${toastAfterCopy}"`);
+  assert.ok(
+    /Copied \d+ atoms? \(\d+ molecules?\) as SMILES/i.test(toastAfterCopy),
+    `expected unified SMILES copy toast, got "${toastAfterCopy}"`,
+  );
   const sdfDownloadPromise = page.waitForEvent('download');
   await page.getByTestId('drawer-save-fmt-sdf').click();
   const sdfDownload = await sdfDownloadPromise;
@@ -225,7 +228,10 @@ try {
   assert.equal(selAfterDrag.atoms.length, 11, 'empty-canvas drag in single tool must select without drawing');
   await page.keyboard.press(`${mod}+c`);
   const copyToast = await page.getByTestId('drawer-toast').innerText();
-  assert.ok(/Copied \d+ atoms/i.test(copyToast), `expected keyboard copy toast, got "${copyToast}"`);
+  assert.ok(
+    /Copied \d+ atoms? \(\d+ molecules?\) as (SMILES|SnapDraw)/i.test(copyToast),
+    `expected unified keyboard copy toast, got "${copyToast}"`,
+  );
   await page.keyboard.press(`${mod}+v`);
   const afterPaste = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(afterPaste.atoms.length, 22, `expected Ctrl+C / Ctrl+V to duplicate 11 -> 22 atoms, got ${afterPaste.atoms.length}`);
@@ -1191,7 +1197,10 @@ try {
   await page.getByTestId('drawer-copy-fmt-png').click();
   await page.waitForFunction(() => window.__pngClipboardWrites.length === 1, { timeout: 5000 });
   await page.waitForFunction(
-    () => /Copied PNG image/i.test(document.getElementById('snapdraw-toast')?.textContent || ''),
+    () =>
+      /Copied \d+ atoms? \(\d+ molecules?\) as PNG/i.test(
+        document.getElementById('snapdraw-toast')?.textContent || '',
+      ),
     { timeout: 5000 },
   );
 
@@ -1237,9 +1246,81 @@ try {
   page.off('download', onUnexpectedDownload);
   assert.equal(fallbackDownloadTriggered, false, 'Copy -> PNG rejection must NOT trigger silent download fallback');
   assert.equal(await page.evaluate(() => window.__unexpectedWriteTexts.length), 0, 'Copy -> PNG rejection must NOT fall back to text/base64 clipboard write');
-  await page.mouse.click(400, 120);
+  await page.mouse.click(canvasBox.x + 80, canvasBox.y + 300);
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'hidden', timeout: 5000 });
 
-  // 11. Context-aware transforms: ring/pendant pivots, 1-atom substituent, chiral flip parity & bond drag
+  // 11. ChemDraw CDXML compatibility, unified "Copied ... as CDXML" toast & top-left auto-selected paste
+  const cdxmlRes = await page.evaluate(() => {
+    const cdxmlFixture = `<?xml version="1.0" encoding="UTF-8"?>
+<CDXML CreationProgram="ChemDraw 22.2" BondLength="14.40">
+<page id="1" BoundingBox="0 0 600 400">
+  <fragment id="2">
+    <n id="3" p="220.00 200.00"/>
+    <n id="4" p="234.40 200.00"/>
+    <n id="5" p="248.80 200.00" Element="8"/>
+    <b id="6" B="3" E="4" Order="2" DoublePosition="Left"/>
+    <b id="7" B="4" E="5" Order="1"/>
+  </fragment>
+  <arrow id="8" BoundingBox="265 200 305 200" Tail3D="265 200 0" Head3D="305 200 0" ArrowheadHead="Full"/>
+  <graphic id="9" GraphicType="Rectangle" BoundingBox="208 182 260 218" LineType="Dashed"/>
+</page>
+</CDXML>`;
+    window.snapdraw.execute('io.importCdxml', { cdxml: cdxmlFixture, replace: true });
+    window.snapdraw.execute('selection.set', { clear: true });
+    window.snapdraw.execute('view.reset', {});
+    const snap = window.snapdraw.snapshot();
+    const exported = window.snapdraw.execute('io.exportCdxml', {});
+    return { snap, exported };
+  });
+  assert.equal(cdxmlRes.snap.atoms.length, 3);
+  assert.equal(cdxmlRes.snap.arrowCount, 1);
+  assert.equal(cdxmlRes.snap.rectCount, 1);
+  assert.equal(cdxmlRes.snap.bonds[0].doubleOrient, 0, 'DoublePosition="Left" preserved on CDXML import');
+  assert.ok(cdxmlRes.exported.ok && /CreationProgram="SnapDraw"/.test(cdxmlRes.exported.result));
+  assert.ok(/GraphicType="Rectangle"/.test(cdxmlRes.exported.result));
+
+  await page.getByTestId('drawer-copy-btn').click();
+  await page.getByTestId('drawer-copy-menu').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('drawer-copy-fmt-cdxml').click();
+  const cdxmlToast = await page.getByTestId('drawer-toast').innerText();
+  assert.ok(
+    /Copied 3 atoms \(1 molecule\) as CDXML/i.test(cdxmlToast),
+    `expected unified CDXML copy toast, got "${cdxmlToast}"`,
+  );
+
+  // Move original toward bottom-right, copy, paste -> lands consistently at top-left viewport & auto-selects
+  await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('selection.set', { atomIds: s.atoms.map(a => a.id) });
+    window.snapdraw.execute('transform.nudge', { dx: 340, dy: 200 });
+  });
+  await page.keyboard.press(`${mod}+c`);
+  await page.evaluate(() => {
+    window.snapdraw.execute('selection.set', { clear: true });
+  });
+  await page.keyboard.press(`${mod}+v`);
+  const afterTopLeftPaste = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const selSet = new Set(s.selectedAtomIds);
+    const selAtoms = s.atoms.filter(a => selSet.has(a.id));
+    const minScreenX = Math.min(...selAtoms.map(a => a.screenX));
+    const minScreenY = Math.min(...selAtoms.map(a => a.screenY));
+    const canvasRect = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return {
+      totalAtoms: s.atoms.length,
+      selectedCount: s.selectedAtomIds.length,
+      relX: minScreenX - canvasRect.left,
+      relY: minScreenY - canvasRect.top,
+    };
+  });
+  assert.equal(afterTopLeftPaste.totalAtoms, 6);
+  assert.equal(afterTopLeftPaste.selectedCount, 3, 'pasted molecule must be auto-selected');
+  assert.ok(
+    afterTopLeftPaste.relX >= 25 && afterTopLeftPaste.relX <= 95 && afterTopLeftPaste.relY >= 40 && afterTopLeftPaste.relY <= 110,
+    `expected top-left viewport paste near (48, 64), got (${afterTopLeftPaste.relX.toFixed(1)}, ${afterTopLeftPaste.relY.toFixed(1)})`,
+  );
+
+  // 12. Context-aware transforms: ring/pendant pivots, 1-atom substituent, chiral flip parity & bond drag
   await page.evaluate(() => window.snapdraw.execute('io.importSmiles', { smiles: 'CCc1ccccc1', replace: true }));
   const ethylSetup = await page.evaluate(() => {
     const snap = window.snapdraw.snapshot();
@@ -1358,7 +1439,7 @@ try {
   assert.ok(Math.abs(afterBondDrag.atom.x - (dragTarget.a1x + 30)) < 2.0);
   assert.ok(Math.abs(afterBondDrag.atom.y - (dragTarget.a1y + 20)) < 2.0);
 
-  // 12. Hover Delete/Backspace + non-reflowing floating GHS tooltip on ethane
+  // 13. Hover Delete/Backspace + non-reflowing floating GHS tooltip on ethane
   await page.evaluate(() => {
     window.snapdraw.execute('io.importSmiles', { smiles: 'CC', replace: true });
     const s = window.snapdraw.snapshot();
@@ -1391,7 +1472,7 @@ try {
     { timeout: 3000 },
   );
 
-  // 12b. Hovering an atom or bond with empty selection deletes it on Delete/Backspace (+ Undo)
+  // 13b. Hovering an atom or bond with empty selection deletes it on Delete/Backspace (+ Undo)
   await page.evaluate(() => {
     window.snapdraw.execute('io.importSmiles', { smiles: 'CCC', replace: true });
     window.snapdraw.execute('selection.set', { clear: true });
@@ -1422,7 +1503,7 @@ try {
   const afterUndoBond = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(afterUndoBond.bonds.length, 2);
 
-  // 13. Bold, collision-aware stereochemistry label placement & SVG export parity
+  // 14. Bold, collision-aware stereochemistry label placement & SVG export parity
   await page.evaluate(() => {
     window.snapdraw.execute('io.importSmiles', { smiles: 'C[C@H](O)[C@@H](O)/C=C/F', replace: true });
     window.snapdraw.execute('view.setStereoLabels', { enabled: true });

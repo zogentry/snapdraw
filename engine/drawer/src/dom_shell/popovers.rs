@@ -3,8 +3,9 @@ use super::helpers::{
 };
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
-    export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf, export_scene_smiles,
-    export_scene_svg_with_stereo, resolve_svg_export_scope, PNG_EXPORT_STROKE_HEX,
+    count_scene_scope, export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf,
+    export_scene_smiles, export_scene_svg_with_stereo, format_copy_toast, resolve_svg_export_scope,
+    PNG_EXPORT_STROKE_HEX,
 };
 use crate::session::{BondStyleName, DrawerSession, OverlayRequest};
 use js_sys::{Array, Function, Object, Reflect};
@@ -996,6 +997,8 @@ impl DomShell {
         let sel_texts: HashSet<String> = session.selected_text_ids.iter().cloned().collect();
         let scope = resolve_svg_export_scope(only, &sel_atoms, &sel_texts);
 
+        let (atoms, mols, annots) = count_scene_scope(&session.scene, scope);
+
         match fmt {
             "svg" => {
                 let svg = crate::export::export_scene_svg_with_stereo(
@@ -1007,9 +1010,10 @@ impl DomShell {
                     scope,
                     session.show_stereo_labels,
                 );
+                let toast = format_copy_toast("Copied", atoms, mols, annots, "SVG");
                 self.deliver_text_export(
                     act,
-                    "SVG",
+                    &toast,
                     "snapdraw-structure.svg",
                     "image/svg+xml",
                     &svg,
@@ -1025,19 +1029,22 @@ impl DomShell {
                     scope,
                     session.show_stereo_labels,
                 );
+                let toast = format_copy_toast("Copied", atoms, mols, annots, "PNG");
                 export_svg_as_png(
                     &self.win,
                     &self.doc,
                     &svg,
                     "snapdraw-structure.png",
                     act == "copy",
+                    &toast,
                 );
             }
             "mol" => {
                 let mol = export_scene_mol_v2000(&session.scene, only);
+                let toast = format_copy_toast("Copied", atoms, mols, annots, "MOL");
                 self.deliver_text_export(
                     act,
-                    "MOL",
+                    &toast,
                     "snapdraw-structure.mol",
                     "chemical/x-mdl-molfile",
                     &mol,
@@ -1045,9 +1052,10 @@ impl DomShell {
             }
             "smiles" => {
                 let smiles = export_scene_smiles(&session.scene, only);
+                let toast = format_copy_toast("Copied", atoms, mols, annots, "SMILES");
                 self.deliver_text_export(
                     act,
-                    "SMILES",
+                    &toast,
                     "snapdraw-structure.smi",
                     "chemical/x-daylight-smiles",
                     &smiles,
@@ -1055,9 +1063,10 @@ impl DomShell {
             }
             "cdxml" => {
                 if let Ok(cdxml) = export_scene_cdxml(&session.scene, only) {
+                    let toast = format_copy_toast("Copied", atoms, mols, annots, "CDXML");
                     self.deliver_text_export(
                         act,
-                        "CDXML",
+                        &toast,
                         "snapdraw-structure.cdxml",
                         "chemical/x-cdxml",
                         &cdxml,
@@ -1067,9 +1076,10 @@ impl DomShell {
             "sdf" => {
                 let sdf = export_scene_sdf(&session.scene, only);
                 if !sdf.is_empty() {
+                    let toast = format_copy_toast("Copied", atoms, mols, annots, "SDF");
                     self.deliver_text_export(
                         act,
-                        "SDF",
+                        &toast,
                         "snapdraw-structures.sdf",
                         "chemical/x-mdl-sdfile",
                         &sdf,
@@ -1078,9 +1088,10 @@ impl DomShell {
             }
             _ => {
                 if let Ok(v3) = scene_to_v3_json(&session.scene) {
+                    let toast = format_copy_toast("Copied", atoms, mols, annots, "SnapDraw JSON");
                     self.deliver_text_export(
                         act,
-                        "SnapDraw JSON",
+                        &toast,
                         "snapdraw-scene.snapdraw",
                         "application/json",
                         &v3,
@@ -1094,18 +1105,14 @@ impl DomShell {
     fn deliver_text_export(
         &self,
         act: &str,
-        label: &str,
+        copied_toast: &str,
         filename: &str,
         mime: &str,
         content: &str,
     ) {
         if act == "copy" {
             copy_text_to_clipboard(&self.win, &self.doc, content);
-            show_toast(
-                &self.doc,
-                &self.win,
-                &format!("Copied {label} to clipboard"),
-            );
+            show_toast(&self.doc, &self.win, copied_toast);
         } else {
             download_text_file(&self.win, &self.doc, filename, mime, content);
             show_toast(&self.doc, &self.win, &format!("Saved {filename}"));

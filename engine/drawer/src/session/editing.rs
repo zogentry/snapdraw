@@ -72,6 +72,7 @@ impl DrawerSession {
         self.selected_text_ids.clear();
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
+        self.paste_count = 0;
         self.selection_version = self.selection_version.wrapping_add(1);
         self.commit_mutation(|draft| {
             draft.atoms.clear();
@@ -454,19 +455,42 @@ impl DrawerSession {
         true
     }
 
-    /// Paste internal clipboard snippet with a progressive `(+22, +22)` px offset as one undoable edit.
-    pub fn paste_clipboard(&mut self) -> Result<Vec<AtomId>, DrawerError> {
-        let Some(clip) = self.clipboard.clone() else {
-            return Err(DrawerError::InvalidInput("Clipboard is empty.".into()));
+    fn compute_top_left_paste_delta(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        cascade_step: u32,
+    ) -> (f64, f64) {
+        let step = f64::from(cascade_step % 8) * 18.0;
+        let target = if self.camera.scale.is_finite() && self.camera.scale > 1e-4 {
+            self.camera.screen_to_world(48.0 + step, 64.0 + step)
+        } else {
+            snapdraw_core::model::Point::new(48.0 + step, 64.0 + step)
         };
-        if clip.atoms.is_empty() && clip.texts.is_empty() {
+        (target.x - min_x, target.y - min_y)
+    }
+
+    fn paste_fragment_top_left(
+        &mut self,
+        fragment: SceneSnapshot,
+    ) -> Result<Vec<AtomId>, DrawerError> {
+        if fragment.atoms.is_empty()
+            && fragment.arrows.is_empty()
+            && fragment.texts.is_empty()
+            && fragment.rects.is_empty()
+        {
             return Err(DrawerError::InvalidInput("Clipboard is empty.".into()));
         }
+        let step = self.paste_count;
         self.paste_count = self.paste_count.saturating_add(1);
-        let offset = 22.0 * f64::from(self.paste_count);
+        let (dx, dy) = if let Some((min_x, min_y, _, _)) = Self::scene_content_bounds(&fragment) {
+            self.compute_top_left_paste_delta(min_x, min_y, step)
+        } else {
+            (0.0, 0.0)
+        };
         let mut aux_seq = self.next_aux_seq;
         let (new_atoms, new_texts) = self.commit_mutation(|draft| {
-            Self::remap_and_merge_fragment(draft, clip, offset, offset, &mut aux_seq)
+            Self::remap_and_merge_fragment(draft, fragment, dx, dy, &mut aux_seq)
         });
         self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_atoms.iter().copied().collect();
@@ -474,6 +498,26 @@ impl DrawerSession {
         self.custom_pivot = None;
         self.selection_version = self.selection_version.wrapping_add(1);
         Ok(new_atoms)
+    }
+
+    /// Paste internal clipboard snippet into the top-left of the visible viewport (with cascade)
+    /// and automatically select the pasted items as one undoable edit.
+    pub fn paste_clipboard(&mut self) -> Result<Vec<AtomId>, DrawerError> {
+        let Some(clip) = self.clipboard.clone() else {
+            return Err(DrawerError::InvalidInput("Clipboard is empty.".into()));
+        };
+        self.paste_fragment_top_left(clip)
+    }
+
+    /// Parse pasted external chemical text (SMILES, MOL, SDF, CDXML, JSON) and paste it at the
+    /// visible viewport top-left with progressive cascade and automatic selection.
+    pub fn paste_text_auto(
+        &mut self,
+        text: &str,
+    ) -> Result<(ChemicalFormat, Vec<AtomId>), DrawerError> {
+        let (fmt, scene) = self.codec_registry.decode_auto(text, None)?;
+        let ids = self.paste_fragment_top_left(scene)?;
+        Ok((fmt, ids))
     }
 
     /// Import a decoded chemical fragment either replacing the scene (`replace = true`) or merging

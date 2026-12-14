@@ -1434,7 +1434,14 @@ impl SnapChemDrawer {
                             return Ok(msg);
                         }
                     }
-                    match d_paste.import_text_auto(raw, None, false) {
+                    let pasted_res = {
+                        let res = d_paste.inner.session.borrow_mut().paste_text_auto(raw);
+                        if res.is_ok() {
+                            d_paste.flush_sync_and_notify(true);
+                        }
+                        res
+                    };
+                    match pasted_res {
                         Ok((fmt, ids)) => {
                             let n = ids.len();
                             let noun = if n == 1 { "atom" } else { "atoms" };
@@ -1471,13 +1478,20 @@ impl SnapChemDrawer {
                     let mut sess = d_copy_cut.inner.session.borrow_mut();
                     let verb = if is_cut { "Cut" } else { "Copied" };
                     let (txt, msg) = if let Some(clip) = sess.clipboard.as_ref() {
-                        if !clip.atoms.is_empty() {
+                        let (atoms, mols, annots) =
+                            crate::export::count_scene_scope(clip, crate::export::ExportScope::All);
+                        if atoms > 0 {
                             let smi = export_scene_smiles(clip, None);
-                            let n = clip.atoms.len();
-                            let noun = if n == 1 { "atom" } else { "atoms" };
+                            let fmt = if !smi.is_empty() {
+                                "SMILES"
+                            } else {
+                                "SnapDraw"
+                            };
                             (
                                 (!smi.is_empty()).then_some(smi),
-                                Some(format!("{verb} {n} {noun}")),
+                                Some(crate::export::format_copy_toast(
+                                    verb, atoms, mols, annots, fmt,
+                                )),
                             )
                         } else if !clip.texts.is_empty() {
                             let joined = clip
@@ -1486,11 +1500,18 @@ impl SnapChemDrawer {
                                 .map(|t| t.content.as_str())
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            let n = clip.texts.len();
-                            let noun = if n == 1 { "label" } else { "labels" };
                             (
                                 (!joined.is_empty()).then_some(joined),
-                                Some(format!("{verb} {n} {noun}")),
+                                Some(crate::export::format_copy_toast(
+                                    verb, 0, 0, annots, "SnapDraw",
+                                )),
+                            )
+                        } else if annots > 0 {
+                            (
+                                None,
+                                Some(crate::export::format_copy_toast(
+                                    verb, 0, 0, annots, "SnapDraw",
+                                )),
                             )
                         } else {
                             (None, None)

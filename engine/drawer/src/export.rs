@@ -6,7 +6,7 @@ use crate::render_cache::{
 };
 use snapdraw_core::elements::{cpk_color, element_by_symbol, is_element_symbol};
 use snapdraw_core::model::{
-    AtomId, AtomNode, BondEdge, BondOrder, BondStereo, SceneSnapshot, TextNode,
+    AtomId, AtomNode, BondEdge, BondOrder, BondStereo, DoubleOrient, SceneSnapshot, TextNode,
 };
 use snapdraw_core::scene::{compute_component_properties, connected_components};
 use snapdraw_web_ui::atom_label::{
@@ -972,8 +972,13 @@ pub fn export_scene_cdxml(
     } else {
         &[]
     };
+    let rects = if include_annotations {
+        scene.rects.as_slice()
+    } else {
+        &[]
+    };
 
-    if fragments.is_empty() && texts.is_empty() && arrows.is_empty() {
+    if fragments.is_empty() && texts.is_empty() && arrows.is_empty() && rects.is_empty() {
         return Err("No canvas content to export to CDXML.".to_owned());
     }
 
@@ -1010,6 +1015,10 @@ pub fn export_scene_cdxml(
         push_pt(r.x1, r.y1);
         push_pt(r.x2, r.y2);
     }
+    for rect in rects {
+        push_pt(rect.x, rect.y);
+        push_pt(rect.x + rect.width, rect.y + rect.height);
+    }
     for t in texts {
         push_pt(t.x, t.y);
     }
@@ -1033,6 +1042,15 @@ pub fn export_scene_cdxml(
     );
     let bond_len_text = cdxml_fmt(avg_bond_len);
 
+    // Reserve id="1" for <page>; allocate all children starting at 2 so every id in the XML is unique.
+    let mut next_id = 2u64;
+    let mut alloc_id = || -> u64 {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+    let font_id = alloc_id();
+
     let mut lines: Vec<String> = Vec::new();
     lines.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>".to_owned());
     lines.push(
@@ -1040,16 +1058,19 @@ pub fn export_scene_cdxml(
             .to_owned(),
     );
     lines.push(format!(
-        "<CDXML CreationProgram=\"SnapChem\" BoundingBox=\"{bbox}\" BondLength=\"{bond_len_text}\" LabelFont=\"24\" LabelSize=\"10\" LineWidth=\"0.60\" BoldWidth=\"2\" HashSpacing=\"2.50\">"
+        "<CDXML CreationProgram=\"SnapDraw\" BoundingBox=\"{bbox}\" BondLength=\"{bond_len_text}\" LabelFont=\"{font_id}\" LabelSize=\"10\" LineWidth=\"0.60\" BoldWidth=\"2\" HashSpacing=\"2.50\">"
     ));
+    lines.push(" <colortable>".to_owned());
+    lines.push("  <color r=\"1\" g=\"1\" b=\"1\" />".to_owned());
+    lines.push("  <color r=\"0\" g=\"0\" b=\"0\" />".to_owned());
+    lines.push("  <color r=\"1\" g=\"0\" b=\"0\" />".to_owned());
+    lines.push(" </colortable>".to_owned());
+    lines.push(" <fonttable>".to_owned());
+    lines.push(format!(
+        "  <font id=\"{font_id}\" charset=\"iso-8859-1\" name=\"Arial\" />"
+    ));
+    lines.push(" </fonttable>".to_owned());
     lines.push(format!(" <page id=\"1\" BoundingBox=\"{bbox}\">"));
-
-    let mut next_id = 1u64;
-    let mut alloc_id = || -> u64 {
-        let id = next_id;
-        next_id += 1;
-        id
-    };
 
     for (atoms, bonds) in fragments {
         let frag_id = alloc_id();
@@ -1088,6 +1109,13 @@ pub fn export_scene_cdxml(
             if let Some(disp) = display_opt {
                 let _ = write!(b_line, " Display=\"{disp}\"");
             }
+            if bond.order == BondOrder::Double {
+                match bond.double_orient {
+                    Some(DoubleOrient::Left) => b_line.push_str(" DoublePosition=\"Left\""),
+                    Some(DoubleOrient::Right) => b_line.push_str(" DoublePosition=\"Right\""),
+                    _ => {}
+                }
+            }
             b_line.push_str(" />");
             lines.push(b_line);
         }
@@ -1102,29 +1130,109 @@ pub fn export_scene_cdxml(
             cdxml_fmt(t.y)
         ));
         lines.push(format!(
-            "   <s font=\"24\" size=\"10\" color=\"0\">{}</s>",
+            "   <s font=\"{font_id}\" size=\"10\" color=\"1\">{}</s>",
             xml_escape(&t.content)
         ));
         lines.push("  </t>".to_owned());
+    }
+
+    for rect in rects {
+        let rid = alloc_id();
+        let rbox = format!(
+            "{} {} {} {}",
+            cdxml_fmt(rect.x),
+            cdxml_fmt(rect.y),
+            cdxml_fmt(rect.x + rect.width),
+            cdxml_fmt(rect.y + rect.height),
+        );
+        let line_type = if rect.dashed {
+            " LineType=\"Dashed\""
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  <graphic id=\"{rid}\" GraphicType=\"Rectangle\" BoundingBox=\"{rbox}\"{line_type} />"
+        ));
     }
 
     for r in arrows {
         let aid = alloc_id();
         let abox = format!(
             "{} {} {} {}",
-            cdxml_fmt(r.x2),
-            cdxml_fmt(r.y2),
-            cdxml_fmt(r.x1),
-            cdxml_fmt(r.y1)
+            cdxml_fmt(r.x1.min(r.x2)),
+            cdxml_fmt(r.y1.min(r.y2)),
+            cdxml_fmt(r.x1.max(r.x2)),
+            cdxml_fmt(r.y1.max(r.y2)),
         );
+        let tail3d = format!("{} {} 0", cdxml_fmt(r.x1), cdxml_fmt(r.y1));
+        let head3d = format!("{} {} 0", cdxml_fmt(r.x2), cdxml_fmt(r.y2));
         lines.push(format!(
-            "  <graphic id=\"{aid}\" GraphicType=\"Line\" ArrowType=\"FullHead\" HeadSize=\"1000\" BoundingBox=\"{abox}\" />"
+            "  <arrow id=\"{aid}\" BoundingBox=\"{abox}\" FillType=\"None\" HeadSize=\"1000\" ArrowheadType=\"Solid\" ArrowheadHead=\"Full\" Tail3D=\"{tail3d}\" Head3D=\"{head3d}\" />"
         ));
     }
 
     lines.push(" </page>".to_owned());
     lines.push("</CDXML>".to_owned());
     Ok(lines.join("\n"))
+}
+
+/// Count `(atoms, molecules, extra_annotations)` covered by `scope` for copy/export toast feedback.
+#[must_use]
+pub fn count_scene_scope(scene: &SceneSnapshot, scope: ExportScope<'_>) -> (usize, usize, usize) {
+    let mut atom_count = 0usize;
+    let mut mols = HashSet::new();
+    for a in &scene.atoms {
+        if scope_includes_atom(scope, a) {
+            atom_count += 1;
+            mols.insert(a.molecule_id.as_str());
+        }
+    }
+    let mol_count = if atom_count == 0 {
+        0
+    } else {
+        mols.len().max(1)
+    };
+    let text_count = scene
+        .texts
+        .iter()
+        .filter(|t| scope_includes_text(scope, t))
+        .count();
+    let shape_count = if matches!(scope, ExportScope::All) {
+        scene.arrows.len() + scene.rects.len()
+    } else {
+        0
+    };
+    (atom_count, mol_count, text_count + shape_count)
+}
+
+/// Format a unified clipboard feedback toast, e.g. `"Copied 6 atoms (1 molecule) as SMILES"`.
+#[must_use]
+pub fn format_copy_toast(
+    verb: &str,
+    atoms: usize,
+    molecules: usize,
+    annotations: usize,
+    format: &str,
+) -> String {
+    if atoms > 0 {
+        let a_noun = if atoms == 1 { "atom" } else { "atoms" };
+        let m_count = molecules.max(1);
+        let m_noun = if m_count == 1 {
+            "molecule"
+        } else {
+            "molecules"
+        };
+        format!("{verb} {atoms} {a_noun} ({m_count} {m_noun}) as {format}")
+    } else if annotations > 0 {
+        let x_noun = if annotations == 1 {
+            "annotation"
+        } else {
+            "annotations"
+        };
+        format!("{verb} {annotations} {x_noun} as {format}")
+    } else {
+        format!("{verb} selection as {format}")
+    }
 }
 
 /// Composable [`ChemicalCodec`] for MDL V2000 `.mol` export.
