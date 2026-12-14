@@ -85,6 +85,14 @@ jobs:
                       if prefix in line:
                           errors.append(f"Hardcoded workstation path detected in added line: {prefix}")
 
+          import glob, json, pathlib
+          pkg_ver = json.loads(pathlib.Path("package.json").read_text())["version"]
+          for ct in sorted(glob.glob("engine/*/Cargo.toml")):
+              m = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path(ct).read_text(), re.M)
+              crate_ver = m.group(1) if m else "<missing>"
+              if crate_ver != pkg_ver:
+                  errors.append(f"Manifest version lockstep mismatch: {ct}={crate_ver} vs package.json={pkg_ver}")
+
           if errors:
               print("PR Guardrails FAILED:", file=sys.stderr)
               for err in errors:

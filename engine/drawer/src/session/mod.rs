@@ -15,7 +15,8 @@ mod types;
 pub use types::{
     BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
     DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
-    SelectionDragSession, SelectionMode, StoichiometricFragmentSummary, TextDragSession,
+    SelectionDragSession, SelectionMode, ShapeHandleDragSession, ShapeHandleTarget,
+    ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary, TextDragSession,
 };
 
 use crate::export::{component_to_mol_block, register_drawer_codecs};
@@ -539,6 +540,30 @@ impl DrawerSession {
                 self.scene = rot.before;
                 self.scene_revision = self.scene_revision.wrapping_add(1);
                 self.render_cache = None;
+                true
+            }
+            InteractionState::ShapeHandleDrag(shd) => {
+                if shd.moved {
+                    match shd.target {
+                        ShapeHandleTarget::RectCorner {
+                            rect_id, initial, ..
+                        } => {
+                            if let Some(r) = self.scene.rects.iter_mut().find(|r| r.id == rect_id) {
+                                *r = initial;
+                            }
+                        }
+                        ShapeHandleTarget::ArrowEndpoint {
+                            arrow_id, initial, ..
+                        } => {
+                            if let Some(a) = self.scene.arrows.iter_mut().find(|a| a.id == arrow_id)
+                            {
+                                *a = initial;
+                            }
+                        }
+                    }
+                    self.scene_revision = self.scene_revision.wrapping_add(1);
+                    self.render_cache = None;
+                }
                 true
             }
         }

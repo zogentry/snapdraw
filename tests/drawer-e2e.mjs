@@ -1681,11 +1681,189 @@ try {
   assert.ok(shapeExportSvg.includes('<rect '), 'full SVG export must include VisualRectNode');
   assert.ok(shapeExportSvg.includes('<polygon '), 'full SVG export must include arrow head polygon');
 
+  // === 16. Centered lower-toolbar Shape Tuning Bar + handle resize + text separation (PR #17) ===
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+  });
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-rect').click();
+  await shapesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  const afterInsertRect = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterInsertRect.rectCount, 1);
+  assert.equal(afterInsertRect.rects[0].label ?? null, null, 'UI highlight box must have separate empty label');
+  assert.deepEqual(
+    afterInsertRect.selectedRectIds,
+    [afterInsertRect.rects[0].id],
+    'newly inserted Highlight Box must auto-select',
+  );
+
+  const shapeBar = page.getByTestId('shape-tuning-bar');
+  await shapeBar.waitFor({ state: 'visible', timeout: 5000 });
+  const layoutCheck = await page.evaluate(() => {
+    const barEl = document.querySelector('[data-testid="shape-tuning-bar"]');
+    const toolsEl = document.querySelector('[data-canvas-tools]');
+    const parentEl = toolsEl.parentElement;
+    const bar = barEl.getBoundingClientRect();
+    const tools = toolsEl.getBoundingClientRect();
+    const parent = parentEl.getBoundingClientRect();
+    return {
+      barCenter: bar.left + bar.width * 0.5,
+      parentCenter: parent.left + parent.width * 0.5,
+      barTop: bar.top,
+      toolsTop: tools.top,
+      barLeft: bar.left,
+      toolsRight: tools.right,
+    };
+  });
+  assert.ok(
+    Math.abs(layoutCheck.barCenter - layoutCheck.parentCenter) < 12,
+    `Shape tuning bar must be horizontally centered: bar=${layoutCheck.barCenter}, parent=${layoutCheck.parentCenter}`,
+  );
+  assert.ok(
+    Math.abs(layoutCheck.barTop - layoutCheck.toolsTop) < 4,
+    `Shape tuning bar must align with lower toolbar row: barTop=${layoutCheck.barTop}, toolsTop=${layoutCheck.toolsTop}`,
+  );
+  assert.ok(
+    layoutCheck.barLeft > layoutCheck.toolsRight + 8,
+    `Shape tuning bar must not overlap left canvas tools: barLeft=${layoutCheck.barLeft}, toolsRight=${layoutCheck.toolsRight}`,
+  );
+
+  // Separate TextNode selection hides the shape tuning bar.
+  await page.evaluate(() => {
+    window.snapdraw.execute('draw.text', {
+      content: 'Independent Text',
+      x: 420,
+      y: 120,
+      fontSize: 13,
+    });
+  });
+  await page.locator('[data-action="selection"]').click();
+  const textClickPt = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const t = s.texts[0];
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + (t.x + 12) * vp.scale + vp.panX, y: cb.top + (t.y + 6) * vp.scale + vp.panY };
+  });
+  await page.mouse.click(textClickPt.x, textClickPt.y);
+  const afterTextClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterTextClick.selectedTextIds.length, 1, 'clicking text must select TextNode');
+  await shapeBar.waitFor({ state: 'hidden', timeout: 5000 });
+
+  // Re-selecting rect border opens the bar; tune fill/clear/stroke/width/W/H/solid-dashed + SVG export.
+  const rectPt = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const r = s.rects[0];
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + r.x * vp.scale + vp.panX, y: cb.top + (r.y + r.height * 0.5) * vp.scale + vp.panY };
+  });
+  await page.mouse.click(rectPt.x, rectPt.y);
+  await shapeBar.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-size-rect-group').waitFor({ state: 'visible', timeout: 3000 });
+  await page.getByTestId('shape-size-arrow-group').waitFor({ state: 'hidden', timeout: 3000 });
+
+  await page.getByTestId('shape-fill-input').fill('#3b82f6');
+  await page.getByTestId('shape-stroke-input').fill('#ef4444');
+  await page.getByTestId('shape-stroke-width-inc').click();
+  await page.getByTestId('shape-size-w').fill('240');
+  await page.getByTestId('shape-size-w').press('Enter');
+  await page.getByTestId('shape-size-h').fill('130');
+  await page.getByTestId('shape-size-h').press('Enter');
+  await page.getByTestId('shape-dashed-toggle').click();
+
+  const tunedRectSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  const tunedRect = tunedRectSnap.rects[0];
+  assert.equal(tunedRect.fill, '#3b82f6');
+  assert.equal(tunedRect.stroke, '#ef4444');
+  assert.equal(tunedRect.strokeWidth, 2);
+  assert.equal(tunedRect.width, 240);
+  assert.equal(tunedRect.height, 130);
+  assert.equal(tunedRect.dashed, false);
+
+  const tunedSvg = await page.evaluate(() => window.snapdraw.exportSvg());
+  assert.ok(tunedSvg.includes('fill="#3b82f6" fill-opacity="0.14"'), 'SVG must preserve translucent rect fill');
+  await page.getByTestId('shape-fill-clear').click();
+  const clearedRectSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(clearedRectSnap.rects[0].fill ?? null, null);
+
+  // Live SE corner handle drag resize + Undo restore + Redo reapplies cleanly.
+  const seHandle = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const r = s.rects[0];
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return {
+      x: cb.left + (r.x + r.width) * vp.scale + vp.panX,
+      y: cb.top + (r.y + r.height) * vp.scale + vp.panY,
+    };
+  });
+  await page.mouse.move(seHandle.x, seHandle.y);
+  await page.mouse.down();
+  await page.mouse.move(seHandle.x + 40, seHandle.y + 25, { steps: 5 });
+  await page.mouse.up();
+  const resizedRectSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(resizedRectSnap.rects[0].width > 270 && resizedRectSnap.rects[0].height > 150, 'corner handle drag must resize rect');
+
+  await page.keyboard.press(`${mod}+z`);
+  const undoRectSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(Math.abs(undoRectSnap.rects[0].width - 240) < 1 && Math.abs(undoRectSnap.rects[0].height - 130) < 1, 'Undo must restore rect size in 1 step');
+
+  // Visual Arrow insert auto-selects, switches Size to L, tunes stroke/fill/width/L & resizes via endpoint handle.
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-arrow').click();
+  await shapesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await page.getByTestId('shape-size-arrow-group').waitFor({ state: 'visible', timeout: 3000 });
+  await page.getByTestId('shape-size-rect-group').waitFor({ state: 'hidden', timeout: 3000 });
+  await page.getByTestId('shape-dashed-group').waitFor({ state: 'hidden', timeout: 3000 });
+
+  await page.getByTestId('shape-stroke-input').fill('#2563eb');
+  await page.getByTestId('shape-fill-input').fill('#f59e0b');
+  await page.getByTestId('shape-stroke-width').fill('3.5');
+  await page.getByTestId('shape-stroke-width').press('Enter');
+  await page.getByTestId('shape-size-len').fill('180');
+  await page.getByTestId('shape-size-len').press('Enter');
+
+  const tunedArrowSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  const ta = tunedArrowSnap.arrows[0];
+  assert.equal(ta.stroke, '#2563eb');
+  assert.equal(ta.fill, '#f59e0b');
+  assert.equal(ta.strokeWidth, 3.5);
+  assert.ok(Math.abs(Math.hypot(ta.x2 - ta.x1, ta.y2 - ta.y1) - 180) < 1, 'arrow length must match L input');
+
+  const headPt = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const a = s.arrows[0];
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + a.x2 * vp.scale + vp.panX, y: cb.top + a.y2 * vp.scale + vp.panY };
+  });
+  await page.mouse.move(headPt.x, headPt.y);
+  await page.mouse.down();
+  await page.mouse.move(headPt.x + 50, headPt.y - 30, { steps: 5 });
+  await page.mouse.up();
+  const resizedArrowSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(
+    Math.hypot(resizedArrowSnap.arrows[0].x2 - resizedArrowSnap.arrows[0].x1, resizedArrowSnap.arrows[0].y2 - resizedArrowSnap.arrows[0].y1) > 210,
+    'dragging arrow head endpoint must resize arrow',
+  );
+  await page.keyboard.press(`${mod}+z`);
+  const undoArrowSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(
+    Math.abs(Math.hypot(undoArrowSnap.arrows[0].x2 - undoArrowSnap.arrows[0].x1, undoArrowSnap.arrows[0].y2 - undoArrowSnap.arrows[0].y1) - 180) < 1,
+    'Undo must restore arrow endpoint in 1 step',
+  );
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape tuning, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

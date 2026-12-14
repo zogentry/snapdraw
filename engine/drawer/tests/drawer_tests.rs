@@ -12,7 +12,7 @@ use snapdraw_core::model::{
 };
 use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::FlipAxis;
-use snapdraw_drawer::session::DrawerSession;
+use snapdraw_drawer::session::{DrawerSession, ShapeStylePatch};
 use snapdraw_drawer::{
     export_scene_png_svg, export_scene_svg_scoped, resolve_svg_export_scope, BondStyleName,
     DrawerOptions, ExportScope, PointerKind, SnapChemDrawer, BOND_LENGTH, PNG_EXPORT_STROKE_HEX,
@@ -4308,4 +4308,234 @@ fn first_class_shapes_selection_transforms_sidebar_and_export() {
         shape_svg.contains("<polygon "),
         "selection SVG should include selected arrow"
     );
+}
+
+#[test]
+fn shape_tuning_updates_styles_clamps_skips_noops_and_isolates_text() {
+    let mut sess = DrawerSession::default();
+    let rect_res = sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 100.0, "y": 80.0, "width": 140.0, "height": 90.0, "dashed": true }),
+    );
+    assert!(rect_res.ok);
+    let rect_id = rect_res.result.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(sess.scene.rects[0].label, None);
+
+    let arrow_id = sess.create_visual_arrow(Some(120.0), Some(240.0)).unwrap();
+    let text_id = sess
+        .commit_new_text(300.0, 120.0, "Solvent", None, None, None)
+        .unwrap();
+    let imp = sess.execute_drawer_command(
+        "io.importSmiles",
+        &json!({ "smiles": "CC", "replace": false }),
+    );
+    assert!(imp.ok);
+    let first_atom = sess.scene.atoms[0].id;
+
+    // Text and atom selections keep the shape tuning bar hidden (`None`).
+    sess.select_texts(&[text_id]);
+    assert!(sess
+        .selected_shape_tuning_state("#10b981", "#1f2937")
+        .is_none());
+    sess.select_atoms(&[first_atom]);
+    assert!(sess
+        .selected_shape_tuning_state("#10b981", "#1f2937")
+        .is_none());
+
+    // Rect tuning updates all properties cleanly and skips duplicate no-ops.
+    sess.select_rects(std::slice::from_ref(&rect_id));
+    let st0 = sess
+        .selected_shape_tuning_state("#10b981", "#1f2937")
+        .expect("rect should expose shape tuning state");
+    assert!(st0.has_rect && !st0.has_arrow && st0.dashed);
+    assert!((st0.rect_width.unwrap() - 140.0).abs() < 1e-6);
+    assert!((st0.rect_height.unwrap() - 90.0).abs() < 1e-6);
+
+    assert!(sess.update_selected_shapes(ShapeStylePatch {
+        fill: Some(Some("#3b82f6".to_owned())),
+        stroke: Some(Some("#ef4444".to_owned())),
+        stroke_width: Some(4.5),
+        dashed: Some(false),
+        width: Some(220.0),
+        height: Some(115.0),
+        arrow_length: None,
+    }));
+    // No-op re-apply must not commit a redundant undo step.
+    assert!(!sess.update_selected_shapes(ShapeStylePatch {
+        fill: Some(Some("#3b82f6".to_owned())),
+        stroke: Some(Some("#ef4444".to_owned())),
+        stroke_width: Some(4.5),
+        dashed: Some(false),
+        width: Some(220.0),
+        height: Some(115.0),
+        arrow_length: None,
+    }));
+
+    // Select arrow & tune via `shape.style` command with width/length clamping checks.
+    sess.select_arrows(&[arrow_id]);
+    let cmd_res = sess.execute_drawer_command(
+        "shape.style",
+        &json!({
+            "stroke": "#2563eb",
+            "fill": "#f59e0b",
+            "strokeWidth": 40.0,
+            "arrowLength": 240.0,
+        }),
+    );
+    assert!(cmd_res.ok);
+    let arr = &sess.scene.arrows[0];
+    assert_eq!(arr.stroke.as_deref(), Some("#2563eb"));
+    assert_eq!(arr.fill.as_deref(), Some("#f59e0b"));
+    assert!((arr.stroke_width.unwrap() - 12.0).abs() < 1e-6);
+    assert!(((arr.x2 - arr.x1).hypot(arr.y2 - arr.y1) - 240.0).abs() < 1e-4);
+
+    // Export SVG matches Canvas2D translucent rect fill + per-arrow shaft stroke / head fill.
+    let cache = sess.ensure_render_cache_headless().clone();
+    let svg = export_scene_svg_scoped(&sess.scene, &cache, false, "#1f2937", "", ExportScope::All);
+    assert!(
+        svg.contains(r##"fill="#3b82f6" fill-opacity="0.14""##),
+        "rect SVG must emit fill-opacity=0.14: {svg}"
+    );
+    assert!(
+        svg.contains(r##"stroke="#ef4444" stroke-width="4.50""##),
+        "rect SVG must emit custom stroke & width: {svg}"
+    );
+    assert!(
+        svg.contains(r##"stroke="#2563eb" stroke-width="12.00""##),
+        "arrow SVG must emit shaft stroke & clamped width: {svg}"
+    );
+    assert!(
+        svg.contains(r##"fill="#f59e0b" stroke="none""##),
+        "arrow SVG must emit separate arrowhead fill: {svg}"
+    );
+
+    // Clear rect fill & test Undo/Redo restoration.
+    sess.select_rects(&[rect_id]);
+    assert!(sess.update_selected_shapes(ShapeStylePatch {
+        fill: Some(None),
+        ..Default::default()
+    }));
+    let cache2 = sess.ensure_render_cache_headless().clone();
+    let svg_cleared =
+        export_scene_svg_scoped(&sess.scene, &cache2, false, "#1f2937", "", ExportScope::All);
+    assert!(svg_cleared.contains(r#"fill="none""#));
+    assert!(!svg_cleared.contains(r#"fill="none" fill-opacity="0.14""#));
+
+    assert!(sess.undo());
+    assert_eq!(sess.scene.rects[0].fill.as_deref(), Some("#3b82f6"));
+    assert!(sess.redo());
+    assert_eq!(sess.scene.rects[0].fill, None);
+}
+
+#[test]
+fn shape_handle_drag_resizes_rect_and_arrow_with_shift_snap_escape_and_undo() {
+    let mut sess = DrawerSession::default();
+    let rect_res = sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 100.0, "y": 80.0, "width": 140.0, "height": 90.0 }),
+    );
+    let rect_id = rect_res.result.unwrap()["id"].as_str().unwrap().to_owned();
+    let arrow_id = sess.create_visual_arrow(Some(120.0), Some(220.0)).unwrap();
+
+    // 1. Drag SE corner handle (240, 170) -> (280, 190) even while single tool is active.
+    sess.select_rects(&[rect_id]);
+    sess.handle_pointer(
+        PointerKind::Down,
+        240.0,
+        170.0,
+        240.0,
+        170.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        280.0,
+        190.0,
+        280.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 280.0, 190.0, 280.0, 190.0, 0, false, false);
+    assert!((sess.scene.rects[0].width - 180.0).abs() < 1e-6);
+    assert!((sess.scene.rects[0].height - 110.0).abs() < 1e-6);
+
+    assert!(sess.undo());
+    assert!((sess.scene.rects[0].width - 140.0).abs() < 1e-6);
+    assert!((sess.scene.rects[0].height - 90.0).abs() < 1e-6);
+    assert!(sess.redo());
+    assert!((sess.scene.rects[0].width - 180.0).abs() < 1e-6);
+
+    // 2. Shift-drag NW corner keeps SE anchor fixed at (280, 190) and snaps square + enforces min 16.
+    sess.handle_pointer(PointerKind::Down, 100.0, 80.0, 100.0, 80.0, 0, false, false);
+    sess.handle_pointer(PointerKind::Move, 40.0, 60.0, 40.0, 60.0, 0, true, false);
+    sess.handle_pointer(PointerKind::Up, 40.0, 60.0, 40.0, 60.0, 0, true, false);
+    let r = &sess.scene.rects[0];
+    assert!((r.width - r.height).abs() < 1e-6, "Shift must lock square");
+    assert!(((r.x + r.width) - 280.0).abs() < 1e-6);
+    assert!(((r.y + r.height) - 190.0).abs() < 1e-6);
+
+    // 3. Dragging past opposite corner clamps cleanly to >= 16px, and cancel rolls back cleanly.
+    let saved_w = sess.scene.rects[0].width;
+    sess.handle_pointer(
+        PointerKind::Down,
+        280.0,
+        190.0,
+        280.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        -100.0,
+        -100.0,
+        -100.0,
+        -100.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.scene.rects[0].width >= 16.0 && sess.scene.rects[0].height >= 16.0);
+    assert!(sess.cancel_interaction());
+    assert!((sess.scene.rects[0].width - saved_w).abs() < 1e-6);
+
+    // 4. Arrow Head endpoint drag with Shift snaps to 15° steps and supports 1-step Undo.
+    sess.select_arrows(&[arrow_id]);
+    let (hx, hy) = (sess.scene.arrows[0].x2, sess.scene.arrows[0].y2);
+    sess.handle_pointer(PointerKind::Down, hx, hy, hx, hy, 0, false, false);
+    sess.handle_pointer(
+        PointerKind::Move,
+        hx + 70.0,
+        hy + 48.0,
+        hx + 70.0,
+        hy + 48.0,
+        0,
+        true,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        hx + 70.0,
+        hy + 48.0,
+        hx + 70.0,
+        hy + 48.0,
+        0,
+        true,
+        false,
+    );
+    let arr = &sess.scene.arrows[0];
+    let deg = (arr.y2 - arr.y1).atan2(arr.x2 - arr.x1).to_degrees();
+    let snap_rem = (deg / 15.0 - (deg / 15.0).round()).abs();
+    assert!(
+        snap_rem < 1e-6,
+        "Shift arrow drag must snap to 15 deg, got {deg}"
+    );
+    assert!(sess.undo());
+    assert!((sess.scene.arrows[0].x2 - hx).abs() < 1e-6);
+    assert!((sess.scene.arrows[0].y2 - hy).abs() < 1e-6);
 }

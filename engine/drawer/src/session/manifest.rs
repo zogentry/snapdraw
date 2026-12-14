@@ -635,6 +635,23 @@ fn view_settings_tour_commands() -> Vec<CommandDescriptor> {
             ])),
         ),
         cmd(
+            "shape.style",
+            "Style Selected Shapes",
+            "Update fill, stroke, stroke width, size, or dashed border style on selected visual shapes.",
+            CommandCategory::Draw,
+            None,
+            Some(BTreeMap::from([
+                ("fill".to_owned(), param(ParamType::String, "Fill hex color", false, None)),
+                ("clearFill".to_owned(), param(ParamType::Boolean, "Clear fill to transparent", false, None)),
+                ("stroke".to_owned(), param(ParamType::String, "Stroke hex color", false, None)),
+                ("strokeWidth".to_owned(), param(ParamType::Number, "Stroke width in px", false, None)),
+                ("dashed".to_owned(), param(ParamType::Boolean, "Dashed rectangle border", false, None)),
+                ("width".to_owned(), param(ParamType::Number, "Rectangle width in px", false, None)),
+                ("height".to_owned(), param(ParamType::Number, "Rectangle height in px", false, None)),
+                ("arrowLength".to_owned(), param(ParamType::Number, "Arrow length in px", false, None)),
+            ])),
+        ),
+        cmd(
             "text.insertStyled",
             "Insert Styled Text Annotation",
             "Insert a styled free-text annotation honoring current font settings.",
@@ -913,9 +930,11 @@ impl DrawerSession {
                     );
                 }
             }
+            let sel_texts: Vec<&str> = self.selected_text_ids.iter().map(String::as_str).collect();
             let sel_arrows: Vec<&str> =
                 self.selected_arrow_ids.iter().map(String::as_str).collect();
             let sel_rects: Vec<&str> = self.selected_rect_ids.iter().map(String::as_str).collect();
+            obj.insert("selectedTextIds".to_owned(), json!(sel_texts));
             obj.insert("selectedArrowIds".to_owned(), json!(sel_arrows));
             obj.insert("selectedRectIds".to_owned(), json!(sel_rects));
         }

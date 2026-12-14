@@ -1,15 +1,18 @@
 use super::{
     BondStyleName, DragGrowKind, DragGrowState, DrawerSession, InteractionState,
-    SelectionDragSession, SelectionMode, TextDragSession,
+    SelectionDragSession, SelectionMode, ShapeHandleDragSession, ShapeHandleTarget,
+    TextDragSession,
 };
 use crate::render_cache::RenderCache;
 use snapdraw_core::model::{AtomId, DoubleOrient, MoleculeId, Point, SceneSnapshot};
 use snapdraw_core::scene::{
-    apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components, hit_atom,
-    hit_bond, lasso_select, plan_drag_grow_bond, plan_drag_grow_ring, plan_hover_with_cycle_state,
-    DrawingTool, HoverKind, HoverMode, HoverPlan,
+    apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components,
+    hit_arrow_endpoint_within, hit_atom, hit_bond, hit_rect_corner_within, lasso_select,
+    plan_drag_grow_bond, plan_drag_grow_ring, plan_hover_with_cycle_state, ArrowEndpoint,
+    DrawingTool, HoverKind, HoverMode, HoverPlan, RectCorner, HIT_HANDLE_DISTANCE,
 };
 use std::collections::BTreeSet;
+use std::f64::consts::PI;
 
 impl DrawerSession {
     fn cycle_start_at(&self, wx: f64, wy: f64) -> Option<DoubleOrient> {
@@ -591,6 +594,18 @@ impl DrawerSession {
                 );
                 true
             }
+            InteractionState::ShapeHandleDrag(shd) => {
+                step_shape_handle_drag(
+                    shd,
+                    &mut self.scene,
+                    &mut self.scene_revision,
+                    &mut self.render_cache,
+                    wx,
+                    wy,
+                    shift,
+                );
+                true
+            }
             InteractionState::Idle
             | InteractionState::PendingTextCreate { .. }
             | InteractionState::Rotating(_) => false,
@@ -627,6 +642,7 @@ impl DrawerSession {
                 }
             }
             InteractionState::SelectionDrag(sd) => self.finish_selection_drag(sd, is_up),
+            InteractionState::ShapeHandleDrag(shd) => self.finish_shape_handle_drag(shd, is_up),
             InteractionState::DragGrow(drag) => self.finish_drag_grow(drag, is_up, wx, wy),
             InteractionState::Marquee { rect } => {
                 if is_up {
@@ -689,6 +705,18 @@ impl DrawerSession {
         }
     }
 
+    fn finish_shape_handle_drag(&mut self, shd: ShapeHandleDragSession, is_up: bool) {
+        if is_up && shd.moved {
+            let after = self.scene.clone();
+            self.history.commit(after);
+            self.after_scene_change(true);
+        } else if shd.moved {
+            self.scene = self.history.current().clone();
+            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.render_cache = None;
+        }
+    }
+
     fn finish_drag_grow(&mut self, drag: DragGrowState, is_up: bool, wx: f64, wy: f64) {
         if is_up {
             if drag.moved {
@@ -728,6 +756,13 @@ impl DrawerSession {
             return;
         }
         let (wx, wy) = (world.x, world.y);
+        if !shift
+            && !ctrl_or_meta
+            && !matches!(self.active_tool.as_str(), "eraser" | "pan")
+            && self.try_start_shape_handle_drag(wx, wy)
+        {
+            return;
+        }
         if self.try_pointer_down_select(wx, wy, shift, ctrl_or_meta) {
             return;
         }
@@ -754,6 +789,46 @@ impl DrawerSession {
         }
         self.commit_single_click(wx, wy);
         self.hover = self.compute_hover_at(wx, wy);
+    }
+
+    fn try_start_shape_handle_drag(&mut self, wx: f64, wy: f64) -> bool {
+        let tol = HIT_HANDLE_DISTANCE / self.camera.scale.max(0.25);
+        for rect in self.scene.rects.iter().rev() {
+            if self.selected_rect_ids.contains(&rect.id)
+                && !self.hidden_molecules.contains(&rect.id)
+            {
+                if let Some(corner) = hit_rect_corner_within(rect, wx, wy, tol) {
+                    self.interaction = InteractionState::ShapeHandleDrag(ShapeHandleDragSession {
+                        target: ShapeHandleTarget::RectCorner {
+                            rect_id: rect.id.clone(),
+                            corner,
+                            initial: rect.clone(),
+                        },
+                        start_world: Point::new(wx, wy),
+                        moved: false,
+                    });
+                    return true;
+                }
+            }
+        }
+        for arr in self.scene.arrows.iter().rev() {
+            if self.selected_arrow_ids.contains(&arr.id) && !self.hidden_molecules.contains(&arr.id)
+            {
+                if let Some(endpoint) = hit_arrow_endpoint_within(arr, wx, wy, tol) {
+                    self.interaction = InteractionState::ShapeHandleDrag(ShapeHandleDragSession {
+                        target: ShapeHandleTarget::ArrowEndpoint {
+                            arrow_id: arr.id.clone(),
+                            endpoint,
+                            initial: arr.clone(),
+                        },
+                        start_world: Point::new(wx, wy),
+                        moved: false,
+                    });
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn try_pointer_down_select(
@@ -1205,4 +1280,107 @@ fn step_drag_grow(
     };
     drag.preview = Some(preview.clone());
     *hover = preview;
+}
+
+fn step_shape_handle_drag(
+    shd: &mut ShapeHandleDragSession,
+    scene: &mut SceneSnapshot,
+    scene_revision: &mut u64,
+    render_cache: &mut Option<RenderCache>,
+    wx: f64,
+    wy: f64,
+    shift: bool,
+) {
+    const MIN_SIZE: f64 = 16.0;
+    const MAX_SIZE: f64 = 4000.0;
+    if !shd.moved && (wx - shd.start_world.x).hypot(wy - shd.start_world.y) < 2.0 {
+        return;
+    }
+    shd.moved = true;
+    match &shd.target {
+        ShapeHandleTarget::RectCorner {
+            rect_id,
+            corner,
+            initial,
+        } => {
+            let Some(rect) = scene.rects.iter_mut().find(|r| r.id == *rect_id) else {
+                return;
+            };
+            let dx = wx - shd.start_world.x;
+            let dy = wy - shd.start_world.y;
+            let (ax, ay) = match corner {
+                RectCorner::Nw => (initial.x + initial.width, initial.y + initial.height),
+                RectCorner::Ne => (initial.x, initial.y + initial.height),
+                RectCorner::Sw => (initial.x + initial.width, initial.y),
+                RectCorner::Se => (initial.x, initial.y),
+            };
+            let (sx_sign, sy_sign, init_mx, init_my) = match corner {
+                RectCorner::Nw => (-1.0, -1.0, initial.x, initial.y),
+                RectCorner::Ne => (1.0, -1.0, initial.x + initial.width, initial.y),
+                RectCorner::Sw => (-1.0, 1.0, initial.x, initial.y + initial.height),
+                RectCorner::Se => (
+                    1.0,
+                    1.0,
+                    initial.x + initial.width,
+                    initial.y + initial.height,
+                ),
+            };
+            let mut mx = init_mx + dx;
+            let mut my = init_my + dy;
+            let mut w = (sx_sign * (mx - ax)).clamp(MIN_SIZE, MAX_SIZE);
+            let mut h = (sy_sign * (my - ay)).clamp(MIN_SIZE, MAX_SIZE);
+            if shift {
+                let side = w.max(h).clamp(MIN_SIZE, MAX_SIZE);
+                w = side;
+                h = side;
+            }
+            mx = ax + sx_sign * w;
+            my = ay + sy_sign * h;
+            rect.x = ax.min(mx);
+            rect.y = ay.min(my);
+            rect.width = w;
+            rect.height = h;
+        }
+        ShapeHandleTarget::ArrowEndpoint {
+            arrow_id,
+            endpoint,
+            initial,
+        } => {
+            let Some(arr) = scene.arrows.iter_mut().find(|a| a.id == *arrow_id) else {
+                return;
+            };
+            let dx = wx - shd.start_world.x;
+            let dy = wy - shd.start_world.y;
+            let (ax, ay, mx0, my0) = match endpoint {
+                ArrowEndpoint::Tail => (initial.x2, initial.y2, initial.x1, initial.y1),
+                ArrowEndpoint::Head => (initial.x1, initial.y1, initial.x2, initial.y2),
+            };
+            let vx = (mx0 + dx) - ax;
+            let vy = (my0 + dy) - ay;
+            let len = vx.hypot(vy).clamp(MIN_SIZE, MAX_SIZE);
+            let mut angle = vy.atan2(vx);
+            if shift {
+                let step = PI / 12.0;
+                angle = (angle / step).round() * step;
+            }
+            let mx = ax + len * angle.cos();
+            let my = ay + len * angle.sin();
+            match endpoint {
+                ArrowEndpoint::Tail => {
+                    arr.x1 = mx;
+                    arr.y1 = my;
+                    arr.x2 = ax;
+                    arr.y2 = ay;
+                }
+                ArrowEndpoint::Head => {
+                    arr.x1 = ax;
+                    arr.y1 = ay;
+                    arr.x2 = mx;
+                    arr.y2 = my;
+                }
+            }
+        }
+    }
+    *scene_revision = scene_revision.wrapping_add(1);
+    *render_cache = None;
 }

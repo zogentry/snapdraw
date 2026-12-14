@@ -37,6 +37,7 @@ impl DomShell {
         self.sync_role_badges(session, &fragments)?;
         self.sync_stereo_labels(session)?;
         self.sync_transform_toolbar(session)?;
+        self.sync_shape_tuning_bar(session);
         self.sync_molecular_info(session)?;
 
         Ok(())
@@ -642,6 +643,12 @@ impl DomShell {
             offset_js.unchecked_ref::<CanvasPoint>(),
             scale_js.unchecked_ref::<CanvasPoint>(),
         )
+    }
+
+    fn sync_shape_tuning_bar(&self, session: &DrawerSession) {
+        let bond_default = &session.theme_registry.active().canvas.bond;
+        let state = session.selected_shape_tuning_state("#10b981", bond_default);
+        super::shape_tuning::sync_shape_tuning_bar(&self.doc, &self.shape_tuning, state.as_ref());
     }
 
     fn sync_molecular_info(&mut self, session: &DrawerSession) -> Result<(), JsValue> {
