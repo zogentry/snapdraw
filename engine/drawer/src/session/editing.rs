@@ -14,7 +14,8 @@ use snapdraw_core::model::{
 };
 use snapdraw_core::scene::{
     delete_atoms, delete_molecule, duplicate_atoms, flip_atoms, nudge_atoms,
-    optimal_extension_angle, regular_polygon_blank, rotate_atoms, FlipAxis,
+    optimal_extension_angle, regular_polygon_blank, resolve_transform_plan, rotate_atoms, FlipAxis,
+    TransformPlan,
 };
 use snapdraw_core::stereo::{perceive_stereochemistry, StereoAnnotation};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
@@ -114,20 +115,26 @@ impl DrawerSession {
         });
     }
 
-    pub fn rotate_selected(&mut self, degrees: f64) -> bool {
+    #[must_use]
+    pub fn active_transform_plan(&self) -> Option<TransformPlan> {
         let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        if ids.len() < 2 && self.custom_pivot.is_none() {
+        resolve_transform_plan(&self.scene, &ids, self.custom_pivot)
+    }
+
+    pub fn rotate_selected(&mut self, degrees: f64) -> bool {
+        if self.active_transform_plan().is_none() {
             return false;
         }
+        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
         let pivot = self.custom_pivot;
         self.commit_mutation(|draft| rotate_atoms(draft, &ids, degrees, pivot))
     }
 
     pub fn flip_selected(&mut self, axis: FlipAxis) -> bool {
-        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
-        if ids.len() < 2 && self.custom_pivot.is_none() {
+        if self.active_transform_plan().is_none() {
             return false;
         }
+        let ids: Vec<AtomId> = self.selected_atom_ids.iter().copied().collect();
         let pivot = self.custom_pivot;
         self.commit_mutation(|draft| flip_atoms(draft, &ids, axis, pivot))
     }

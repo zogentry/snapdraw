@@ -3,7 +3,7 @@ use crate::render_cache::estimate_text_box_size;
 use snapdraw_core::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
-use snapdraw_core::model::{ArrowKind, ArrowNode, AtomNode, Point, TextNode, VisualRectNode};
+use snapdraw_core::model::{ArrowKind, ArrowNode, TextNode, VisualRectNode};
 use snapdraw_core::scene::hit_atom;
 
 pub(super) struct VisualRectSpec {
@@ -533,27 +533,24 @@ impl DrawerSession {
 
     pub fn start_rotate_session(&mut self) -> bool {
         self.cancel_interaction();
-        let selected: Vec<&AtomNode> = self
+        let Some(plan) = self.active_transform_plan() else {
+            return false;
+        };
+        let move_set: std::collections::HashSet<_> = plan.moving_atoms.iter().copied().collect();
+        let origin_atoms: std::collections::HashMap<_, _> = self
             .scene
             .atoms
             .iter()
-            .filter(|a| self.selected_atom_ids.contains(&a.id))
+            .filter(|a| move_set.contains(&a.id))
+            .map(|a| (a.id, a.pos()))
             .collect();
-        if selected.len() < 2 && self.custom_pivot.is_none() {
+        if origin_atoms.is_empty() {
             return false;
         }
-        if selected.is_empty() {
-            return false;
-        }
-        let center = self.custom_pivot.unwrap_or_else(|| {
-            let sx: f64 = selected.iter().map(|a| a.x).sum();
-            let sy: f64 = selected.iter().map(|a| a.y).sum();
-            Point::new(sx / selected.len() as f64, sy / selected.len() as f64)
-        });
         self.interaction = InteractionState::Rotating(RotateSession {
             before: self.scene.clone(),
-            origin_atoms: selected.iter().map(|a| (a.id, a.pos())).collect(),
-            center,
+            origin_atoms,
+            center: plan.pivot,
             total_deg: 0.0,
         });
         true

@@ -1,5 +1,5 @@
 use snapdraw_core::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn wcag_relative_luminance(hex: &str) -> f64 {
     let h = hex.trim().trim_start_matches('#');
@@ -2599,4 +2599,230 @@ fn bond_cycle_sequence_ring_orientation_and_hover_preview_match_applied_state() 
     apply_hover_plan_with_cycle(&mut acyclic, &de_plan, &DrawingTool::SingleBond, None).unwrap();
     assert_eq!(acyclic.bonds[0].order, BondOrder::Triple);
     assert_eq!(acyclic.bonds[0].stereo, BondStereo::None);
+}
+
+#[test]
+fn context_aware_pendant_ring_pivot_fused_flip_and_stereo_parity() {
+    // 1. Ethylbenzene: selecting only ethyl pivots around the ring ipso carbon, keeping the ring
+    //    attachment bond length intact.
+    let mut ethylbenzene = parse_smiles("CCc1ccccc1").unwrap();
+    let mut adj: HashMap<AtomId, Vec<AtomId>> = HashMap::new();
+    for a in &ethylbenzene.atoms {
+        adj.insert(a.id, Vec::new());
+    }
+    for b in &ethylbenzene.bonds {
+        adj.get_mut(&b.a).unwrap().push(b.b);
+        adj.get_mut(&b.b).unwrap().push(b.a);
+    }
+    let ch3_id = ethylbenzene
+        .atoms
+        .iter()
+        .find(|a| adj[&a.id].len() == 1)
+        .unwrap()
+        .id;
+    let ch2_id = adj[&ch3_id][0];
+    let ipso_id = adj[&ch2_id]
+        .iter()
+        .copied()
+        .find(|&id| id != ch3_id)
+        .unwrap();
+
+    let ipso_before = ethylbenzene
+        .atoms
+        .iter()
+        .find(|a| a.id == ipso_id)
+        .unwrap()
+        .pos();
+    let ch2_before = ethylbenzene
+        .atoms
+        .iter()
+        .find(|a| a.id == ch2_id)
+        .unwrap()
+        .pos();
+    let bond_len_before = (ch2_before.x - ipso_before.x).hypot(ch2_before.y - ipso_before.y);
+
+    let ethyl_only = vec![ch3_id, ch2_id];
+    assert!(rotate_atoms(&mut ethylbenzene, &ethyl_only, 60.0, None));
+    let ch2_after = ethylbenzene
+        .atoms
+        .iter()
+        .find(|a| a.id == ch2_id)
+        .unwrap()
+        .pos();
+    let bond_len_after = (ch2_after.x - ipso_before.x).hypot(ch2_after.y - ipso_before.y);
+    assert!(
+        (bond_len_after - bond_len_before).abs() < 1e-6,
+        "pendant rotation must pivot around ring ipso atom: len {bond_len_before:.2} -> {bond_len_after:.2}"
+    );
+
+    assert!(flip_atoms(
+        &mut ethylbenzene,
+        &ethyl_only,
+        FlipAxis::Horizontal,
+        None
+    ));
+    let ch2_flipped = ethylbenzene
+        .atoms
+        .iter()
+        .find(|a| a.id == ch2_id)
+        .unwrap()
+        .pos();
+    let bond_len_flipped = (ch2_flipped.x - ipso_before.x).hypot(ch2_flipped.y - ipso_before.y);
+    assert!(
+        (bond_len_flipped - bond_len_before).abs() < 1e-6,
+        "pendant flip must reflect across ring ipso pivot: len {bond_len_before:.2} -> {bond_len_flipped:.2}"
+    );
+
+    // 2. Selecting ethyl + ring ipso atom pins the ipso atom (ring never distorts!) while
+    //    still rotating/flipping the pendant group around it.
+    let ethyl_plus_ipso = vec![ch3_id, ch2_id, ipso_id];
+    assert!(flip_atoms(
+        &mut ethylbenzene,
+        &ethyl_plus_ipso,
+        FlipAxis::Vertical,
+        None
+    ));
+    let ipso_after_flip = ethylbenzene
+        .atoms
+        .iter()
+        .find(|a| a.id == ipso_id)
+        .unwrap()
+        .pos();
+    assert!(
+        (ipso_after_flip.x - ipso_before.x).abs() < 1e-9
+            && (ipso_after_flip.y - ipso_before.y).abs() < 1e-9,
+        "ring junction ipso atom must remain pinned when flipping substituent + junction atom"
+    );
+
+    // 3. Fused ring lobe (naphthalene 4 outer atoms): flipping reflects across bridgehead bond,
+    //    preserving both bridgehead bond lengths.
+    let mut naph = parse_smiles("c1ccc2ccccc2c1").unwrap();
+    let mut n_adj: HashMap<AtomId, Vec<AtomId>> = HashMap::new();
+    for a in &naph.atoms {
+        n_adj.insert(a.id, Vec::new());
+    }
+    for b in &naph.bonds {
+        n_adj.get_mut(&b.a).unwrap().push(b.b);
+        n_adj.get_mut(&b.b).unwrap().push(b.a);
+    }
+    let bridgeheads: Vec<AtomId> = naph
+        .atoms
+        .iter()
+        .filter(|a| n_adj[&a.id].len() == 3)
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(bridgeheads.len(), 2);
+    // Walk one 4-atom outer ear (excluding bridgeheads)
+    let first_outer = n_adj[&bridgeheads[0]]
+        .iter()
+        .copied()
+        .find(|&id| !bridgeheads.contains(&id))
+        .unwrap();
+    let mut ear = vec![first_outer];
+    while ear.len() < 4 {
+        let cur = *ear.last().unwrap();
+        let next = n_adj[&cur]
+            .iter()
+            .copied()
+            .find(|&id| !bridgeheads.contains(&id) && !ear.contains(&id))
+            .unwrap();
+        ear.push(next);
+    }
+    let b0_pos = naph
+        .atoms
+        .iter()
+        .find(|a| a.id == bridgeheads[0])
+        .unwrap()
+        .pos();
+    let o0_before = naph.atoms.iter().find(|a| a.id == ear[0]).unwrap().pos();
+    let bridge_bond_before = (o0_before.x - b0_pos.x).hypot(o0_before.y - b0_pos.y);
+    assert!(flip_atoms(&mut naph, &ear, FlipAxis::Horizontal, None));
+    let o0_after = naph.atoms.iter().find(|a| a.id == ear[0]).unwrap().pos();
+    let bridge_bond_after = (o0_after.x - b0_pos.x).hypot(o0_after.y - b0_pos.y);
+    assert!(
+        (bridge_bond_after - bridge_bond_before).abs() < 1e-6,
+        "2-anchor fused lobe flip must reflect across bridgehead line: {bridge_bond_before:.2} -> {bridge_bond_after:.2}"
+    );
+
+    // 4. Whole chiral molecule flip H/V preserves absolute CIP (R)/(S) parity via Wedge <-> Dash swap.
+    let mk_atom = |id: u64, x: f64, y: f64, el: &str| AtomNode {
+        id: AtomId(id),
+        x,
+        y,
+        element: el.to_owned(),
+        label: None,
+        charge: 0,
+        isotope: None,
+        molecule_id: MoleculeId::new("mol-1"),
+    };
+    let mut chiral = SceneSnapshot {
+        atoms: vec![
+            mk_atom(1, 200.0, 200.0, "C"),
+            mk_atom(2, 173.0, 200.0, "F"),
+            mk_atom(3, 213.5, 176.6, "Cl"),
+            mk_atom(4, 227.0, 200.0, "Br"),
+            mk_atom(5, 213.5, 223.4, "C"),
+        ],
+        bonds: vec![
+            BondEdge::new(
+                BondId(1),
+                AtomId(1),
+                AtomId(2),
+                BondOrder::Single,
+                BondStereo::Wedge,
+                None,
+            ),
+            BondEdge::new(
+                BondId(2),
+                AtomId(1),
+                AtomId(3),
+                BondOrder::Single,
+                BondStereo::Dash,
+                None,
+            ),
+            BondEdge::new(
+                BondId(3),
+                AtomId(1),
+                AtomId(4),
+                BondOrder::Single,
+                BondStereo::None,
+                None,
+            ),
+            BondEdge::new(
+                BondId(4),
+                AtomId(1),
+                AtomId(5),
+                BondOrder::Single,
+                BondStereo::None,
+                None,
+            ),
+        ],
+        arrows: Vec::new(),
+        texts: Vec::new(),
+        rects: Vec::new(),
+        molecule_safety: Default::default(),
+        next_atom_id: 6,
+        next_bond_id: 5,
+        next_molecule_seq: 2,
+    };
+    reconcile_fragment_ownership(&mut chiral);
+    let initial_stereo = perceive_stereochemistry(&chiral);
+    assert_eq!(initial_stereo.len(), 1);
+    let expected_label = initial_stereo[0].label.clone();
+
+    let all_chiral: Vec<AtomId> = chiral.atoms.iter().map(|a| a.id).collect();
+    assert!(flip_atoms(
+        &mut chiral,
+        &all_chiral,
+        FlipAxis::Horizontal,
+        None
+    ));
+    assert_eq!(chiral.bonds[0].stereo, BondStereo::Dash);
+    assert_eq!(chiral.bonds[1].stereo, BondStereo::Wedge);
+    let flipped_stereo = perceive_stereochemistry(&chiral);
+    assert_eq!(flipped_stereo.len(), 1);
+    assert_eq!(
+        flipped_stereo[0].label, expected_label,
+        "flipping whole molecule must swap Wedge<->Dash so CIP stereochemistry stays {expected_label}"
+    );
 }

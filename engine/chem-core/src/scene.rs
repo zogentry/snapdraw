@@ -1266,7 +1266,192 @@ fn selection_centroid(scene: &SceneSnapshot, id_set: &HashSet<AtomId>) -> Option
     (count > 0).then(|| Point::new(sx / count as f64, sy / count as f64))
 }
 
-/// Rotate the specified atoms around `pivot` (or their centroid if `None`) by `degrees`.
+/// Context-aware transform target and pivot resolved from the molecular graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformPlan {
+    pub moving_atoms: Vec<AtomId>,
+    pub pivot: Point,
+    pub anchor_atoms: Vec<AtomId>,
+    pub pinned_ring_atoms: Vec<AtomId>,
+    pub is_pendant: bool,
+}
+
+fn is_ring_edge(adj: &HashMap<AtomId, Vec<AtomId>>, u: AtomId, v: AtomId) -> bool {
+    let mut visited = HashSet::from([u]);
+    let mut queue = VecDeque::from([u]);
+    while let Some(cur) = queue.pop_front() {
+        for &next in adj.get(&cur).map(Vec::as_slice).unwrap_or(&[]) {
+            if (cur == u && next == v) || (cur == v && next == u) {
+                continue;
+            }
+            if next == v {
+                return true;
+            }
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    false
+}
+
+/// Resolve which atoms should move and what pivot should anchor a rotate/flip transform.
+///
+/// - When `custom_pivot` is finite, all valid selected atoms move around `custom_pivot`.
+/// - When selected atoms include ring junction atom(s) still bonded to unselected ring neighbors,
+///   those ring junction atoms are pinned so ring geometry is never distorted, and the remaining
+///   substituent atoms pivot around the pinned attachment atom(s).
+/// - When a substituent is selected without its attachment atom(s) (`1` or `2` unselected neighbors),
+///   it pivots cleanly around that single attachment point (or midpoint of two bridgehead anchors),
+///   supporting even 1-atom pendant substituents (`-Cl`, `-OH`).
+#[must_use]
+pub fn resolve_transform_plan(
+    scene: &SceneSnapshot,
+    atom_ids: &[AtomId],
+    custom_pivot: Option<Point>,
+) -> Option<TransformPlan> {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let mut selected_set = HashSet::with_capacity(atom_ids.len());
+    let mut selected = Vec::with_capacity(atom_ids.len());
+    for &id in atom_ids {
+        if by_id.contains_key(&id) && selected_set.insert(id) {
+            selected.push(id);
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+
+    if let Some(p) = custom_pivot.filter(|pt| pt.is_finite()) {
+        return Some(TransformPlan {
+            moving_atoms: selected,
+            pivot: p,
+            anchor_atoms: Vec::new(),
+            pinned_ring_atoms: Vec::new(),
+            is_pendant: false,
+        });
+    }
+
+    let mut adj: HashMap<AtomId, Vec<AtomId>> = HashMap::with_capacity(scene.atoms.len());
+    for a in &scene.atoms {
+        adj.insert(a.id, Vec::new());
+    }
+    for b in &scene.bonds {
+        if by_id.contains_key(&b.a) && by_id.contains_key(&b.b) {
+            adj.entry(b.a).or_default().push(b.b);
+            adj.entry(b.b).or_default().push(b.a);
+        }
+    }
+
+    let mut pinned_ring_atoms = Vec::new();
+    for &aid in &selected {
+        let has_unselected_ring_neighbor = adj.get(&aid).is_some_and(|nbs| {
+            nbs.iter()
+                .copied()
+                .any(|nb| !selected_set.contains(&nb) && is_ring_edge(&adj, aid, nb))
+        });
+        if has_unselected_ring_neighbor {
+            pinned_ring_atoms.push(aid);
+        }
+    }
+
+    if !pinned_ring_atoms.is_empty() {
+        let pinned_set: HashSet<AtomId> = pinned_ring_atoms.iter().copied().collect();
+        let moving: Vec<AtomId> = selected
+            .iter()
+            .copied()
+            .filter(|id| !pinned_set.contains(id))
+            .collect();
+        if !moving.is_empty() {
+            let moving_set: HashSet<AtomId> = moving.iter().copied().collect();
+            let mut anchor_atoms: Vec<AtomId> = pinned_ring_atoms
+                .iter()
+                .copied()
+                .filter(|aid| {
+                    adj.get(aid)
+                        .is_some_and(|nbs| nbs.iter().any(|nb| moving_set.contains(nb)))
+                })
+                .collect();
+            if anchor_atoms.is_empty() {
+                anchor_atoms = pinned_ring_atoms.clone();
+            }
+            let pivot = selection_centroid(scene, &anchor_atoms.iter().copied().collect())?;
+            if !pivot.is_finite() {
+                return None;
+            }
+            let is_pendant = anchor_atoms.len() == 1;
+            return Some(TransformPlan {
+                moving_atoms: moving,
+                pivot,
+                anchor_atoms,
+                pinned_ring_atoms,
+                is_pendant,
+            });
+        }
+    }
+
+    let mut anchor_seen = HashSet::new();
+    let mut anchors = Vec::new();
+    for &aid in &selected {
+        if let Some(nbs) = adj.get(&aid) {
+            for &nb in nbs {
+                if !selected_set.contains(&nb) && anchor_seen.insert(nb) {
+                    anchors.push(nb);
+                }
+            }
+        }
+    }
+
+    match anchors.len() {
+        1 => {
+            let anchor = by_id.get(&anchors[0])?;
+            let pivot = anchor.pos();
+            if !pivot.is_finite() {
+                return None;
+            }
+            Some(TransformPlan {
+                moving_atoms: selected,
+                pivot,
+                anchor_atoms: anchors,
+                pinned_ring_atoms: Vec::new(),
+                is_pendant: true,
+            })
+        }
+        2 => {
+            let a1 = by_id.get(&anchors[0])?;
+            let a2 = by_id.get(&anchors[1])?;
+            let pivot = Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y));
+            if !pivot.is_finite() {
+                return None;
+            }
+            Some(TransformPlan {
+                moving_atoms: selected,
+                pivot,
+                anchor_atoms: anchors,
+                pinned_ring_atoms: Vec::new(),
+                is_pendant: false,
+            })
+        }
+        _ => {
+            if selected.len() < 2 {
+                return None;
+            }
+            let pivot = selection_centroid(scene, &selected_set)?;
+            if !pivot.is_finite() {
+                return None;
+            }
+            Some(TransformPlan {
+                moving_atoms: selected,
+                pivot,
+                anchor_atoms: Vec::new(),
+                pinned_ring_atoms: Vec::new(),
+                is_pendant: false,
+            })
+        }
+    }
+}
+
+/// Rotate the specified atoms (with context-aware ring/substituent anchoring) by `degrees`.
 pub fn rotate_atoms(
     scene: &mut SceneSnapshot,
     atom_ids: &[AtomId],
@@ -1276,20 +1461,15 @@ pub fn rotate_atoms(
     if !degrees.is_finite() {
         return false;
     }
-    let id_set: HashSet<AtomId> = atom_ids.iter().copied().collect();
-    if id_set.is_empty() {
-        return false;
-    }
-    let Some(center) = pivot.or_else(|| selection_centroid(scene, &id_set)) else {
+    let Some(plan) = resolve_transform_plan(scene, atom_ids, pivot) else {
         return false;
     };
-    if !center.is_finite() {
-        return false;
-    }
+    let move_set: HashSet<AtomId> = plan.moving_atoms.iter().copied().collect();
+    let center = plan.pivot;
     let (sin, cos) = degrees.to_radians().sin_cos();
     let mut changed = false;
     for a in &mut scene.atoms {
-        if id_set.contains(&a.id) {
+        if move_set.contains(&a.id) {
             let dx = a.x - center.x;
             let dy = a.y - center.y;
             a.x = center.x + dx * cos - dy * sin;
@@ -1300,31 +1480,77 @@ pub fn rotate_atoms(
     changed
 }
 
-/// Flip the specified atoms across `axis` around `pivot` (or their centroid if `None`).
+/// Flip the specified atoms across `axis` (with ring/substituent anchoring, 2-anchor fused-lobe
+/// axis reflection, and chemical `Wedge <-> Dash` / `DoubleOrient` parity preservation).
 pub fn flip_atoms(
     scene: &mut SceneSnapshot,
     atom_ids: &[AtomId],
     axis: FlipAxis,
     pivot: Option<Point>,
 ) -> bool {
-    let id_set: HashSet<AtomId> = atom_ids.iter().copied().collect();
-    if id_set.is_empty() {
-        return false;
-    }
-    let Some(center) = pivot.or_else(|| selection_centroid(scene, &id_set)) else {
+    let Some(plan) = resolve_transform_plan(scene, atom_ids, pivot) else {
         return false;
     };
-    if !center.is_finite() {
+    let move_set: HashSet<AtomId> = plan.moving_atoms.iter().copied().collect();
+    if move_set.is_empty() {
         return false;
     }
+
+    let anchor_line = if pivot.is_none() && plan.anchor_atoms.len() == 2 {
+        let p1 = scene
+            .atoms
+            .iter()
+            .find(|a| a.id == plan.anchor_atoms[0])
+            .map(AtomNode::pos);
+        let p2 = scene
+            .atoms
+            .iter()
+            .find(|a| a.id == plan.anchor_atoms[1])
+            .map(AtomNode::pos);
+        if let (Some(a1), Some(a2)) = (p1, p2) {
+            let dx = a2.x - a1.x;
+            let dy = a2.y - a1.y;
+            let len = dx.hypot(dy);
+            (len > 1e-6).then_some((a1, -dy / len, dx / len))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let center = plan.pivot;
     let mut changed = false;
     for a in &mut scene.atoms {
-        if id_set.contains(&a.id) {
-            match axis {
-                FlipAxis::Horizontal => a.x = 2.0 * center.x - a.x,
-                FlipAxis::Vertical => a.y = 2.0 * center.y - a.y,
+        if move_set.contains(&a.id) {
+            if let Some((v1, nx, ny)) = anchor_line {
+                let d = (a.x - v1.x) * nx + (a.y - v1.y) * ny;
+                a.x -= 2.0 * d * nx;
+                a.y -= 2.0 * d * ny;
+            } else {
+                match axis {
+                    FlipAxis::Horizontal => a.x = 2.0 * center.x - a.x,
+                    FlipAxis::Vertical => a.y = 2.0 * center.y - a.y,
+                }
             }
             changed = true;
+        }
+    }
+
+    if changed {
+        for b in &mut scene.bonds {
+            if move_set.contains(&b.a) && move_set.contains(&b.b) {
+                b.stereo = match b.stereo {
+                    BondStereo::Wedge => BondStereo::Dash,
+                    BondStereo::Dash => BondStereo::Wedge,
+                    other => other,
+                };
+                b.double_orient = match b.double_orient {
+                    Some(DoubleOrient::Left) => Some(DoubleOrient::Right),
+                    Some(DoubleOrient::Right) => Some(DoubleOrient::Left),
+                    other => other,
+                };
+            }
         }
     }
     changed

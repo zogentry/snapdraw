@@ -3438,3 +3438,158 @@ fn non_carbon_element_places_h_capped_atom_with_preview_and_undo_while_carbon_st
     assert_eq!(sess.hover_summary().mode, "none");
     assert_eq!(sess.hover_summary().preview_label, None);
 }
+
+#[test]
+fn pendant_substituent_transforms_and_selected_bond_drag_preserve_context() {
+    // 1. Chlorobenzene: selecting ONLY the 1-atom -Cl substituent still allows rotate/flip
+    //    around its ring carbon pivot, keeping C-Cl bond length exact.
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.import_text_auto("Clc1ccccc1", None, true).unwrap();
+    let cl_id = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.element == "Cl")
+        .unwrap()
+        .id;
+    let ring_c_id = sess
+        .scene
+        .bonds
+        .iter()
+        .find_map(|b| {
+            if b.a == cl_id {
+                Some(b.b)
+            } else if b.b == cl_id {
+                Some(b.a)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+
+    sess.select_atoms(&[cl_id]);
+    let c_pos = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == ring_c_id)
+        .unwrap()
+        .pos();
+    let cl_before = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == cl_id)
+        .unwrap()
+        .pos();
+    let dist_before = (cl_before.x - c_pos.x).hypot(cl_before.y - c_pos.y);
+
+    assert!(
+        sess.rotate_selected(45.0),
+        "1-atom pendant substituent must rotate around its ring attachment atom"
+    );
+    let cl_after_rot = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == cl_id)
+        .unwrap()
+        .pos();
+    let dist_after_rot = (cl_after_rot.x - c_pos.x).hypot(cl_after_rot.y - c_pos.y);
+    assert!((dist_after_rot - dist_before).abs() < 1e-6);
+
+    assert!(
+        sess.flip_selected(FlipAxis::Horizontal),
+        "1-atom pendant substituent must flip across its ring attachment atom"
+    );
+    let cl_after_flip = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == cl_id)
+        .unwrap()
+        .pos();
+    let dist_after_flip = (cl_after_flip.x - c_pos.x).hypot(cl_after_flip.y - c_pos.y);
+    assert!((dist_after_flip - dist_before).abs() < 1e-6);
+
+    // 2. Interactive dial session on selected pendant + ring junction atom pins the ring atom.
+    sess.select_atoms(&[cl_id, ring_c_id]);
+    assert!(sess.start_rotate_session());
+    sess.step_rotate_session(30.0);
+    let c_mid = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == ring_c_id)
+        .unwrap()
+        .pos();
+    assert!(
+        (c_mid.x - c_pos.x).abs() < 1e-9 && (c_mid.y - c_pos.y).abs() < 1e-9,
+        "ring junction atom must remain pinned during dial rotation"
+    );
+    assert!(sess.complete_rotate_session());
+
+    // 3. In select tool, dragging by clicking on a bond of an already-selected molecule translates
+    //    the entire selection (does NOT clear selection or draw a marquee).
+    sess.select_all();
+    let sel_count = sess.selected_atom_ids.len();
+    let b0 = sess.scene.bonds[0].clone();
+    let a1 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.a)
+        .unwrap()
+        .pos();
+    let a2 = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.b)
+        .unwrap()
+        .pos();
+    let mid = Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y));
+
+    sess.set_tool("select").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid.x,
+        mid.y,
+        mid.x,
+        mid.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid.x + 25.0,
+        mid.y + 15.0,
+        mid.x + 25.0,
+        mid.y + 15.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "selection-drag");
+    assert_eq!(sess.selected_atom_ids.len(), sel_count);
+    sess.handle_pointer(
+        PointerKind::Up,
+        mid.x + 25.0,
+        mid.y + 15.0,
+        mid.x + 25.0,
+        mid.y + 15.0,
+        0,
+        false,
+        false,
+    );
+    let a1_after = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == b0.a)
+        .unwrap()
+        .pos();
+    assert!((a1_after.x - (a1.x + 25.0)).abs() < 1e-6);
+    assert!((a1_after.y - (a1.y + 15.0)).abs() < 1e-6);
+}

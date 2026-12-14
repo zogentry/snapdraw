@@ -1,6 +1,6 @@
 [package]
 name = "snapdraw-ui-primitives"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 publish = false
 description = "Shared DOM builder primitives, CSS theme helper classes, and Phosphor vector icons for SnapDraw."

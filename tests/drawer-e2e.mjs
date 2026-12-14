@@ -1239,6 +1239,125 @@ try {
   assert.equal(await page.evaluate(() => window.__unexpectedWriteTexts.length), 0, 'Copy -> PNG rejection must NOT fall back to text/base64 clipboard write');
   await page.mouse.click(400, 120);
 
+  // 11. Context-aware transforms: ring/pendant pivots, 1-atom substituent, chiral flip parity & bond drag
+  await page.evaluate(() => window.snapdraw.execute('io.importSmiles', { smiles: 'CCc1ccccc1', replace: true }));
+  const ethylSetup = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const deg = new Map(snap.atoms.map(a => [a.id, 0]));
+    const adj = new Map(snap.atoms.map(a => [a.id, []]));
+    for (const b of snap.bonds) {
+      deg.set(b.a, (deg.get(b.a) || 0) + 1);
+      deg.set(b.b, (deg.get(b.b) || 0) + 1);
+      adj.get(b.a).push(b.b);
+      adj.get(b.b).push(b.a);
+    }
+    const ch3 = snap.atoms.find(a => deg.get(a.id) === 1).id;
+    const ch2 = adj.get(ch3)[0];
+    const ipso = adj.get(ch2).find(id => id !== ch3);
+    window.snapdraw.execute('selection.set', { atomIds: [ch3, ch2, ipso] });
+    const ipsoAtom = snap.atoms.find(a => a.id === ipso);
+    const ch2Atom = snap.atoms.find(a => a.id === ch2);
+    return {
+      ch3,
+      ch2,
+      ipso,
+      ipsoPos: { x: ipsoAtom.x, y: ipsoAtom.y },
+      bondLen: Math.hypot(ch2Atom.x - ipsoAtom.x, ch2Atom.y - ipsoAtom.y),
+    };
+  });
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('transform-rotate').click();
+  await page.getByTestId('transform-flip-h').click();
+  const ethylAfter = await page.evaluate(info => {
+    const snap = window.snapdraw.snapshot();
+    const ipsoAtom = snap.atoms.find(a => a.id === info.ipso);
+    const ch2Atom = snap.atoms.find(a => a.id === info.ch2);
+    return {
+      ipsoDx: Math.abs(ipsoAtom.x - info.ipsoPos.x),
+      ipsoDy: Math.abs(ipsoAtom.y - info.ipsoPos.y),
+      bondLenAfter: Math.hypot(ch2Atom.x - ipsoAtom.x, ch2Atom.y - ipsoAtom.y),
+    };
+  }, ethylSetup);
+  assert.ok(ethylAfter.ipsoDx < 1e-4 && ethylAfter.ipsoDy < 1e-4, `ring ipso atom must stay pinned, moved ${JSON.stringify(ethylAfter)}`);
+  assert.ok(Math.abs(ethylAfter.bondLenAfter - ethylSetup.bondLen) < 1e-3, `attachment bond length must stay preserved: ${ethylSetup.bondLen} vs ${ethylAfter.bondLenAfter}`);
+
+  // 1-atom substituent (-Cl on chlorobenzene) shows transform toolbar & rotates around ring C
+  await page.evaluate(() => window.snapdraw.execute('io.importSmiles', { smiles: 'Clc1ccccc1', replace: true }));
+  const clId = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const cl = snap.atoms.find(a => a.element === 'Cl').id;
+    window.snapdraw.execute('selection.set', { atomIds: [cl] });
+    return cl;
+  });
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('transform-flip-h').waitFor({ state: 'visible', timeout: 5000 });
+  const clBefore = await page.evaluate(id => window.snapdraw.snapshot().atoms.find(a => a.id === id), clId);
+  await page.getByTestId('transform-rotate').click();
+  const clAfter = await page.evaluate(id => window.snapdraw.snapshot().atoms.find(a => a.id === id), clId);
+  assert.ok(Math.hypot(clAfter.x - clBefore.x, clAfter.y - clBefore.y) > 1.0, '1-atom pendant must rotate around ring carbon');
+
+  // Chiral center whole-molecule flip preserves (R) stereo label & wedge/dash parity; bond drag translates selection
+  const chiralV3 = JSON.stringify({
+    version: '3.0.0',
+    molecules: [
+      {
+        id: 'mol-1',
+        vertices: [
+          { id: 1, x: 240, y: 240, label: 'C', element: 'C' },
+          { id: 2, x: 213, y: 240, label: 'F', element: 'F' },
+          { id: 3, x: 253.5, y: 216.6, label: 'Cl', element: 'Cl' },
+          { id: 4, x: 267, y: 240, label: 'Br', element: 'Br' },
+          { id: 5, x: 253.5, y: 263.4, label: 'C', element: 'C' },
+        ],
+        edges: [
+          { id: 1, vertices: [0, 1], shape: 3 },
+          { id: 2, vertices: [0, 2], shape: 4 },
+          { id: 3, vertices: [0, 3], shape: 0 },
+          { id: 4, vertices: [0, 4], shape: 0 },
+        ],
+      },
+    ],
+    arrows: [],
+    texts: [],
+  });
+  const importedChiral = await page.evaluate(raw => window.snapdraw.importV3(raw), chiralV3);
+  assert.equal(importedChiral, true, 'chiralV3 must import cleanly');
+  await page.evaluate(() => window.snapdraw.execute('selection.set', { all: true }));
+  const stereoBefore = await page.locator('[data-testid="stereo-label-atom-1"]').innerText();
+  await page.getByTestId('transform-flip-h').click();
+  const stereoAfter = await page.locator('[data-testid="stereo-label-atom-1"]').innerText();
+  assert.equal(stereoAfter, stereoBefore, 'horizontal flip of chiral molecule must preserve (R)/(S) stereochemistry');
+  const flippedSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(flippedSnap.bonds[0].stereo, 2, 'wedge bond must swap to dash on flip');
+  assert.equal(flippedSnap.bonds[1].stereo, 1, 'dash bond must swap to wedge on flip');
+
+  // Drag-clicking a bond in select mode translates the whole selected molecule
+  await page.evaluate(() => window.snapdraw.setTool('select'));
+  const dragTarget = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const b = s.bonds[2];
+    const a1 = s.atoms.find(a => a.id === b.a);
+    const a2 = s.atoms.find(a => a.id === b.b);
+    return {
+      mx: 0.5 * (a1.screenX + a2.screenX),
+      my: 0.5 * (a1.screenY + a2.screenY),
+      a1x: a1.x,
+      a1y: a1.y,
+      a1id: a1.id,
+    };
+  });
+  await page.mouse.move(dragTarget.mx, dragTarget.my);
+  await page.mouse.down();
+  await page.mouse.move(dragTarget.mx + 30, dragTarget.my + 20, { steps: 5 });
+  await page.mouse.up();
+  const afterBondDrag = await page.evaluate(id => {
+    const s = window.snapdraw.snapshot();
+    return { count: s.selectedAtomIds.length, atom: s.atoms.find(a => a.id === id) };
+  }, dragTarget.a1id);
+  assert.equal(afterBondDrag.count, 5, 'dragging by selected bond must keep all 5 atoms selected');
+  assert.ok(Math.abs(afterBondDrag.atom.x - (dragTarget.a1x + 30)) < 2.0);
+  assert.ok(Math.abs(afterBondDrag.atom.y - (dragTarget.a1y + 20)) < 2.0);
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);

@@ -77,6 +77,19 @@ fn position(node: &HtmlElement, x: f64, y: f64) -> Result<()> {
     node.style().set_property("top", &format!("{y}px"))
 }
 
+fn read_optional_point(obj: &JsValue, prop: &str) -> Option<(f64, f64)> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(prop))
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null())?;
+    let x = js_sys::Reflect::get(&val, &JsValue::from_str("x"))
+        .ok()?
+        .as_f64()?;
+    let y = js_sys::Reflect::get(&val, &JsValue::from_str("y"))
+        .ok()?
+        .as_f64()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 struct Press {
     pointer: i32,
     start: [i32; 2],
@@ -409,8 +422,11 @@ impl TransformToolbar {
             return Ok(());
         };
         let center = bounds.center();
+        let (px, py) = read_optional_point(bounds.as_ref(), "pivot")
+            .unwrap_or_else(|| (center.x(), center.y()));
         let x = (center.x() - offset_x) * scale_x;
-        c.center.set(Some([x, (center.y() - offset_y) * scale_y]));
+        c.center
+            .set(Some([(px - offset_x) * scale_x, (py - offset_y) * scale_y]));
         position(&c.bar, x, (bounds.top() - offset_y) * scale_y)?;
         // Keep retained buttons in place so native keyboard focus survives position updates.
         let visible = [flip, flip, rotate, true];
