@@ -4,36 +4,213 @@ use super::{
     TextDragSession,
 };
 use crate::render_cache::RenderCache;
-use snapdraw_core::model::{AtomId, DoubleOrient, MoleculeId, Point, SceneSnapshot};
+use snapdraw_core::model::{
+    ArrowKind, AtomId, AtomNode, BondEdge, BondId, DoubleOrient, MoleculeId, Point, SceneSnapshot,
+};
 use snapdraw_core::scene::{
     apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components,
-    hit_arrow_endpoint_within, hit_atom, hit_bond, hit_rect_corner_within, lasso_select,
+    dist_to_segment, hit_arrow_endpoint_within, hit_rect_corner_within, lasso_select,
+    plan_bridge_edge_to_edge, plan_bridge_vertex_to_edge, plan_bridge_vertex_to_vertex,
     plan_drag_grow_bond, plan_drag_grow_ring, plan_hover_with_cycle_state, ArrowEndpoint,
-    DrawingTool, HoverKind, HoverMode, HoverPlan, RectCorner, HIT_HANDLE_DISTANCE,
+    DrawingTool, HoverKind, HoverMode, HoverPlan, RectCorner, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
+    HIT_HANDLE_DISTANCE,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
+
+fn hit_visible_atom<'a>(
+    scene: &'a SceneSnapshot,
+    hidden_molecules: &HashSet<String>,
+    wx: f64,
+    wy: f64,
+    radius: f64,
+    exclude_atom_ids: &[AtomId],
+) -> Option<&'a AtomNode> {
+    let mut best: Option<&AtomNode> = None;
+    let mut best_dist = radius;
+    for atom in &scene.atoms {
+        if exclude_atom_ids.contains(&atom.id)
+            || hidden_molecules.contains(atom.molecule_id.as_str())
+        {
+            continue;
+        }
+        let d = (atom.x - wx).hypot(atom.y - wy);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(atom);
+        }
+    }
+    best
+}
+
+fn hit_visible_bond<'a>(
+    scene: &'a SceneSnapshot,
+    hidden_molecules: &HashSet<String>,
+    wx: f64,
+    wy: f64,
+    max_dist: f64,
+    exclude_bond_id: Option<BondId>,
+    exclude_incident_atom_id: Option<AtomId>,
+) -> Option<&'a BondEdge> {
+    let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let mut best: Option<&BondEdge> = None;
+    let mut best_dist = max_dist;
+    for bond in &scene.bonds {
+        if exclude_bond_id == Some(bond.id) {
+            continue;
+        }
+        if let Some(ex_aid) = exclude_incident_atom_id {
+            if bond.a == ex_aid || bond.b == ex_aid {
+                continue;
+            }
+        }
+        let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
+            continue;
+        };
+        if hidden_molecules.contains(a1.molecule_id.as_str())
+            || hidden_molecules.contains(a2.molecule_id.as_str())
+        {
+            continue;
+        }
+        let d = dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y);
+        if d <= best_dist {
+            best_dist = d;
+            best = Some(bond);
+        }
+    }
+    best
+}
+
+fn visible_scene_without_hidden(
+    scene: &SceneSnapshot,
+    hidden_molecules: &HashSet<String>,
+) -> SceneSnapshot {
+    let mut visible = scene.clone();
+    visible
+        .atoms
+        .retain(|a| !hidden_molecules.contains(a.molecule_id.as_str()));
+    let valid_atoms: HashSet<AtomId> = visible.atoms.iter().map(|a| a.id).collect();
+    visible
+        .bonds
+        .retain(|b| valid_atoms.contains(&b.a) && valid_atoms.contains(&b.b));
+    visible
+}
 
 impl DrawerSession {
     fn cycle_start_at(&self, wx: f64, wy: f64) -> Option<DoubleOrient> {
-        if hit_atom(&self.scene, wx, wy).is_some() {
+        if hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        )
+        .is_some()
+        {
             return None;
         }
-        hit_bond(&self.scene, wx, wy).and_then(|b| self.bond_cycle_start.get(&b.id).copied())
+        hit_visible_bond(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_BOND_DISTANCE,
+            None,
+            None,
+        )
+        .and_then(|b| self.bond_cycle_start.get(&b.id).copied())
     }
 
     #[must_use]
     pub fn compute_hover_at(&self, wx: f64, wy: f64) -> HoverPlan {
-        if self.shift_held && !matches!(self.active_tool.as_str(), "select" | "lasso") {
+        if (self.shift_held && !matches!(self.active_tool.as_str(), "select" | "lasso"))
+            || !self.interaction.is_idle()
+        {
+            return HoverPlan::empty();
+        }
+        let atom = hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        );
+        let bond = if atom.is_some() {
+            None
+        } else {
+            hit_visible_bond(
+                &self.scene,
+                &self.hidden_molecules,
+                wx,
+                wy,
+                HIT_BOND_DISTANCE,
+                None,
+                None,
+            )
+        };
+        if self.active_tool == "arrow" {
+            if atom.is_some() || bond.is_some() {
+                return HoverPlan {
+                    kind: if atom.is_some() {
+                        HoverKind::Atom
+                    } else {
+                        HoverKind::None
+                    },
+                    mode: HoverMode::None,
+                    target_atom_id: atom.map(|a| a.id),
+                    target_bond_id: bond.map(|b| b.id),
+                    ..HoverPlan::empty()
+                };
+            }
+            if self.hit_text(wx, wy).is_some()
+                || self.hit_arrow_visible(wx, wy).is_some()
+                || self.hit_rect_border_visible(wx, wy).is_some()
+                || self
+                    .scene
+                    .arrows
+                    .iter()
+                    .any(|a| a.kind == ArrowKind::Reaction)
+            {
+                return HoverPlan::empty();
+            }
+            let half_len = self.style.arrow_length_px * 0.5;
+            return HoverPlan {
+                kind: HoverKind::Arrow,
+                mode: HoverMode::PlaceArrow,
+                segments: vec![[wx - half_len, wy, wx + half_len, wy]],
+                ..HoverPlan::empty()
+            };
+        }
+        if self.active_tool == "text" {
+            if atom.is_some() || bond.is_some() {
+                return HoverPlan {
+                    kind: if atom.is_some() {
+                        HoverKind::Atom
+                    } else {
+                        HoverKind::None
+                    },
+                    mode: HoverMode::None,
+                    target_atom_id: atom.map(|a| a.id),
+                    target_bond_id: bond.map(|b| b.id),
+                    ..HoverPlan::empty()
+                };
+            }
+            if self.active_editing_text_id.is_none()
+                && !self.text_editor_open
+                && self.hit_text(wx, wy).is_none()
+            {
+                return HoverPlan {
+                    kind: HoverKind::Text,
+                    mode: HoverMode::PlaceText,
+                    new_atoms: vec![Point::new(wx, wy)],
+                    ..HoverPlan::empty()
+                };
+            }
             return HoverPlan::empty();
         }
         let Some(tool) = self.core_drawing_tool() else {
-            let atom = hit_atom(&self.scene, wx, wy);
-            let bond = if atom.is_some() {
-                None
-            } else {
-                hit_bond(&self.scene, wx, wy)
-            };
             return HoverPlan {
                 kind: if atom.is_some() {
                     HoverKind::Atom
@@ -43,22 +220,30 @@ impl DrawerSession {
                 mode: HoverMode::None,
                 target_atom_id: atom.map(|a| a.id),
                 target_bond_id: bond.map(|b| b.id),
-                segments: Vec::new(),
-                new_atoms: Vec::new(),
-                new_bonds: Vec::new(),
-                set_element: None,
-                cycle_preview: None,
+                ..HoverPlan::empty()
             };
         };
         let cycle_start = self.cycle_start_at(wx, wy);
-        plan_hover_with_cycle_state(
-            &self.scene,
-            &tool,
-            wx,
-            wy,
-            self.effective_bond_length(),
-            cycle_start,
-        )
+        if self.hidden_molecules.is_empty() {
+            plan_hover_with_cycle_state(
+                &self.scene,
+                &tool,
+                wx,
+                wy,
+                self.effective_bond_length(),
+                cycle_start,
+            )
+        } else {
+            let visible = visible_scene_without_hidden(&self.scene, &self.hidden_molecules);
+            plan_hover_with_cycle_state(
+                &visible,
+                &tool,
+                wx,
+                wy,
+                self.effective_bond_length(),
+                cycle_start,
+            )
+        }
     }
 
     fn lasso_poly_points(pts: &[f64]) -> Option<Vec<Point>> {
@@ -328,6 +513,7 @@ impl DrawerSession {
     }
 
     fn begin_selection_drag(&mut self, wx: f64, wy: f64) {
+        self.hover = HoverPlan::empty();
         let origin_atoms = self
             .scene
             .atoms
@@ -382,8 +568,12 @@ impl DrawerSession {
             self.shift_held = false;
             let bond_len = self.effective_bond_length();
             let cycle_start = self.cycle_start_at(wx, wy);
-            let plan =
-                plan_hover_with_cycle_state(&self.scene, &tool, wx, wy, bond_len, cycle_start);
+            let plan = if self.hidden_molecules.is_empty() {
+                plan_hover_with_cycle_state(&self.scene, &tool, wx, wy, bond_len, cycle_start)
+            } else {
+                let visible = visible_scene_without_hidden(&self.scene, &self.hidden_molecules);
+                plan_hover_with_cycle_state(&visible, &tool, wx, wy, bond_len, cycle_start)
+            };
             self.shift_held = saved_shift;
             if plan.mode != HoverMode::None {
                 let (_, next_start) = self.commit_mutation(|draft| {
@@ -421,13 +611,23 @@ impl DrawerSession {
                 } else {
                     -1
                 };
-                if let Some(atom_id) = hit_atom(&self.scene, wx, wy).map(|a| a.id) {
+                if let Some(atom_id) = hit_visible_atom(
+                    &self.scene,
+                    &self.hidden_molecules,
+                    wx,
+                    wy,
+                    HIT_ATOM_RADIUS,
+                    &[],
+                )
+                .map(|a| a.id)
+                {
                     let _ = self.increment_atom_charge(atom_id, delta);
                 }
                 true
             }
             "arrow" => {
-                let _ = self.create_default_reaction_arrow(Some(wx), Some(wy));
+                let half_len = self.style.arrow_length_px * 0.5;
+                let _ = self.create_default_reaction_arrow(Some(wx - half_len), Some(wy));
                 true
             }
             "text" => {
@@ -446,11 +646,30 @@ impl DrawerSession {
     }
 
     fn try_commit_ionic_click(&mut self, wx: f64, wy: f64) -> bool {
-        if let Some(atom_id) = hit_atom(&self.scene, wx, wy).map(|a| a.id) {
+        if let Some(atom_id) = hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        )
+        .map(|a| a.id)
+        {
             let _ = self.cycle_atom_counterion(atom_id);
             return true;
         }
-        if let Some(bond_id) = hit_bond(&self.scene, wx, wy).map(|b| b.id) {
+        if let Some(bond_id) = hit_visible_bond(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_BOND_DISTANCE,
+            None,
+            None,
+        )
+        .map(|b| b.id)
+        {
             let _ = self.set_bond_style(bond_id, BondStyleName::Single);
             return true;
         }
@@ -586,6 +805,7 @@ impl DrawerSession {
                 step_drag_grow(
                     drag,
                     &self.scene,
+                    &self.hidden_molecules,
                     &self.active_tool,
                     self.style.bond_length_px,
                     &mut self.hover,
@@ -626,23 +846,35 @@ impl DrawerSession {
         }
         let is_up = kind == super::PointerKind::Up;
         match std::mem::take(&mut self.interaction) {
-            InteractionState::Idle
-            | InteractionState::Rotating(_)
-            | InteractionState::Panning { .. } => {}
+            InteractionState::Idle | InteractionState::Rotating(_) => {}
+            InteractionState::Panning { .. } => {
+                self.hover = self.compute_hover_at(wx, wy);
+            }
             InteractionState::PendingEmptyCanvasDrag { start } => {
                 if is_up {
                     self.commit_single_click(start.x, start.y);
                 }
                 self.hover = self.compute_hover_at(wx, wy);
             }
-            InteractionState::TextDrag(td) => self.finish_text_drag(td, is_up),
+            InteractionState::TextDrag(td) => {
+                self.finish_text_drag(td, is_up);
+                if !self.text_editor_open {
+                    self.hover = self.compute_hover_at(wx, wy);
+                }
+            }
             InteractionState::PendingTextCreate { at } => {
                 if is_up {
                     self.open_text_editor_at(at.x, at.y);
                 }
             }
-            InteractionState::SelectionDrag(sd) => self.finish_selection_drag(sd, is_up),
-            InteractionState::ShapeHandleDrag(shd) => self.finish_shape_handle_drag(shd, is_up),
+            InteractionState::SelectionDrag(sd) => {
+                self.finish_selection_drag(sd, is_up);
+                self.hover = self.compute_hover_at(wx, wy);
+            }
+            InteractionState::ShapeHandleDrag(shd) => {
+                self.finish_shape_handle_drag(shd, is_up);
+                self.hover = self.compute_hover_at(wx, wy);
+            }
             InteractionState::DragGrow(drag) => self.finish_drag_grow(drag, is_up, wx, wy),
             InteractionState::Marquee { rect } => {
                 if is_up {
@@ -659,6 +891,7 @@ impl DrawerSession {
                         shift,
                     );
                 }
+                self.hover = self.compute_hover_at(wx, wy);
             }
             InteractionState::Lasso { points } => {
                 if is_up {
@@ -675,6 +908,7 @@ impl DrawerSession {
                         shift,
                     );
                 }
+                self.hover = self.compute_hover_at(wx, wy);
             }
         }
     }
@@ -747,6 +981,7 @@ impl DrawerSession {
         ctrl_or_meta: bool,
     ) {
         if button == 1 || self.active_tool == "pan" || self.space_held {
+            self.hover = HoverPlan::empty();
             self.interaction = InteractionState::Panning {
                 start_screen: screen,
             };
@@ -777,11 +1012,29 @@ impl DrawerSession {
         let eraser_hits_shape = self.active_tool == "eraser"
             && (self.hit_arrow_visible(wx, wy).is_some()
                 || self.hit_rect_border_visible(wx, wy).is_some());
-        if hit_atom(&self.scene, wx, wy).is_none()
-            && hit_bond(&self.scene, wx, wy).is_none()
+        if hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        )
+        .is_none()
+            && hit_visible_bond(
+                &self.scene,
+                &self.hidden_molecules,
+                wx,
+                wy,
+                HIT_BOND_DISTANCE,
+                None,
+                None,
+            )
+            .is_none()
             && self.hit_text(wx, wy).is_none()
             && !eraser_hits_shape
         {
+            self.hover = HoverPlan::empty();
             self.interaction = InteractionState::PendingEmptyCanvasDrag {
                 start: Point::new(wx, wy),
             };
@@ -798,6 +1051,7 @@ impl DrawerSession {
                 && !self.hidden_molecules.contains(&rect.id)
             {
                 if let Some(corner) = hit_rect_corner_within(rect, wx, wy, tol) {
+                    self.hover = HoverPlan::empty();
                     self.interaction = InteractionState::ShapeHandleDrag(ShapeHandleDragSession {
                         target: ShapeHandleTarget::RectCorner {
                             rect_id: rect.id.clone(),
@@ -815,6 +1069,7 @@ impl DrawerSession {
             if self.selected_arrow_ids.contains(&arr.id) && !self.hidden_molecules.contains(&arr.id)
             {
                 if let Some(endpoint) = hit_arrow_endpoint_within(arr, wx, wy, tol) {
+                    self.hover = HoverPlan::empty();
                     self.interaction = InteractionState::ShapeHandleDrag(ShapeHandleDragSession {
                         target: ShapeHandleTarget::ArrowEndpoint {
                             arrow_id: arr.id.clone(),
@@ -842,7 +1097,16 @@ impl DrawerSession {
         if !(is_select_tool || shift || ctrl_or_meta) {
             return false;
         }
-        if let Some(atom_id) = hit_atom(&self.scene, wx, wy).map(|a| a.id) {
+        if let Some(atom_id) = hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        )
+        .map(|a| a.id)
+        {
             self.handle_select_atom_down(atom_id, wx, wy, shift, ctrl_or_meta);
             return true;
         }
@@ -858,11 +1122,22 @@ impl DrawerSession {
             self.handle_select_shape_down(rect_id, false, wx, wy, shift, ctrl_or_meta);
             return true;
         }
-        if let Some(bond) = hit_bond(&self.scene, wx, wy).cloned() {
+        if let Some(bond) = hit_visible_bond(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_BOND_DISTANCE,
+            None,
+            None,
+        )
+        .cloned()
+        {
             self.handle_select_bond_down(bond.a, bond.b, wx, wy, shift, ctrl_or_meta);
             return true;
         }
         if is_select_tool || shift {
+            self.hover = HoverPlan::empty();
             self.interaction = if self.uses_lasso_selection() {
                 InteractionState::Lasso {
                     points: vec![wx, wy],
@@ -1029,6 +1304,7 @@ impl DrawerSession {
                 .map(|t| Point::new(t.x, t.y))
             {
                 self.clear_selection();
+                self.hover = HoverPlan::empty();
                 self.interaction = InteractionState::TextDrag(TextDragSession {
                     text_id: tid,
                     start_x: wx,
@@ -1041,6 +1317,7 @@ impl DrawerSession {
         }
         if self.has_dom_text_editor {
             self.clear_selection();
+            self.hover = HoverPlan::empty();
             self.interaction = InteractionState::PendingTextCreate {
                 at: Point::new(wx, wy),
             };
@@ -1056,11 +1333,28 @@ impl DrawerSession {
         if !is_drawable {
             return false;
         }
-        let atom_id = hit_atom(&self.scene, wx, wy).map(|a| a.id);
+        let atom_id = hit_visible_atom(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            HIT_ATOM_RADIUS,
+            &[],
+        )
+        .map(|a| a.id);
         let bond_id = if atom_id.is_some() {
             None
         } else {
-            hit_bond(&self.scene, wx, wy).map(|b| b.id)
+            hit_visible_bond(
+                &self.scene,
+                &self.hidden_molecules,
+                wx,
+                wy,
+                HIT_BOND_DISTANCE,
+                None,
+                None,
+            )
+            .map(|b| b.id)
         };
         // Vertex drag -> grow chain out of vertex; Edge drag -> fuse/grow ring off edge.
         // Empty canvas falls through to PendingEmptyCanvasDrag (selection drag / single click).
@@ -1203,26 +1497,30 @@ fn active_bond_tool_or_single(active_tool: &str) -> DrawingTool {
     }
 }
 
-fn dynamic_ring_sides_from_drag(dist: f64, bond_length_px: f64) -> u8 {
+fn dynamic_ring_spec_from_drag(dist: f64, bond_length_px: f64) -> (u8, bool) {
     let ratio = dist / bond_length_px.max(12.0);
     if ratio < 0.75 {
-        3
+        (3, false)
     } else if ratio < 1.15 {
-        4
+        (4, false)
     } else if ratio < 1.55 {
-        5
+        (5, false)
     } else if ratio < 2.25 {
-        6
-    } else if ratio < 3.0 {
-        7
+        (6, false)
+    } else if ratio < 2.95 {
+        (6, true)
+    } else if ratio < 3.65 {
+        (7, false)
     } else {
-        8
+        (8, false)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_drag_grow(
     drag: &mut DragGrowState,
     scene: &SceneSnapshot,
+    hidden_molecules: &HashSet<String>,
     active_tool: &str,
     bond_length_px: f64,
     hover: &mut HoverPlan,
@@ -1240,42 +1538,97 @@ fn step_drag_grow(
             aromatic,
             dynamic_sides,
         } => {
-            let eff_sides = if dynamic_sides {
-                let s = dynamic_ring_sides_from_drag(dist, bond_length_px);
-                drag.kind = DragGrowKind::Ring {
-                    sides: s,
-                    aromatic,
-                    dynamic_sides: true,
-                };
-                s
+            let bridge_plan = drag.anchor_bond_id.and_then(|src_bond_id| {
+                let src_bond = scene.bonds.iter().find(|b| b.id == src_bond_id)?;
+                if let Some(dst) = hit_visible_atom(
+                    scene,
+                    hidden_molecules,
+                    wx,
+                    wy,
+                    HIT_ATOM_RADIUS,
+                    &[src_bond.a, src_bond.b],
+                ) {
+                    if let Some(mut plan) = plan_bridge_vertex_to_edge(scene, dst.id, src_bond_id) {
+                        plan.target_atom_id = Some(dst.id);
+                        plan.target_bond_id = None;
+                        return Some(plan);
+                    }
+                    return None;
+                }
+                if let Some(dst_bond) = hit_visible_bond(
+                    scene,
+                    hidden_molecules,
+                    wx,
+                    wy,
+                    HIT_BOND_DISTANCE,
+                    Some(src_bond_id),
+                    None,
+                ) {
+                    return plan_bridge_edge_to_edge(scene, src_bond_id, dst_bond.id);
+                }
+                None
+            });
+            if let Some(plan) = bridge_plan {
+                plan
             } else {
-                sides
-            };
-            plan_drag_grow_ring(
-                scene,
-                eff_sides,
-                aromatic,
-                drag.start_x,
-                drag.start_y,
-                drag.anchor_atom_id,
-                drag.anchor_bond_id,
-                wx,
-                wy,
-                bond_length_px,
-            )
+                let (eff_sides, eff_aromatic) = if dynamic_sides {
+                    let (s, arom) = dynamic_ring_spec_from_drag(dist, bond_length_px);
+                    drag.kind = DragGrowKind::Ring {
+                        sides: s,
+                        aromatic: arom,
+                        dynamic_sides: true,
+                    };
+                    (s, arom)
+                } else {
+                    (sides, aromatic)
+                };
+                plan_drag_grow_ring(
+                    scene,
+                    eff_sides,
+                    eff_aromatic,
+                    drag.start_x,
+                    drag.start_y,
+                    drag.anchor_atom_id,
+                    drag.anchor_bond_id,
+                    wx,
+                    wy,
+                    bond_length_px,
+                )
+            }
         }
         DragGrowKind::Chain => {
             let tool = active_bond_tool_or_single(active_tool);
-            plan_drag_grow_bond(
-                scene,
-                &tool,
-                drag.start_x,
-                drag.start_y,
-                drag.anchor_atom_id,
-                wx,
-                wy,
-                bond_length_px,
-            )
+            let bridge_plan = drag.anchor_atom_id.and_then(|src| {
+                if let Some(dst) =
+                    hit_visible_atom(scene, hidden_molecules, wx, wy, HIT_ATOM_RADIUS, &[src])
+                {
+                    return plan_bridge_vertex_to_vertex(scene, src, dst.id, &tool);
+                }
+                if let Some(dst_bond) = hit_visible_bond(
+                    scene,
+                    hidden_molecules,
+                    wx,
+                    wy,
+                    HIT_BOND_DISTANCE,
+                    None,
+                    Some(src),
+                ) {
+                    return plan_bridge_vertex_to_edge(scene, src, dst_bond.id);
+                }
+                None
+            });
+            bridge_plan.unwrap_or_else(|| {
+                plan_drag_grow_bond(
+                    scene,
+                    &tool,
+                    drag.start_x,
+                    drag.start_y,
+                    drag.anchor_atom_id,
+                    wx,
+                    wy,
+                    bond_length_px,
+                )
+            })
         }
     };
     drag.preview = Some(preview.clone());

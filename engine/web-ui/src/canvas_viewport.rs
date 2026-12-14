@@ -1304,6 +1304,26 @@ impl CanvasViewport {
         head_len: f64,
         head_width: f64,
     ) -> Result<(), JsValue> {
+        self.paint_arrow_styled_alpha(
+            x1, y1, x2, y2, stroke, fill, width, head_len, head_width, 1.0,
+        )
+    }
+
+    /// Paint a reaction arrow in world space with separate shaft `stroke`, arrowhead `fill`, and `alpha`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_arrow_styled_alpha(
+        &self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        stroke: &str,
+        fill: &str,
+        width: f64,
+        head_len: f64,
+        head_width: f64,
+        alpha: f64,
+    ) -> Result<(), JsValue> {
         let dx = x2 - x1;
         let dy = y2 - y1;
         let len = dx.hypot(dy);
@@ -1319,6 +1339,7 @@ impl CanvasViewport {
         let angle = dy.atan2(dx);
         let ctx = &self.ctx;
         ctx.save();
+        ctx.set_global_alpha(alpha.clamp(0.0, 1.0));
         ctx.set_stroke_style_str(stroke);
         ctx.set_fill_style_str(effective_fill);
         ctx.set_line_width(width);
@@ -1343,7 +1364,7 @@ impl CanvasViewport {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn paint_text_styled(
+    pub fn paint_text_styled_alpha(
         &self,
         x: f64,
         y: f64,
@@ -1354,11 +1375,13 @@ impl CanvasViewport {
         bold: bool,
         italic: bool,
         underline: bool,
+        alpha: f64,
     ) -> Result<(), JsValue> {
         let style_str = if italic { "italic" } else { "normal" };
         let weight_str = if bold { "700" } else { "normal" };
         let ctx = &self.ctx;
         ctx.save();
+        ctx.set_global_alpha(alpha.clamp(0.0, 1.0));
         ctx.set_font(&format!(
             "{style_str} {weight_str} {font_size}px {font_family}"
         ));
@@ -1390,6 +1413,33 @@ impl CanvasViewport {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_text_styled(
+        &self,
+        x: f64,
+        y: f64,
+        content: &str,
+        font_size: f64,
+        font_family: &str,
+        fill: &str,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+    ) -> Result<(), JsValue> {
+        self.paint_text_styled_alpha(
+            x,
+            y,
+            content,
+            font_size,
+            font_family,
+            fill,
+            bold,
+            italic,
+            underline,
+            1.0,
+        )
+    }
+
     pub fn paint_text(
         &self,
         x: f64,
@@ -1409,6 +1459,31 @@ impl CanvasViewport {
             false,
             false,
             false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_text_alpha(
+        &self,
+        x: f64,
+        y: f64,
+        content: &str,
+        font_size: f64,
+        font_family: &str,
+        fill: &str,
+        alpha: f64,
+    ) -> Result<(), JsValue> {
+        self.paint_text_styled_alpha(
+            x,
+            y,
+            content,
+            font_size,
+            font_family,
+            fill,
+            false,
+            false,
+            false,
+            alpha,
         )
     }
 

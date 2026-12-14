@@ -138,7 +138,7 @@ try {
   await page.getByTestId('transform-rotate').waitFor({ state: 'hidden', timeout: 5000 });
   const glowOnDown = await countUnderglowPixels();
   assert.equal(glowOnDown, 0, `expected selection underglow pixels to clear on draw pointer-down, got ${glowOnDown}`);
-  await page.mouse.move(targetAtom.screenX + 40, targetAtom.screenY, { steps: 4 });
+  await page.mouse.move(targetAtom.screenX - 40, targetAtom.screenY, { steps: 4 });
   await page.mouse.up();
   const snapAfterDraw = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(snapAfterDraw.selectedAtomIds.length, 0, 'selection count must remain 0 after draw commit');
@@ -2136,11 +2136,203 @@ try {
   const afterTextToolClick = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(afterTextToolClick.activeTool, 'text', 'clicking Text Tool button must activate text tool');
 
+  // === 18. Ghost layer bridging (V->V, V->E, E->E), edge-drag phenyl ghost, Arrow & Text hover ghosts (PR #19) ===
+  const toScreen = (wx, wy) => page.evaluate(({ x, y }) => {
+    const s = window.snapdraw.snapshot();
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return { x: cb.left + x * vp.scale + vp.panX, y: cb.top + y * vp.scale + vp.panY };
+  }, { x: wx, y: wy });
+
+  const countNonBgPixelsBox = (sx0, sy0, sx1, sy1) => page.evaluate(({ x0, y0, x1, y1 }) => {
+    const c = document.querySelector('canvas[data-rust-viewport="true"]');
+    const rect = c.getBoundingClientRect();
+    const dpr = c.width / rect.width;
+    const px0 = Math.max(0, Math.floor((Math.min(x0, x1) - rect.left) * dpr));
+    const py0 = Math.max(0, Math.floor((Math.min(y0, y1) - rect.top) * dpr));
+    const px1 = Math.min(c.width, Math.ceil((Math.max(x0, x1) - rect.left) * dpr));
+    const py1 = Math.min(c.height, Math.ceil((Math.max(y0, y1) - rect.top) * dpr));
+    const w = Math.max(1, px1 - px0);
+    const h = Math.max(1, py1 - py0);
+    const d = c.getContext('2d').getImageData(px0, py0, w, h).data;
+    let nonWhite = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] < 245 || d[i + 1] < 245 || d[i + 2] < 245) nonWhite += 1;
+    }
+    return nonWhite;
+  }, { x0: sx0, y0: sy0, x1: sx1, y1: sy1 });
+
+  // 17a. Cross-molecule V->V bridging (reconciles onto larger molecule + Undo/Redo)
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+    window.snapdraw.execute('tool.select', { tool: 'single' });
+    window.snapdraw.execute('draw.chain', { length: 3, x: 180, y: 180 });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 260, y: 240 });
+  });
+  const vvSetup = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(vvSetup.molecules.length, 2);
+  const largeMol = vvSetup.molecules.slice().sort((a, b) => b.atomIds.length - a.atomIds.length)[0];
+  const smallMol = vvSetup.molecules.slice().sort((a, b) => a.atomIds.length - b.atomIds.length)[0];
+  const srcAtom = vvSetup.atoms.find(a => a.id === smallMol.atomIds[0]);
+  const dstAtom = vvSetup.atoms.find(a => a.id === largeMol.atomIds[0]);
+
+  await page.mouse.move(srcAtom.screenX, srcAtom.screenY);
+  await page.mouse.down();
+  await page.mouse.move(dstAtom.screenX, dstAtom.screenY, { steps: 6 });
+  const vvHoverSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(vvHoverSnap.hover.kind, 'bond');
+  assert.equal(vvHoverSnap.hover.mode, 'bridge');
+  assert.equal(vvHoverSnap.hover.targetAtomId, dstAtom.id);
+  assert.equal(vvHoverSnap.hover.segmentCount, 1);
+  // Move off target -> cleanly reverts to chain extend; move back -> re-arms bridge
+  await page.mouse.move(srcAtom.screenX + 120, srcAtom.screenY + 70, { steps: 3 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'extend');
+  await page.mouse.move(dstAtom.screenX, dstAtom.screenY, { steps: 3 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'bridge');
+  await page.mouse.up();
+
+  const vvAfter = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(vvAfter.atoms.length, 6);
+  assert.equal(vvAfter.bonds.length, 5);
+  assert.equal(vvAfter.molecules.length, 1);
+  assert.equal(vvAfter.molecules[0].id, largeMol.id);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).molecules.length, 2);
+  await page.keyboard.press(`${mod}+Shift+Z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).molecules.length, 1);
+
+  // 17b. V->E bridging (cyclopropane closure)
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+    window.snapdraw.execute('tool.select', { tool: 'single' });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 200, y: 180, angleDeg: 0 });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 213.5, y: 230, angleDeg: 0 });
+  });
+  const veSetup = await page.evaluate(() => window.snapdraw.snapshot());
+  const veSrc = veSetup.atoms[0];
+  const veBond = veSetup.bonds[1];
+  const veA = veSetup.atoms.find(a => a.id === veBond.a);
+  const veB = veSetup.atoms.find(a => a.id === veBond.b);
+  const veMid = { x: 0.5 * (veA.screenX + veB.screenX), y: 0.5 * (veA.screenY + veB.screenY) };
+  await page.mouse.move(veSrc.screenX, veSrc.screenY);
+  await page.mouse.down();
+  await page.mouse.move(veMid.x, veMid.y, { steps: 6 });
+  const veHover = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(veHover.kind, 'ring');
+  assert.equal(veHover.mode, 'bridge');
+  assert.equal(veHover.targetBondId, veBond.id);
+  assert.equal(veHover.segmentCount, 2);
+  await page.mouse.up();
+  const veAfter = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(veAfter.atoms.length, 4);
+  assert.equal(veAfter.bonds.length, 4);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).bonds.length, 2);
+
+  // 17c. E->E bridging (cyclobutane closure)
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+    window.snapdraw.execute('tool.select', { tool: 'single' });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 200, y: 180, angleDeg: 90 });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 234, y: 180, angleDeg: 90 });
+  });
+  const eeStart = await toScreen(200, 193.5);
+  const eeEnd = await toScreen(234, 193.5);
+  await page.mouse.move(eeStart.x, eeStart.y);
+  await page.mouse.down();
+  await page.mouse.move(eeEnd.x, eeEnd.y, { steps: 6 });
+  const eeHover = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(eeHover.kind, 'ring');
+  assert.equal(eeHover.mode, 'bridge');
+  assert.equal(eeHover.segmentCount, 2);
+  await page.mouse.up();
+  const eeAfter = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(eeAfter.atoms.length, 4);
+  assert.equal(eeAfter.bonds.length, 4);
+  assert.equal(eeAfter.molecules.length, 1);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).molecules.length, 2);
+
+  // 17d. Dynamic edge-drag aromatic phenyl band + live ghost double-bond pixels
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+    window.snapdraw.execute('tool.select', { tool: 'single' });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 240, y: 240, angleDeg: 0 });
+  });
+  const phStart = await toScreen(253.5, 240);
+  const phDrag = await toScreen(253.5, 240 - 68);
+  await page.mouse.move(phStart.x, phStart.y);
+  await page.mouse.down();
+  await page.mouse.move(phDrag.x, phDrag.y, { steps: 6 });
+  const phHover = await page.evaluate(() => window.snapdraw.snapshot().hover);
+  assert.equal(phHover.kind, 'ring');
+  assert.equal(phHover.mode, 'fused');
+  assert.equal(phHover.segmentCount, 5);
+  assert.equal(phHover.ringAromatic, true, `expected aromatic phenyl ghost in dynamic drag: ${JSON.stringify(phHover)}`);
+  const phTop = await toScreen(253.5, 240 - 47);
+  const phGhostInk = await countNonBgPixelsBox(phTop.x - 24, phTop.y - 12, phTop.x + 24, phTop.y + 42);
+  assert.ok(phGhostInk > 40, `expected visible phenyl ghost ink pixels, got ${phGhostInk}`);
+  await page.mouse.up();
+  const phAfter = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(phAfter.atoms.length, 6);
+  assert.equal(phAfter.bonds.length, 6);
+  assert.equal(phAfter.bonds.filter(b => b.order === 2).length, 3, 'edge-drag phenyl must commit benzene with 3 double bonds');
+  assert.equal(phAfter.invalidValenceAtomIds.length, 0);
+  await page.keyboard.press(`${mod}+z`);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 2);
+
+  // 17e. Arrow & Text tool hover ghosts (translucent pixels + snapshot().hover + active-edit suppression)
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+  });
+  await page.keyboard.press('r');
+  const arrHoverPt = await toScreen(360, 260);
+  await page.mouse.move(arrHoverPt.x, arrHoverPt.y);
+  const arrHoverSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(arrHoverSnap.activeTool, 'arrow');
+  assert.equal(arrHoverSnap.hover.kind, 'arrow');
+  assert.equal(arrHoverSnap.hover.mode, 'placeArrow');
+  assert.equal(arrHoverSnap.hover.segmentCount, 1);
+  const arrGhostInk = await countNonBgPixelsBox(arrHoverPt.x - 36, arrHoverPt.y - 10, arrHoverPt.x + 36, arrHoverPt.y + 10);
+  assert.ok(arrGhostInk > 25, `expected translucent arrow ghost pixels, got ${arrGhostInk}`);
+  await page.mouse.click(arrHoverPt.x, arrHoverPt.y);
+  const arrPlaced = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(arrPlaced.arrowCount, 1);
+  assert.ok(Math.abs(0.5 * (arrPlaced.arrows[0].x1 + arrPlaced.arrows[0].x2) - 360) < 1);
+  assert.equal(arrPlaced.hover.mode, 'none');
+
+  await page.getByTestId('drawer-text-btn').click();
+  const txtHoverPt = await toScreen(360, 210);
+  await page.mouse.move(txtHoverPt.x, txtHoverPt.y);
+  const txtHoverSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(txtHoverSnap.activeTool, 'text');
+  assert.equal(txtHoverSnap.hover.kind, 'text');
+  assert.equal(txtHoverSnap.hover.mode, 'placeText');
+  const txtGhostInk = await countNonBgPixelsBox(txtHoverPt.x - 2, txtHoverPt.y - 2, txtHoverPt.x + 30, txtHoverPt.y + 24);
+  assert.ok(txtGhostInk > 15, `expected translucent Aa text ghost pixels, got ${txtGhostInk}`);
+  await page.mouse.click(txtHoverPt.x, txtHoverPt.y);
+  const txtInput = page.getByTestId('text-annotation-input');
+  await txtInput.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'none', 'text hover ghost must clear during active text edit');
+  await txtInput.fill('THF, 60 C');
+  await txtInput.press('Enter');
+  const txtPlaced = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(txtPlaced.textCount, 1);
+  assert.equal(txtPlaced.texts[0].content, 'THF, 60 C');
+  const txtAwayPt = await toScreen(480, 300);
+  await page.mouse.move(txtAwayPt.x, txtAwayPt.y);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).hover.mode, 'placeText');
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();
