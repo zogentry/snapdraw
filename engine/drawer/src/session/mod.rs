@@ -72,6 +72,7 @@ pub struct DrawerSession {
     pub space_held: bool,
     pub interaction: InteractionState,
     pub has_dom_text_editor: bool,
+    pub text_editor_open: bool,
     pub active_editing_text_id: Option<String>,
     pub custom_pivot: Option<Point>,
     pub camera: CameraState,
@@ -162,6 +163,7 @@ impl DrawerSession {
             space_held: false,
             interaction: InteractionState::Idle,
             has_dom_text_editor: false,
+            text_editor_open: false,
             active_editing_text_id: None,
             custom_pivot: None,
             camera,
@@ -597,6 +599,7 @@ impl DrawerSession {
         self.bond_cycle_start.clear();
         self.selection_version = self.selection_version.wrapping_add(1);
         self.interaction = InteractionState::Idle;
+        self.text_editor_open = false;
         self.active_editing_text_id = None;
         self.hovered_text_id = None;
         self.hovered_arrow_id = None;
@@ -611,6 +614,7 @@ impl DrawerSession {
         if let Some(prev) = self.history.undo().cloned() {
             self.scene = prev;
             self.interaction = InteractionState::Idle;
+            self.text_editor_open = false;
             self.active_editing_text_id = None;
             self.bond_cycle_start.clear();
             self.after_scene_change(true);
@@ -630,6 +634,7 @@ impl DrawerSession {
         if let Some(next) = self.history.redo().cloned() {
             self.scene = next;
             self.interaction = InteractionState::Idle;
+            self.text_editor_open = false;
             self.active_editing_text_id = None;
             self.bond_cycle_start.clear();
             self.after_scene_change(true);
@@ -685,6 +690,7 @@ impl DrawerSession {
             self.selection_mode = SelectionMode::Lasso;
         }
         self.active_tool = trimmed.to_owned();
+        self.text_editor_open = false;
         self.hover = HoverPlan::empty();
         self.cancel_interaction();
         Ok(())
@@ -849,6 +855,8 @@ impl DrawerSession {
             HoverKind::Ring => "ring",
             HoverKind::Atom => "atom",
             HoverKind::Eraser => "eraser",
+            HoverKind::Arrow => "arrow",
+            HoverKind::Text => "text",
         };
         let mode = match self.hover.mode {
             HoverMode::None => "none",
@@ -856,10 +864,13 @@ impl DrawerSession {
             HoverMode::Spiro => "spiro",
             HoverMode::Fused => "fused",
             HoverMode::Extend => "extend",
+            HoverMode::Bridge => "bridge",
             HoverMode::Cycle => "cycle",
             HoverMode::EraseAtom => "eraseAtom",
             HoverMode::EraseBond => "eraseBond",
             HoverMode::SetElement => "setElement",
+            HoverMode::PlaceArrow => "placeArrow",
+            HoverMode::PlaceText => "placeText",
         };
         let cycle_preview =
             self.hover
@@ -884,6 +895,13 @@ impl DrawerSession {
             } else {
                 None
             };
+        let ring_aromatic = (self.hover.kind == HoverKind::Ring
+            && self
+                .hover
+                .new_bonds
+                .iter()
+                .any(|b| b.order == BondOrder::Double))
+        .then_some(true);
         HoverSummary {
             kind,
             mode,
@@ -892,6 +910,7 @@ impl DrawerSession {
             segment_count: self.hover.segments.len(),
             cycle_preview,
             preview_label,
+            ring_aromatic,
         }
     }
 
@@ -977,6 +996,7 @@ impl DrawerSession {
         self.help_open = false;
         self.settings_open = false;
         self.text_panel_open = false;
+        self.text_editor_open = false;
         self.active_editing_text_id = None;
         if matches!(self.interaction, InteractionState::PendingTextCreate { .. }) {
             self.interaction = InteractionState::Idle;

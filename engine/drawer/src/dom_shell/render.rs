@@ -675,6 +675,12 @@ impl DomShell {
         if session.hover.mode == HoverMode::Blank && session.hover.kind == HoverKind::Atom {
             return self.render_element_place_hover_ghost(session, palette, is_dark);
         }
+        if session.hover.mode == HoverMode::PlaceArrow {
+            return self.render_arrow_place_hover_ghost(session, palette);
+        }
+        if session.hover.mode == HoverMode::PlaceText {
+            return self.render_text_place_hover_ghost(session, palette);
+        }
 
         let segs = &session.hover.segments;
         if segs.is_empty() {
@@ -729,6 +735,48 @@ impl DomShell {
             session.style.double_bond_shortening,
             session.style.bond_wedge_px,
             BOND_PERIOD,
+            0.5,
+        )
+    }
+
+    fn render_arrow_place_hover_ghost(
+        &self,
+        session: &DrawerSession,
+        palette: &CanvasPalette,
+    ) -> Result<(), JsValue> {
+        let Some(seg) = session.hover.segments.first() else {
+            return Ok(());
+        };
+        let (ptr_len, ptr_w) = session.style.arrow_head_size.dimensions();
+        self.viewport.paint_arrow_styled_alpha(
+            seg[0],
+            seg[1],
+            seg[2],
+            seg[3],
+            &palette.ghost,
+            &palette.ghost,
+            2.0,
+            ptr_len,
+            ptr_w,
+            0.45,
+        )
+    }
+
+    fn render_text_place_hover_ghost(
+        &self,
+        session: &DrawerSession,
+        palette: &CanvasPalette,
+    ) -> Result<(), JsValue> {
+        let Some(pt) = session.hover.new_atoms.first() else {
+            return Ok(());
+        };
+        self.viewport.paint_text_alpha(
+            pt.x,
+            pt.y,
+            "Aa",
+            session.style.text_font_size_px,
+            &session.style.text_font_family,
+            &palette.ghost,
             0.5,
         )
     }

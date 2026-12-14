@@ -2299,9 +2299,9 @@ fn selection_clears_immediately_on_drag_grow_pointer_down() {
 
     sess.handle_pointer(
         PointerKind::Move,
-        atom0.x + 55.0,
+        atom0.x - 55.0,
         atom0.y,
-        atom0.x + 55.0,
+        atom0.x - 55.0,
         atom0.y,
         0,
         false,
@@ -2310,9 +2310,9 @@ fn selection_clears_immediately_on_drag_grow_pointer_down() {
     assert!(sess.selected_atom_ids.is_empty());
     sess.handle_pointer(
         PointerKind::Up,
-        atom0.x + 55.0,
+        atom0.x - 55.0,
         atom0.y,
-        atom0.x + 55.0,
+        atom0.x - 55.0,
         atom0.y,
         0,
         false,
@@ -4788,4 +4788,551 @@ fn text_tuning_updates_styles_clamps_skips_noops_and_handles_mixed_selection() {
     assert_eq!(sess.scene.texts.len(), count_before_ins + 1);
     let redone = sess.scene.texts.last().unwrap();
     assert!(redone.bold && redone.italic && redone.underline);
+}
+
+#[test]
+fn cross_drag_bridging_reconciles_larger_row_hides_invisible_and_reverts() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    let exp = Rc::new(std::cell::RefCell::new(ExperimentState::new()));
+
+    // Setup: mol-1 has 4 atoms (butane, Starting, 120 mg) and mol-2 has 2 atoms (ethane) nearby.
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 3, "x": 100.0, "y": 150.0 }),
+    );
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 180.0, "y": 210.0 }),
+    );
+    let summaries = sess.fragment_summaries();
+    assert_eq!(summaries.len(), 2);
+    let large_mol_id = summaries
+        .iter()
+        .max_by_key(|f| f.atom_ids.len())
+        .unwrap()
+        .id
+        .clone();
+    let small_mol_id = summaries
+        .iter()
+        .min_by_key(|f| f.atom_ids.len())
+        .unwrap()
+        .id
+        .clone();
+    {
+        let syncs: Vec<_> = sess
+            .fragment_summaries()
+            .into_iter()
+            .map(|f| f.to_experiment_sync())
+            .collect();
+        let mut st = exp.borrow_mut();
+        st.sync_page("page-1", &syncs).unwrap();
+        st.set_role("page-1", &large_mol_id, ExperimentRole::Starting)
+            .unwrap();
+        st.set_weighed_mass_str("page-1", &large_mol_id, "120")
+            .unwrap();
+    }
+
+    let src = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.molecule_id == small_mol_id)
+        .unwrap()
+        .clone();
+    let dst = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.molecule_id == large_mol_id)
+        .unwrap()
+        .clone();
+
+    // 1. Hidden target molecule prevents V->V bridge and falls back cleanly to chain extend.
+    sess.hidden_molecules.insert(large_mol_id.0.clone());
+    sess.handle_pointer(
+        PointerKind::Down,
+        src.x,
+        src.y,
+        src.x,
+        src.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        dst.x,
+        dst.y,
+        dst.x,
+        dst.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "extend");
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        dst.x,
+        dst.y,
+        dst.x,
+        dst.y,
+        0,
+        false,
+        false,
+    );
+    sess.hidden_molecules.clear();
+
+    // 2. Visible V->V drag across molecules shows bridge ghost, reverts off-target, and commits merge.
+    sess.handle_pointer(
+        PointerKind::Down,
+        src.x,
+        src.y,
+        src.x,
+        src.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        dst.x,
+        dst.y,
+        dst.x,
+        dst.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().kind, "bond");
+    assert_eq!(sess.hover_summary().mode, "bridge");
+    assert_eq!(sess.hover_summary().target_atom_id, Some(dst.id.0));
+
+    // Moving off target smoothly reverts to extend chain preview, then moving back re-arms bridge.
+    sess.handle_pointer(
+        PointerKind::Move,
+        src.x + 120.0,
+        src.y + 80.0,
+        src.x + 120.0,
+        src.y + 80.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "extend");
+    sess.handle_pointer(
+        PointerKind::Move,
+        dst.x,
+        dst.y,
+        dst.x,
+        dst.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "bridge");
+    sess.handle_pointer(PointerKind::Up, dst.x, dst.y, dst.x, dst.y, 0, false, false);
+
+    assert_eq!(sess.scene.atoms.len(), 6);
+    assert_eq!(sess.scene.bonds.len(), 5);
+    assert!(sess
+        .scene
+        .atoms
+        .iter()
+        .all(|a| a.molecule_id == large_mol_id));
+    {
+        let syncs: Vec<_> = sess
+            .fragment_summaries()
+            .into_iter()
+            .map(|f| f.to_experiment_sync())
+            .collect();
+        exp.borrow_mut().sync_page("page-1", &syncs).unwrap();
+        let rows = exp.borrow().rows("page-1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, large_mol_id);
+        assert_eq!(rows[0].role, ExperimentRole::Starting);
+        assert_eq!(rows[0].formatted_mass_mg.as_deref(), Some("120"));
+    }
+
+    // Undo restores both separate molecules & rows; Redo re-merges.
+    assert!(sess.undo());
+    {
+        let syncs: Vec<_> = sess
+            .fragment_summaries()
+            .into_iter()
+            .map(|f| f.to_experiment_sync())
+            .collect();
+        exp.borrow_mut().sync_page("page-1", &syncs).unwrap();
+        assert_eq!(exp.borrow().rows("page-1").unwrap().len(), 2);
+    }
+    assert!(sess.redo());
+    assert_eq!(sess.scene.bonds.len(), 5);
+
+    // 3. E->V bridge: drag from bond midpoint of ethane onto non-incident vertex -> closes 3-ring.
+    let mut sess_ev = DrawerSession::new(DrawerOptions::default());
+    sess_ev.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 150.0, "y": 150.0 }),
+    );
+    sess_ev.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 163.5, "y": 195.0 }),
+    );
+    let b0 = sess_ev.scene.bonds[0].clone();
+    let ba = sess_ev.scene.atoms.iter().find(|a| a.id == b0.a).unwrap();
+    let bb = sess_ev.scene.atoms.iter().find(|a| a.id == b0.b).unwrap();
+    let mid_x = 0.5 * (ba.x + bb.x);
+    let mid_y = 0.5 * (ba.y + bb.y);
+    let target_v = sess_ev.scene.atoms[2].clone();
+    sess_ev.handle_pointer(
+        PointerKind::Down,
+        mid_x,
+        mid_y,
+        mid_x,
+        mid_y,
+        0,
+        false,
+        false,
+    );
+    sess_ev.handle_pointer(
+        PointerKind::Move,
+        target_v.x,
+        target_v.y,
+        target_v.x,
+        target_v.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess_ev.hover_summary().kind, "ring");
+    assert_eq!(sess_ev.hover_summary().mode, "bridge");
+    assert_eq!(sess_ev.hover_summary().target_atom_id, Some(target_v.id.0));
+    sess_ev.handle_pointer(
+        PointerKind::Up,
+        target_v.x,
+        target_v.y,
+        target_v.x,
+        target_v.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess_ev.scene.atoms.len(), 4);
+    assert_eq!(sess_ev.scene.bonds.len(), 4);
+
+    // 4. E->E bridge: drag from bond midpoint onto parallel bond midpoint -> closes 4-ring.
+    let b1 = sess_ev.scene.bonds[1].clone();
+    let b1a = sess_ev.scene.atoms.iter().find(|a| a.id == b1.a).unwrap();
+    let b1b = sess_ev.scene.atoms.iter().find(|a| a.id == b1.b).unwrap();
+    let m1x = 0.5 * (b1a.x + b1b.x);
+    let m1y = 0.5 * (b1a.y + b1b.y);
+    // Start fresh with 2 parallel vertical bonds to cleanly verify 4-ring E->E bridge.
+    let mut sess_ee = DrawerSession::new(DrawerOptions::default());
+    sess_ee.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 150.0, "y": 150.0, "angleDeg": 90.0 }),
+    );
+    sess_ee.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 182.0, "y": 150.0, "angleDeg": 90.0 }),
+    );
+    let _ = (m1x, m1y);
+    sess_ee.handle_pointer(
+        PointerKind::Down,
+        150.0,
+        163.5,
+        150.0,
+        163.5,
+        0,
+        false,
+        false,
+    );
+    sess_ee.handle_pointer(
+        PointerKind::Move,
+        182.0,
+        163.5,
+        182.0,
+        163.5,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess_ee.hover_summary().kind, "ring");
+    assert_eq!(sess_ee.hover_summary().mode, "bridge");
+    assert_eq!(sess_ee.hover_summary().segment_count, 2);
+    sess_ee.handle_pointer(PointerKind::Up, 182.0, 163.5, 182.0, 163.5, 0, false, false);
+    assert_eq!(sess_ee.scene.atoms.len(), 4);
+    assert_eq!(sess_ee.scene.bonds.len(), 4);
+    assert_eq!(sess_ee.fragment_summaries().len(), 1);
+}
+
+#[test]
+fn dynamic_edge_drag_phenyl_band_and_all_ring_sizes() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.set_tool("single").unwrap();
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 200.0, "y": 200.0, "angleDeg": 0.0 }),
+    );
+    let mid_x = 213.5;
+    let mid_y = 200.0;
+
+    sess.handle_pointer(
+        PointerKind::Down,
+        mid_x,
+        mid_y,
+        mid_x,
+        mid_y,
+        0,
+        false,
+        false,
+    );
+    let expected = [
+        (14.0, 2usize, None),       // 3-ring -> 2 new segments
+        (26.0, 3usize, None),       // 4-ring -> 3 new segments
+        (36.0, 4usize, None),       // 5-ring -> 4 new segments
+        (50.0, 5usize, None),       // 6-ring aliphatic -> 5 new segments, no double bonds
+        (68.0, 5usize, Some(true)), // 6-ring phenyl -> 5 new segments, aromatic!
+        (88.0, 6usize, None),       // 7-ring -> 6 new segments
+        (110.0, 7usize, None),      // 8-ring -> 7 new segments
+    ];
+    for (dy, segs, arom) in expected {
+        sess.handle_pointer(
+            PointerKind::Move,
+            mid_x,
+            mid_y - dy,
+            mid_x,
+            mid_y - dy,
+            0,
+            false,
+            false,
+        );
+        let hs = sess.hover_summary();
+        assert_eq!(hs.kind, "ring", "drag dy={dy}");
+        assert_eq!(hs.mode, "fused", "drag dy={dy}");
+        assert_eq!(hs.segment_count, segs, "drag dy={dy}");
+        assert_eq!(hs.ring_aromatic, arom, "drag dy={dy}");
+    }
+
+    // Move back into phenyl band and commit fused benzene ring
+    sess.handle_pointer(
+        PointerKind::Move,
+        mid_x,
+        mid_y - 68.0,
+        mid_x,
+        mid_y - 68.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        mid_x,
+        mid_y - 68.0,
+        mid_x,
+        mid_y - 68.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.scene.atoms.len(), 6);
+    assert_eq!(sess.scene.bonds.len(), 6);
+    let dbl_count = sess
+        .scene
+        .bonds
+        .iter()
+        .filter(|b| b.order == BondOrder::Double)
+        .count();
+    assert_eq!(
+        dbl_count, 3,
+        "fused phenyl drag must create benzene with 3 double bonds"
+    );
+    assert!(sess.invalid_valence_atom_ids().is_empty());
+    assert!(sess.undo());
+    assert_eq!(sess.scene.atoms.len(), 2);
+}
+
+#[test]
+fn arrow_and_text_hover_ghosts_lifecycle() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.has_dom_text_editor = true;
+    sess.execute_drawer_command(
+        "draw.chain",
+        &json!({ "length": 1, "x": 100.0, "y": 100.0 }),
+    );
+    let atom0 = sess.scene.atoms[0].pos();
+
+    // 1. Arrow tool emits centered PlaceArrow ghost on empty canvas, clears on atom or drag
+    sess.set_tool("arrow").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        260.0,
+        220.0,
+        260.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    let arr_hs = sess.hover_summary();
+    assert_eq!(arr_hs.kind, "arrow");
+    assert_eq!(arr_hs.mode, "placeArrow");
+    assert_eq!(arr_hs.segment_count, 1);
+    let half_len = sess.style.arrow_length_px * 0.5;
+    assert_eq!(
+        sess.hover.segments[0],
+        [260.0 - half_len, 220.0, 260.0 + half_len, 220.0]
+    );
+    assert_eq!(
+        sess.snapshot_json((0.0, 0.0))["hover"]["mode"],
+        "placeArrow"
+    );
+
+    // Hovering an existing atom suppresses PlaceArrow
+    sess.handle_pointer(
+        PointerKind::Move,
+        atom0.x,
+        atom0.y,
+        atom0.x,
+        atom0.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+
+    // Clicking empty space commits centered arrow and disables PlaceArrow (1-reaction-arrow limit)
+    sess.handle_pointer(
+        PointerKind::Move,
+        260.0,
+        220.0,
+        260.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "placeArrow");
+    sess.handle_pointer(
+        PointerKind::Down,
+        260.0,
+        220.0,
+        260.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+    sess.handle_pointer(PointerKind::Up, 260.0, 220.0, 260.0, 220.0, 0, false, false);
+    assert_eq!(sess.scene.arrows.len(), 1);
+    assert!((sess.scene.arrows[0].x1 - (260.0 - half_len)).abs() < 1e-6);
+    assert!((sess.scene.arrows[0].x2 - (260.0 + half_len)).abs() < 1e-6);
+    sess.handle_pointer(
+        PointerKind::Move,
+        360.0,
+        220.0,
+        360.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+
+    // Undo restores PlaceArrow capability
+    assert!(sess.undo());
+    assert!(sess.scene.arrows.is_empty());
+    sess.handle_pointer(
+        PointerKind::Move,
+        360.0,
+        220.0,
+        360.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "placeArrow");
+
+    // 2. Text tool emits PlaceText on idle empty canvas, clears on atom, drag, or active text edit
+    sess.set_tool("text").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        320.0,
+        180.0,
+        320.0,
+        180.0,
+        0,
+        false,
+        false,
+    );
+    let txt_hs = sess.hover_summary();
+    assert_eq!(txt_hs.kind, "text");
+    assert_eq!(txt_hs.mode, "placeText");
+    assert_eq!(sess.hover.new_atoms, vec![Point::new(320.0, 180.0)]);
+
+    // Hovering atom clears PlaceText
+    sess.handle_pointer(
+        PointerKind::Move,
+        atom0.x,
+        atom0.y,
+        atom0.x,
+        atom0.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+
+    // Clicking empty canvas starts PendingTextCreate -> opens DOM editor -> text_editor_open suppresses PlaceText
+    sess.handle_pointer(
+        PointerKind::Down,
+        320.0,
+        180.0,
+        320.0,
+        180.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+    sess.handle_pointer(PointerKind::Up, 320.0, 180.0, 320.0, 180.0, 0, false, false);
+    assert!(sess.text_editor_open);
+    sess.handle_pointer(
+        PointerKind::Move,
+        340.0,
+        190.0,
+        340.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+
+    // Committing text clears text_editor_open and hovering existing text clears PlaceText, while empty canvas restores it
+    sess.commit_new_text(320.0, 180.0, "THF, 60 C", None, None, None)
+        .unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        326.0,
+        186.0,
+        326.0,
+        186.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+    sess.handle_pointer(
+        PointerKind::Move,
+        460.0,
+        300.0,
+        460.0,
+        300.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "placeText");
 }
