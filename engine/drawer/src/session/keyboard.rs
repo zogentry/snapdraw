@@ -31,7 +31,7 @@ impl DrawerSession {
                 self.delete_selected_atoms();
                 return true;
             }
-            return false;
+            return self.delete_hovered_target();
         }
         if key == "Escape" {
             return self.handle_escape_key();

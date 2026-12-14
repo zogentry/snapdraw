@@ -13,9 +13,9 @@ use snapdraw_core::model::{
     SceneSnapshot, TextNode,
 };
 use snapdraw_core::scene::{
-    delete_atoms, delete_molecule, duplicate_atoms, flip_atoms, nudge_atoms,
-    optimal_extension_angle, regular_polygon_blank, resolve_transform_plan, rotate_atoms, FlipAxis,
-    TransformPlan,
+    delete_atoms, delete_bond, delete_molecule, duplicate_atoms, flip_atoms, hit_atom, hit_bond,
+    nudge_atoms, optimal_extension_angle, regular_polygon_blank, resolve_transform_plan,
+    rotate_atoms, FlipAxis, HoverPlan, TransformPlan,
 };
 use snapdraw_core::stereo::{perceive_stereochemistry, StereoAnnotation};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
@@ -113,6 +113,69 @@ impl DrawerSession {
                 draft.texts.retain(|t| !remove_texts.contains(&t.id));
             }
         });
+    }
+
+    pub fn delete_hovered_target(&mut self) -> bool {
+        let hovered_atom = self
+            .hover
+            .target_atom_id
+            .filter(|aid| self.scene.atoms.iter().any(|a| a.id == *aid))
+            .or_else(|| {
+                self.last_pointer_world
+                    .and_then(|p| hit_atom(&self.scene, p.x, p.y).map(|a| a.id))
+            });
+        if let Some(aid) = hovered_atom {
+            self.commit_mutation(|draft| delete_atoms(draft, &[aid]));
+            self.refresh_hover_at_last_pointer();
+            return true;
+        }
+
+        let hovered_bond = self
+            .hover
+            .target_bond_id
+            .filter(|bid| self.scene.bonds.iter().any(|b| b.id == *bid))
+            .or_else(|| {
+                self.last_pointer_world
+                    .and_then(|p| hit_bond(&self.scene, p.x, p.y).map(|b| b.id))
+            });
+        if let Some(bid) = hovered_bond {
+            self.commit_mutation(|draft| {
+                let _ = delete_bond(draft, bid);
+            });
+            self.refresh_hover_at_last_pointer();
+            return true;
+        }
+
+        let hovered_text = self
+            .hovered_text_id
+            .clone()
+            .filter(|tid| self.scene.texts.iter().any(|t| t.id == *tid))
+            .or_else(|| {
+                self.last_pointer_world
+                    .and_then(|p| self.hit_text(p.x, p.y))
+            });
+        if let Some(tid) = hovered_text {
+            if self.delete_text(&tid) {
+                self.refresh_hover_at_last_pointer();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn refresh_hover_at_last_pointer(&mut self) {
+        if let Some(p) = self.last_pointer_world {
+            self.hover = self.compute_hover_at(p.x, p.y);
+            self.hovered_text_id =
+                if self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none() {
+                    self.hit_text(p.x, p.y)
+                } else {
+                    None
+                };
+        } else {
+            self.hover = HoverPlan::empty();
+            self.hovered_text_id = None;
+        }
     }
 
     #[must_use]

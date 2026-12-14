@@ -1358,6 +1358,70 @@ try {
   assert.ok(Math.abs(afterBondDrag.atom.x - (dragTarget.a1x + 30)) < 2.0);
   assert.ok(Math.abs(afterBondDrag.atom.y - (dragTarget.a1y + 20)) < 2.0);
 
+  // 12. Hover Delete/Backspace + non-reflowing floating GHS tooltip on ethane
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'CC', replace: true });
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('selection.set', { atomIds: s.atoms.map(a => a.id) });
+  });
+  const infoPanel = page.getByTestId('molecular-info-overlay');
+  await infoPanel.waitFor({ state: 'visible', timeout: 5000 });
+  const ghsFlammable = infoPanel.locator('[data-ghs-code="GHS02"]');
+  await ghsFlammable.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await ghsFlammable.getAttribute('title'), null, 'native title attribute must be absent so OS tooltip does not conflict');
+  const boxBeforeHover = await infoPanel.boundingBox();
+  await ghsFlammable.hover();
+  const ghsTip = page.getByTestId('molecular-info-ghs-tooltip');
+  await ghsTip.waitFor({ state: 'visible', timeout: 3000 });
+  const tipText1 = await ghsTip.textContent();
+  assert.ok(/H220|Flammable/i.test(tipText1 || ''), `expected flammable hazard tip, got "${tipText1}"`);
+  const boxDuringHover = await infoPanel.boundingBox();
+  assert.ok(Math.abs(boxDuringHover.x - boxBeforeHover.x) < 0.5, 'panel x must not shift on GHS hover');
+  assert.ok(Math.abs(boxDuringHover.width - boxBeforeHover.width) < 0.5, 'panel width must not expand on GHS hover');
+  assert.ok(Math.abs(boxDuringHover.height - boxBeforeHover.height) < 0.5, 'panel height must not expand on GHS hover');
+  const ghsCompressed = infoPanel.locator('[data-ghs-code="GHS04"]');
+  if (await ghsCompressed.count()) {
+    await ghsCompressed.hover();
+    const tipText2 = await ghsTip.textContent();
+    assert.ok(/H280|Gas Under Pressure/i.test(tipText2 || ''), `expected compressed gas tip, got "${tipText2}"`);
+  }
+  await page.mouse.move(40, 200);
+  await page.waitForFunction(
+    () => getComputedStyle(document.querySelector('[data-testid="molecular-info-ghs-tooltip"]')).display === 'none',
+    { timeout: 3000 },
+  );
+
+  // 12b. Hovering an atom or bond with empty selection deletes it on Delete/Backspace (+ Undo)
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'CCC', replace: true });
+    window.snapdraw.execute('selection.set', { clear: true });
+    window.snapdraw.execute('tool.set', { tool: 'single' });
+  });
+  await page.waitForTimeout(80);
+  const propaneSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(propaneSnap.selectedAtomIds.length, 0);
+  assert.equal(propaneSnap.atoms.length, 3);
+  assert.equal(propaneSnap.bonds.length, 2);
+  const firstAtom = propaneSnap.atoms[0];
+  await page.mouse.move(firstAtom.screenX, firstAtom.screenY);
+  await page.keyboard.press('Delete');
+  const afterAtomDel = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterAtomDel.atoms.length, 2, 'Delete while hovering atom removes hovered atom');
+  await page.evaluate(() => window.snapdraw.execute('history.undo', {}));
+  const afterUndoAtom = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterUndoAtom.atoms.length, 3);
+
+  const b0 = afterUndoAtom.bonds[0];
+  const ba = afterUndoAtom.atoms.find(a => a.id === b0.a);
+  const bb = afterUndoAtom.atoms.find(a => a.id === b0.b);
+  await page.mouse.move(0.5 * (ba.screenX + bb.screenX), 0.5 * (ba.screenY + bb.screenY));
+  await page.keyboard.press('Backspace');
+  const afterBondDel = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterBondDel.bonds.length, 1, 'Backspace while hovering bond deletes hovered edge');
+  await page.evaluate(() => window.snapdraw.execute('history.undo', {}));
+  const afterUndoBond = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterUndoBond.bonds.length, 2);
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
