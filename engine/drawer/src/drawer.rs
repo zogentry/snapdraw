@@ -1340,6 +1340,12 @@ impl SnapChemDrawer {
                 "create-arrow" => {
                     let _ = d_act.create_default_reaction_arrow(None, None);
                 }
+                "create-visual-arrow" => {
+                    let _ = d_act.create_visual_arrow(None, None);
+                }
+                "create-visual-rect" => {
+                    let _ = d_act.execute_drawer_command("draw.addRect", json!({}));
+                }
                 _ => {}
             }),
             on_theme_cycle: Rc::new(move || {
@@ -1513,6 +1519,10 @@ impl SnapChemDrawer {
                                     verb, 0, 0, annots, "SnapDraw",
                                 )),
                             )
+                        } else if !clip.arrows.is_empty() || !clip.rects.is_empty() {
+                            let n = clip.arrows.len() + clip.rects.len();
+                            let noun = if n == 1 { "shape" } else { "shapes" };
+                            (None, Some(format!("{verb} {n} {noun}")))
                         } else {
                             (None, None)
                         }
@@ -1605,6 +1615,10 @@ impl SnapChemDrawer {
                         sess.select_atoms(&ids);
                     } else if sess.scene.texts.iter().any(|t| t.id == id) {
                         sess.select_texts(&[id.to_owned()]);
+                    } else if sess.scene.arrows.iter().any(|a| a.id == id) {
+                        sess.select_arrows(&[id.to_owned()]);
+                    } else if sess.scene.rects.iter().any(|r| r.id == id) {
+                        sess.select_rects(&[id.to_owned()]);
                     } else {
                         sess.clear_selection();
                     }
@@ -1614,16 +1628,30 @@ impl SnapChemDrawer {
             on_project_hover: Rc::new(move |id| {
                 let changed = {
                     let mut sess = d_phov.inner.session.borrow_mut();
-                    let (next_mol, next_text) = match id {
-                        Some(s) if sess.scene.texts.iter().any(|t| t.id == s) => (None, Some(s)),
-                        Some(s) => (Some(MoleculeId(s)), None),
-                        None => (None, None),
+                    let (next_mol, next_text, next_arrow, next_rect) = match id {
+                        Some(s) if sess.scene.texts.iter().any(|t| t.id == s) => {
+                            (None, Some(s), None, None)
+                        }
+                        Some(s) if sess.scene.arrows.iter().any(|a| a.id == s) => {
+                            (None, None, Some(s), None)
+                        }
+                        Some(s) if sess.scene.rects.iter().any(|r| r.id == s) => {
+                            (None, None, None, Some(s))
+                        }
+                        Some(s) => (Some(MoleculeId(s)), None, None, None),
+                        None => (None, None, None, None),
                     };
-                    if sess.hovered_mol_id == next_mol && sess.hovered_text_id == next_text {
+                    if sess.hovered_mol_id == next_mol
+                        && sess.hovered_text_id == next_text
+                        && sess.hovered_arrow_id == next_arrow
+                        && sess.hovered_rect_id == next_rect
+                    {
                         false
                     } else {
                         sess.hovered_mol_id = next_mol;
                         sess.hovered_text_id = next_text;
+                        sess.hovered_arrow_id = next_arrow;
+                        sess.hovered_rect_id = next_rect;
                         true
                     }
                 };

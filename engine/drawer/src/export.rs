@@ -220,10 +220,12 @@ fn scope_includes_text(scope: ExportScope<'_>, text: &TextNode) -> bool {
     }
 }
 
-fn compute_svg_bounds(
-    scene: &SceneSnapshot,
+fn compute_svg_bounds_with_shapes<'a>(
+    scene: &'a SceneSnapshot,
     cache: &RenderCache,
-    scope: ExportScope<'_>,
+    scope: ExportScope<'a>,
+    arrow_filter: Option<&HashSet<String>>,
+    rect_filter: Option<&HashSet<String>>,
 ) -> ([f64; 4], HashSet<AtomId>) {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -252,12 +254,49 @@ fn compute_svg_bounds(
             max_y = max_y.max(chg.bbox[3] + 1.0);
         }
     }
-    if matches!(scope, ExportScope::All) {
+    let include_arrows = match scope {
+        ExportScope::All => true,
+        ExportScope::Molecule(_) => false,
+        ExportScope::Selection { .. } => arrow_filter.is_some_and(|s| !s.is_empty()),
+    };
+    if include_arrows {
         for r in &scene.arrows {
+            if matches!(scope, ExportScope::Selection { .. })
+                && !arrow_filter.is_some_and(|s| s.contains(&r.id))
+            {
+                continue;
+            }
             min_x = min_x.min(r.x1.min(r.x2) - 8.0);
             min_y = min_y.min(r.y1.min(r.y2) - 8.0);
             max_x = max_x.max(r.x1.max(r.x2) + 8.0);
             max_y = max_y.max(r.y1.max(r.y2) + 8.0);
+        }
+    }
+    let include_rects = match scope {
+        ExportScope::All => true,
+        ExportScope::Molecule(_) => false,
+        ExportScope::Selection { .. } => rect_filter.is_some_and(|s| !s.is_empty()),
+    };
+    if include_rects {
+        for r in &scene.rects {
+            if matches!(scope, ExportScope::Selection { .. })
+                && !rect_filter.is_some_and(|s| s.contains(&r.id))
+            {
+                continue;
+            }
+            let rx0 = r.x.min(r.x + r.width);
+            let rx1 = r.x.max(r.x + r.width);
+            let ry0 = r.y.min(r.y + r.height);
+            let ry1 = r.y.max(r.y + r.height);
+            let top_pad = if r.label.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                18.0
+            } else {
+                4.0
+            };
+            min_x = min_x.min(rx0 - 4.0);
+            min_y = min_y.min(ry0 - top_pad);
+            max_x = max_x.max(rx1 + 4.0);
+            max_y = max_y.max(ry1 + 4.0);
         }
     }
     for t in &scene.texts {
@@ -410,8 +449,73 @@ fn write_svg_bond(
     }
 }
 
-fn write_svg_arrows(svg: &mut String, scene: &SceneSnapshot, esc_bond: &str) {
+fn write_svg_visual_rects(
+    svg: &mut String,
+    scene: &SceneSnapshot,
+    default_stroke: &str,
+    rect_filter: Option<&HashSet<String>>,
+) {
+    let esc_font = xml_escape(ATOM_FONT_FAMILY);
+    for rect in &scene.rects {
+        if let Some(ids) = rect_filter {
+            if !ids.contains(&rect.id) {
+                continue;
+            }
+        }
+        let rx = rect.x.min(rect.x + rect.width);
+        let ry = rect.y.min(rect.y + rect.height);
+        let rw = rect.width.abs();
+        let rh = rect.height.abs();
+        let stroke = rect
+            .stroke
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_stroke);
+        let fill = rect
+            .fill
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let sw = rect.stroke_width.unwrap_or(1.5).max(0.5);
+        let dash = if rect.dashed {
+            r#" stroke-dasharray="6 4""#
+        } else {
+            ""
+        };
+        let esc_stroke = xml_escape(stroke);
+        let esc_fill = xml_escape(fill);
+        let _ = write!(
+            svg,
+            r#"<rect x="{rx:.2}" y="{ry:.2}" width="{rw:.2}" height="{rh:.2}" rx="4" fill="{esc_fill}" stroke="{esc_stroke}" stroke-width="{sw:.2}"{dash}/>"#
+        );
+        if let Some(lbl) = rect
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let esc_lbl = xml_escape(lbl);
+            let _ = write!(
+                svg,
+                r#"<text x="{rx:.2}" y="{:.2}" fill="{esc_stroke}" font-family="{esc_font}" font-size="12" font-weight="600">{esc_lbl}</text>"#,
+                ry - 4.0
+            );
+        }
+    }
+}
+
+fn write_svg_arrows(
+    svg: &mut String,
+    scene: &SceneSnapshot,
+    esc_bond: &str,
+    arrow_filter: Option<&HashSet<String>>,
+) {
     for r in &scene.arrows {
+        if let Some(ids) = arrow_filter {
+            if !ids.contains(&r.id) {
+                continue;
+            }
+        }
         let dx = r.x2 - r.x1;
         let dy = r.y2 - r.y1;
         let len = dx.hypot(dy);
@@ -669,34 +773,25 @@ fn write_svg_stereo_labels(
     }
 }
 
-/// Export the scene restricted to `scope` as a crisp, self-contained vector SVG string.
-/// Omits the background `<rect>` when `bg_color` is empty or `"transparent"`.
-#[must_use]
-pub fn export_scene_svg_scoped(
-    scene: &SceneSnapshot,
-    cache: &RenderCache,
-    is_dark: bool,
-    bond_color: &str,
-    bg_color: &str,
-    scope: ExportScope<'_>,
-) -> String {
-    export_scene_svg_with_stereo(scene, cache, is_dark, bond_color, bg_color, scope, false)
+#[derive(Clone, Copy, Default)]
+struct ShapeExportFilter<'a> {
+    arrows: Option<&'a HashSet<String>>,
+    rects: Option<&'a HashSet<String>>,
+    show_stereo_labels: bool,
 }
 
-/// Export the scene restricted to `scope` as a vector SVG, optionally embedding bold `(R)`/`(S)`/`(E)`/`(Z)` stereo labels.
-#[must_use]
-pub fn export_scene_svg_with_stereo(
+fn export_scene_svg_internal(
     scene: &SceneSnapshot,
     cache: &RenderCache,
     is_dark: bool,
     bond_color: &str,
     bg_color: &str,
     scope: ExportScope<'_>,
-    show_stereo_labels: bool,
+    filters: ShapeExportFilter<'_>,
 ) -> String {
     let ([mut min_x, mut min_y, mut max_x, mut max_y], atom_ids) =
-        compute_svg_bounds(scene, cache, scope);
-    if show_stereo_labels {
+        compute_svg_bounds_with_shapes(scene, cache, scope, filters.arrows, filters.rects);
+    if filters.show_stereo_labels {
         for st in &cache.placed_stereo_labels {
             if scope_includes_stereo(scope, st, &atom_ids, scene) {
                 min_x = min_x.min(st.x - st.width * 0.5 - 2.0);
@@ -723,6 +818,22 @@ pub fn export_scene_svg_with_stereo(
         );
     }
 
+    let include_rects = match scope {
+        ExportScope::All => true,
+        ExportScope::Molecule(_) => false,
+        ExportScope::Selection { .. } => filters.rects.is_some_and(|s| !s.is_empty()),
+    };
+    if include_rects {
+        write_svg_visual_rects(
+            &mut svg,
+            scene,
+            bond_color,
+            matches!(scope, ExportScope::Selection { .. })
+                .then_some(filters.rects)
+                .flatten(),
+        );
+    }
+
     let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
     let esc_bond = xml_escape(bond_color);
     let _ = write!(
@@ -736,8 +847,20 @@ pub fn export_scene_svg_with_stereo(
             }
         }
     }
-    if matches!(scope, ExportScope::All) {
-        write_svg_arrows(&mut svg, scene, &esc_bond);
+    let include_arrows = match scope {
+        ExportScope::All => true,
+        ExportScope::Molecule(_) => false,
+        ExportScope::Selection { .. } => filters.arrows.is_some_and(|s| !s.is_empty()),
+    };
+    if include_arrows {
+        write_svg_arrows(
+            &mut svg,
+            scene,
+            &esc_bond,
+            matches!(scope, ExportScope::Selection { .. })
+                .then_some(filters.arrows)
+                .flatten(),
+        );
     }
     svg.push_str("</g>");
 
@@ -751,12 +874,114 @@ pub fn export_scene_svg_with_stereo(
             }
         }
     }
-    if show_stereo_labels {
+    if filters.show_stereo_labels {
         write_svg_stereo_labels(&mut svg, scene, cache, &atom_ids, scope, is_dark);
     }
     write_svg_texts(&mut svg, scene, bond_color, scope);
     svg.push_str("</svg>");
     svg
+}
+
+/// Export the scene restricted to `scope` as a crisp, self-contained vector SVG string.
+/// Omits the background `<rect>` when `bg_color` is empty or `"transparent"`.
+#[must_use]
+pub fn export_scene_svg_scoped(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    scope: ExportScope<'_>,
+) -> String {
+    export_scene_svg_internal(
+        scene,
+        cache,
+        is_dark,
+        bond_color,
+        bg_color,
+        scope,
+        ShapeExportFilter::default(),
+    )
+}
+
+/// Export the scene restricted to `scope` as a vector SVG, optionally embedding bold `(R)`/`(S)`/`(E)`/`(Z)` stereo labels.
+#[must_use]
+pub fn export_scene_svg_with_stereo(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    scope: ExportScope<'_>,
+    show_stereo_labels: bool,
+) -> String {
+    export_scene_svg_internal(
+        scene,
+        cache,
+        is_dark,
+        bond_color,
+        bg_color,
+        scope,
+        ShapeExportFilter {
+            show_stereo_labels,
+            ..Default::default()
+        },
+    )
+}
+
+/// Export the scene restricted to `scope` plus selected arrows and visual rectangles.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn export_scene_svg_with_shapes(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    scope: ExportScope<'_>,
+    selected_arrow_ids: &HashSet<String>,
+    selected_rect_ids: &HashSet<String>,
+) -> String {
+    export_scene_svg_with_shapes_and_stereo(
+        scene,
+        cache,
+        is_dark,
+        bond_color,
+        bg_color,
+        scope,
+        selected_arrow_ids,
+        selected_rect_ids,
+        false,
+    )
+}
+
+/// Export the scene restricted to `scope` plus selected arrows, visual rectangles, and stereo labels.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn export_scene_svg_with_shapes_and_stereo(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    scope: ExportScope<'_>,
+    selected_arrow_ids: &HashSet<String>,
+    selected_rect_ids: &HashSet<String>,
+    show_stereo_labels: bool,
+) -> String {
+    export_scene_svg_internal(
+        scene,
+        cache,
+        is_dark,
+        bond_color,
+        bg_color,
+        scope,
+        ShapeExportFilter {
+            arrows: Some(selected_arrow_ids),
+            rects: Some(selected_rect_ids),
+            show_stereo_labels,
+        },
+    )
 }
 
 /// Export the scoped SVG using standard light-mode strokes (`#18181b`) and light-mode
@@ -767,7 +992,59 @@ pub fn export_scene_png_svg(
     cache: &RenderCache,
     scope: ExportScope<'_>,
 ) -> String {
-    export_scene_svg_scoped(scene, cache, false, PNG_EXPORT_STROKE_HEX, "", scope)
+    export_scene_svg_internal(
+        scene,
+        cache,
+        false,
+        PNG_EXPORT_STROKE_HEX,
+        "",
+        scope,
+        ShapeExportFilter::default(),
+    )
+}
+
+/// Export the scoped SVG + selected shapes using standard light-mode strokes on transparent background for PNG rasterization.
+#[must_use]
+pub fn export_scene_png_svg_with_shapes(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    scope: ExportScope<'_>,
+    selected_arrow_ids: &HashSet<String>,
+    selected_rect_ids: &HashSet<String>,
+) -> String {
+    export_scene_png_svg_with_shapes_and_stereo(
+        scene,
+        cache,
+        scope,
+        selected_arrow_ids,
+        selected_rect_ids,
+        false,
+    )
+}
+
+/// Export the scoped SVG + selected shapes and optional stereo labels using light-mode strokes on transparent background for PNG rasterization.
+#[must_use]
+pub fn export_scene_png_svg_with_shapes_and_stereo(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    scope: ExportScope<'_>,
+    selected_arrow_ids: &HashSet<String>,
+    selected_rect_ids: &HashSet<String>,
+    show_stereo_labels: bool,
+) -> String {
+    export_scene_svg_internal(
+        scene,
+        cache,
+        false,
+        PNG_EXPORT_STROKE_HEX,
+        "",
+        scope,
+        ShapeExportFilter {
+            arrows: Some(selected_arrow_ids),
+            rects: Some(selected_rect_ids),
+            show_stereo_labels,
+        },
+    )
 }
 
 /// Export the scene (or one molecule) as a crisp, self-contained vector SVG string.

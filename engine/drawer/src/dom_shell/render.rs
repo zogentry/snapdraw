@@ -168,6 +168,9 @@ impl DomShell {
             &palette.bond_selected,
         );
         for rect in &session.scene.rects {
+            if session.hidden_molecules.contains(&rect.id) {
+                continue;
+            }
             self.viewport.paint_visual_rect(
                 rect.x,
                 rect.y,
@@ -226,9 +229,35 @@ impl DomShell {
 
         for txt in &session.scene.texts {
             if session.selected_text_ids.contains(&txt.id)
+                && !session.hidden_molecules.contains(&txt.id)
                 && session.active_editing_text_id.as_deref() != Some(txt.id.as_str())
             {
                 self.paint_text_underglow_box(txt, cache, selection_color);
+            }
+        }
+        for arr in &session.scene.arrows {
+            if session.selected_arrow_ids.contains(&arr.id)
+                && !session.hidden_molecules.contains(&arr.id)
+            {
+                self.viewport.paint_underglow_bonds(
+                    &[arr.x1, arr.y1, arr.x2, arr.y2],
+                    selection_color,
+                    10.0,
+                );
+            }
+        }
+        for rect in &session.scene.rects {
+            if session.selected_rect_ids.contains(&rect.id)
+                && !session.hidden_molecules.contains(&rect.id)
+            {
+                self.viewport.paint_rect_selection_highlight(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    selection_color,
+                    true,
+                );
             }
         }
         Ok(())
@@ -267,6 +296,38 @@ impl DomShell {
                 }
             }
         }
+        if let Some(tid) = &session.hovered_text_id {
+            if let Some(txt) = session.scene.texts.iter().find(|t| &t.id == tid) {
+                if !session.hidden_molecules.contains(&txt.id) {
+                    self.paint_text_underglow_box(txt, cache, active_hover_color);
+                }
+            }
+        }
+        if let Some(aid) = &session.hovered_arrow_id {
+            if let Some(arr) = session.scene.arrows.iter().find(|a| &a.id == aid) {
+                if !session.hidden_molecules.contains(&arr.id) {
+                    self.viewport.paint_underglow_bonds(
+                        &[arr.x1, arr.y1, arr.x2, arr.y2],
+                        active_hover_color,
+                        10.0,
+                    );
+                }
+            }
+        }
+        if let Some(rid) = &session.hovered_rect_id {
+            if let Some(rect) = session.scene.rects.iter().find(|r| &r.id == rid) {
+                if !session.hidden_molecules.contains(&rect.id) {
+                    self.viewport.paint_rect_selection_highlight(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        active_hover_color,
+                        false,
+                    );
+                }
+            }
+        }
 
         let drag_sel = session.atoms_inside_drag_selection();
         if !drag_sel.is_empty() {
@@ -292,6 +353,27 @@ impl DomShell {
         for tid in session.texts_inside_drag_selection() {
             if let Some(txt) = session.scene.texts.iter().find(|t| t.id == tid) {
                 self.paint_text_underglow_box(txt, cache, hover_color);
+            }
+        }
+        for aid in session.arrows_inside_drag_selection() {
+            if let Some(arr) = session.scene.arrows.iter().find(|a| a.id == aid) {
+                self.viewport.paint_underglow_bonds(
+                    &[arr.x1, arr.y1, arr.x2, arr.y2],
+                    hover_color,
+                    10.0,
+                );
+            }
+        }
+        for rid in session.rects_inside_drag_selection() {
+            if let Some(rect) = session.scene.rects.iter().find(|r| r.id == rid) {
+                self.viewport.paint_rect_selection_highlight(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    hover_color,
+                    false,
+                );
             }
         }
         Ok(())
@@ -500,6 +582,9 @@ impl DomShell {
     ) -> Result<(), JsValue> {
         let (def_ptr_len, def_ptr_w) = session.style.arrow_head_size.dimensions();
         for arrow in &session.scene.arrows {
+            if session.hidden_molecules.contains(&arrow.id) {
+                continue;
+            }
             self.viewport.paint_arrow(
                 arrow.x1,
                 arrow.y1,
@@ -512,7 +597,9 @@ impl DomShell {
             )?;
         }
         for txt in &session.scene.texts {
-            if session.active_editing_text_id.as_deref() == Some(txt.id.as_str()) {
+            if session.hidden_molecules.contains(&txt.id)
+                || session.active_editing_text_id.as_deref() == Some(txt.id.as_str())
+            {
                 continue;
             }
             let is_hovered = session.hovered_text_id.as_deref() == Some(txt.id.as_str());

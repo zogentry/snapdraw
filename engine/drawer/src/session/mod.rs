@@ -29,16 +29,17 @@ use serde_json::{json, Value};
 use snapdraw_core::codec::CodecRegistry;
 use snapdraw_core::elements::is_element_symbol;
 use snapdraw_core::model::{
-    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId, Point,
-    SceneSnapshot,
+    ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId,
+    Point, SceneSnapshot, VisualRectNode,
 };
 use snapdraw_core::registries::{
     AgentBounds, AgentEvent, AppMode, KeymapRegistry, OverlayId, OverlayRegistry, PanelRegistry,
     ThemeRegistry,
 };
 use snapdraw_core::scene::{
-    compute_component_properties, connected_components, reconcile_fragment_ownership,
-    validate_scene_valences, DrawingTool, HoverKind, HoverMode, HoverPlan, UndoHistory,
+    compute_component_properties, connected_components, dist_to_segment,
+    reconcile_fragment_ownership, validate_scene_valences, DrawingTool, HoverKind, HoverMode,
+    HoverPlan, UndoHistory, HIT_ARROW_DISTANCE, HIT_RECT_BORDER_DISTANCE,
 };
 use snapdraw_web_ui::chem_naming::{analyze_molecule, AtomInput, BondInput, MoleculeAnalysis};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -54,11 +55,15 @@ pub struct DrawerSession {
     pub selection_mode: SelectionMode,
     pub selected_atom_ids: BTreeSet<AtomId>,
     pub selected_text_ids: BTreeSet<String>,
+    pub selected_arrow_ids: BTreeSet<String>,
+    pub selected_rect_ids: BTreeSet<String>,
     pub selection_version: u32,
     pub bond_cycle_start: HashMap<BondId, DoubleOrient>,
     pub hover: HoverPlan,
     pub hovered_mol_id: Option<MoleculeId>,
     pub hovered_text_id: Option<String>,
+    pub hovered_arrow_id: Option<String>,
+    pub hovered_rect_id: Option<String>,
     pub hidden_molecules: HashSet<String>,
     pub last_pointer_world: Option<Point>,
     pub shift_held: bool,
@@ -140,11 +145,15 @@ impl DrawerSession {
             selection_mode: SelectionMode::Box,
             selected_atom_ids: BTreeSet::new(),
             selected_text_ids: BTreeSet::new(),
+            selected_arrow_ids: BTreeSet::new(),
+            selected_rect_ids: BTreeSet::new(),
             selection_version: 0,
             bond_cycle_start: HashMap::new(),
             hover: HoverPlan::empty(),
             hovered_mol_id: None,
             hovered_text_id: None,
+            hovered_arrow_id: None,
+            hovered_rect_id: None,
             hidden_molecules: HashSet::new(),
             last_pointer_world: None,
             shift_held: false,
@@ -338,6 +347,58 @@ impl DrawerSession {
         self.molecule_names = next_names;
     }
 
+    /// True when at least one atom, text annotation, arrow, or rectangle is selected.
+    #[must_use]
+    pub fn has_any_selection(&self) -> bool {
+        !self.selected_atom_ids.is_empty()
+            || !self.selected_text_ids.is_empty()
+            || !self.selected_arrow_ids.is_empty()
+            || !self.selected_rect_ids.is_empty()
+    }
+
+    /// Hit-test visible (non-hidden) arrows within `HIT_ARROW_DISTANCE`.
+    #[must_use]
+    pub fn hit_arrow_visible(&self, wx: f64, wy: f64) -> Option<String> {
+        let mut best: Option<&ArrowNode> = None;
+        let mut best_dist = HIT_ARROW_DISTANCE;
+        for arrow in self.scene.arrows.iter().rev() {
+            if self.hidden_molecules.contains(&arrow.id) {
+                continue;
+            }
+            let d = dist_to_segment(wx, wy, arrow.x1, arrow.y1, arrow.x2, arrow.y2);
+            if d <= best_dist {
+                best_dist = d;
+                best = Some(arrow);
+            }
+        }
+        best.map(|a| a.id.clone())
+    }
+
+    /// Hit-test visible (non-hidden) visual rectangle borders (excluding interiors) within `HIT_RECT_BORDER_DISTANCE`.
+    #[must_use]
+    pub fn hit_rect_border_visible(&self, wx: f64, wy: f64) -> Option<String> {
+        let mut best: Option<&VisualRectNode> = None;
+        let mut best_dist = HIT_RECT_BORDER_DISTANCE;
+        for rect in self.scene.rects.iter().rev() {
+            if self.hidden_molecules.contains(&rect.id) {
+                continue;
+            }
+            let rx0 = rect.x.min(rect.x + rect.width);
+            let rx1 = rect.x.max(rect.x + rect.width);
+            let ry0 = rect.y.min(rect.y + rect.height);
+            let ry1 = rect.y.max(rect.y + rect.height);
+            let d = dist_to_segment(wx, wy, rx0, ry0, rx1, ry0)
+                .min(dist_to_segment(wx, wy, rx0, ry1, rx1, ry1))
+                .min(dist_to_segment(wx, wy, rx0, ry0, rx0, ry1))
+                .min(dist_to_segment(wx, wy, rx1, ry0, rx1, ry1));
+            if d <= best_dist {
+                best_dist = d;
+                best = Some(rect);
+            }
+        }
+        best.map(|r| r.id.clone())
+    }
+
     fn prune_selection(&mut self) {
         let valid: HashSet<AtomId> = self.scene.atoms.iter().map(|a| a.id).collect();
         let before = self.selected_atom_ids.len();
@@ -347,12 +408,37 @@ impl DrawerSession {
         let before_texts = self.selected_text_ids.len();
         self.selected_text_ids
             .retain(|id| valid_texts.contains(id.as_str()));
+
+        let valid_arrows: HashSet<&str> = self.scene.arrows.iter().map(|a| a.id.as_str()).collect();
+        let before_arrows = self.selected_arrow_ids.len();
+        self.selected_arrow_ids
+            .retain(|id| valid_arrows.contains(id.as_str()));
+
+        let valid_rects: HashSet<&str> = self.scene.rects.iter().map(|r| r.id.as_str()).collect();
+        let before_rects = self.selected_rect_ids.len();
+        self.selected_rect_ids
+            .retain(|id| valid_rects.contains(id.as_str()));
+
         if self
             .hovered_text_id
             .as_deref()
             .is_some_and(|id| !valid_texts.contains(id))
         {
             self.hovered_text_id = None;
+        }
+        if self
+            .hovered_arrow_id
+            .as_deref()
+            .is_some_and(|id| !valid_arrows.contains(id))
+        {
+            self.hovered_arrow_id = None;
+        }
+        if self
+            .hovered_rect_id
+            .as_deref()
+            .is_some_and(|id| !valid_rects.contains(id))
+        {
+            self.hovered_rect_id = None;
         }
         if self
             .hovered_mol_id
@@ -369,8 +455,12 @@ impl DrawerSession {
             self.active_editing_text_id = None;
         }
 
-        if self.selected_atom_ids.len() != before || self.selected_text_ids.len() != before_texts {
-            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+        if self.selected_atom_ids.len() != before
+            || self.selected_text_ids.len() != before_texts
+            || self.selected_arrow_ids.len() != before_arrows
+            || self.selected_rect_ids.len() != before_rects
+        {
+            if !self.has_any_selection() {
                 self.custom_pivot = None;
             }
             self.selection_version = self.selection_version.wrapping_add(1);
@@ -463,12 +553,16 @@ impl DrawerSession {
         }
         self.selected_atom_ids.clear();
         self.selected_text_ids.clear();
+        self.selected_arrow_ids.clear();
+        self.selected_rect_ids.clear();
         self.custom_pivot = None;
         self.bond_cycle_start.clear();
         self.selection_version = self.selection_version.wrapping_add(1);
         self.interaction = InteractionState::Idle;
         self.active_editing_text_id = None;
         self.hovered_text_id = None;
+        self.hovered_arrow_id = None;
+        self.hovered_rect_id = None;
         self.hovered_mol_id = None;
         self.hover = HoverPlan::empty();
         self.after_scene_change(notify);

@@ -3,7 +3,7 @@ use super::{
     SelectionDragSession, SelectionMode, TextDragSession,
 };
 use crate::render_cache::RenderCache;
-use snapdraw_core::model::{AtomId, DoubleOrient, Point, SceneSnapshot};
+use snapdraw_core::model::{AtomId, DoubleOrient, MoleculeId, Point, SceneSnapshot};
 use snapdraw_core::scene::{
     apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components, hit_atom,
     hit_bond, lasso_select, plan_drag_grow_bond, plan_drag_grow_ring, plan_hover_with_cycle_state,
@@ -102,15 +102,102 @@ impl DrawerSession {
             .collect()
     }
 
+    fn arrows_in_rect(&self, [x1, y1, x2, y2]: [f64; 4]) -> Vec<String> {
+        let min_x = x1.min(x2);
+        let max_x = x1.max(x2);
+        let min_y = y1.min(y2);
+        let max_y = y1.max(y2);
+        self.scene
+            .arrows
+            .iter()
+            .filter(|a| !self.hidden_molecules.contains(&a.id))
+            .filter(|a| {
+                a.x1.max(a.x2) >= min_x
+                    && a.x1.min(a.x2) <= max_x
+                    && a.y1.max(a.y2) >= min_y
+                    && a.y1.min(a.y2) <= max_y
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    fn rects_in_rect(&self, [x1, y1, x2, y2]: [f64; 4]) -> Vec<String> {
+        let min_x = x1.min(x2);
+        let max_x = x1.max(x2);
+        let min_y = y1.min(y2);
+        let max_y = y1.max(y2);
+        self.scene
+            .rects
+            .iter()
+            .filter(|r| !self.hidden_molecules.contains(&r.id))
+            .filter(|r| {
+                let rx0 = r.x.min(r.x + r.width);
+                let rx1 = r.x.max(r.x + r.width);
+                let ry0 = r.y.min(r.y + r.height);
+                let ry1 = r.y.max(r.y + r.height);
+                rx1 >= min_x && rx0 <= max_x && ry1 >= min_y && ry0 <= max_y
+            })
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    fn arrows_in_lasso(&self, pts: &[f64]) -> Vec<String> {
+        let Some(poly) = Self::lasso_poly_points(pts) else {
+            return Vec::new();
+        };
+        self.scene
+            .arrows
+            .iter()
+            .filter(|a| !self.hidden_molecules.contains(&a.id))
+            .filter(|a| {
+                let mx = 0.5 * (a.x1 + a.x2);
+                let my = 0.5 * (a.y1 + a.y2);
+                point_in_polygon(mx, my, &poly)
+                    || point_in_polygon(a.x1, a.y1, &poly)
+                    || point_in_polygon(a.x2, a.y2, &poly)
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    fn rects_in_lasso(&self, pts: &[f64]) -> Vec<String> {
+        let Some(poly) = Self::lasso_poly_points(pts) else {
+            return Vec::new();
+        };
+        self.scene
+            .rects
+            .iter()
+            .filter(|r| !self.hidden_molecules.contains(&r.id))
+            .filter(|r| {
+                let rx0 = r.x.min(r.x + r.width);
+                let rx1 = r.x.max(r.x + r.width);
+                let ry0 = r.y.min(r.y + r.height);
+                let ry1 = r.y.max(r.y + r.height);
+                let cx = 0.5 * (rx0 + rx1);
+                let cy = 0.5 * (ry0 + ry1);
+                point_in_polygon(cx, cy, &poly)
+                    || point_in_polygon(rx0, ry0, &poly)
+                    || point_in_polygon(rx1, ry0, &poly)
+                    || point_in_polygon(rx1, ry1, &poly)
+                    || point_in_polygon(rx0, ry1, &poly)
+            })
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
     fn apply_enclosed_selection(
         &mut self,
         enclosed_atoms: Vec<AtomId>,
         enclosed_texts: Vec<String>,
+        enclosed_arrows: Vec<String>,
+        enclosed_rects: Vec<String>,
         shift: bool,
     ) {
         if !shift {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
             self.custom_pivot = None;
         }
         for id in enclosed_atoms {
@@ -118,6 +205,12 @@ impl DrawerSession {
         }
         for tid in enclosed_texts {
             self.selected_text_ids.insert(tid);
+        }
+        for aid in enclosed_arrows {
+            self.selected_arrow_ids.insert(aid);
+        }
+        for rid in enclosed_rects {
+            self.selected_rect_ids.insert(rid);
         }
         self.selection_version = self.selection_version.wrapping_add(1);
     }
@@ -143,6 +236,24 @@ impl DrawerSession {
         }
     }
 
+    #[must_use]
+    pub fn arrows_inside_drag_selection(&self) -> Vec<String> {
+        match &self.interaction {
+            InteractionState::Marquee { rect } => self.arrows_in_rect(*rect),
+            InteractionState::Lasso { points } => self.arrows_in_lasso(points),
+            _ => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn rects_inside_drag_selection(&self) -> Vec<String> {
+        match &self.interaction {
+            InteractionState::Marquee { rect } => self.rects_in_rect(*rect),
+            InteractionState::Lasso { points } => self.rects_in_lasso(points),
+            _ => Vec::new(),
+        }
+    }
+
     fn connected_component_of(&self, atom_id: AtomId) -> Vec<AtomId> {
         for comp in connected_components(&self.scene) {
             if comp.contains(&atom_id) {
@@ -157,7 +268,7 @@ impl DrawerSession {
             if !self.selected_atom_ids.remove(&atom_id) {
                 self.selected_atom_ids.insert(atom_id);
             }
-            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+            if !self.has_any_selection() {
                 self.custom_pivot = None;
             }
             self.selection_version = self.selection_version.wrapping_add(1);
@@ -168,7 +279,7 @@ impl DrawerSession {
             let comp_set: BTreeSet<AtomId> = comp.iter().copied().collect();
             if self.selected_atom_ids == comp_set {
                 self.selected_atom_ids.clear();
-                if self.selected_text_ids.is_empty() {
+                if !self.has_any_selection() {
                     self.custom_pivot = None;
                 }
             } else {
@@ -183,7 +294,30 @@ impl DrawerSession {
             if !self.selected_text_ids.remove(text_id) {
                 self.selected_text_ids.insert(text_id.to_owned());
             }
-            if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
+            if !self.has_any_selection() {
+                self.custom_pivot = None;
+            }
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+    }
+
+    fn handle_modifier_shape_click(
+        &mut self,
+        id: &str,
+        is_arrow: bool,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        if ctrl_or_meta || shift {
+            let set = if is_arrow {
+                &mut self.selected_arrow_ids
+            } else {
+                &mut self.selected_rect_ids
+            };
+            if !set.remove(id) {
+                set.insert(id.to_owned());
+            }
+            if !self.has_any_selection() {
                 self.custom_pivot = None;
             }
             self.selection_version = self.selection_version.wrapping_add(1);
@@ -205,11 +339,32 @@ impl DrawerSession {
             .filter(|t| self.selected_text_ids.contains(&t.id))
             .map(|t| (t.id.clone(), Point::new(t.x, t.y)))
             .collect();
+        let origin_arrows = self
+            .scene
+            .arrows
+            .iter()
+            .filter(|a| self.selected_arrow_ids.contains(&a.id))
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    (Point::new(a.x1, a.y1), Point::new(a.x2, a.y2)),
+                )
+            })
+            .collect();
+        let origin_rects = self
+            .scene
+            .rects
+            .iter()
+            .filter(|r| self.selected_rect_ids.contains(&r.id))
+            .map(|r| (r.id.clone(), Point::new(r.x, r.y)))
+            .collect();
         self.interaction = InteractionState::SelectionDrag(SelectionDragSession {
             start_x: wx,
             start_y: wy,
             origin_atoms,
             origin_texts,
+            origin_arrows,
+            origin_rects,
             moved: false,
         });
     }
@@ -246,6 +401,10 @@ impl DrawerSession {
             if matches!(tool, DrawingTool::Eraser) {
                 if let Some(tid) = self.hit_text(wx, wy) {
                     let _ = self.delete_text(&tid);
+                } else if let Some(aid) = self.hit_arrow_visible(wx, wy) {
+                    self.delete_molecule(&MoleculeId::new(&aid));
+                } else if let Some(rid) = self.hit_rect_border_visible(wx, wy) {
+                    self.delete_molecule(&MoleculeId::new(&rid));
                 }
             }
         }
@@ -333,13 +492,29 @@ impl DrawerSession {
             return;
         }
         self.hover = self.compute_hover_at(wx, wy);
-        self.hovered_text_id =
-            if self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none() {
-                self.hit_text(wx, wy)
+        let no_mol_target =
+            self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none();
+        self.hovered_text_id = if no_mol_target {
+            self.hit_text(wx, wy)
+        } else {
+            None
+        };
+        self.hovered_arrow_id = if no_mol_target && self.hovered_text_id.is_none() {
+            self.hit_arrow_visible(wx, wy)
+        } else {
+            None
+        };
+        self.hovered_rect_id =
+            if no_mol_target && self.hovered_text_id.is_none() && self.hovered_arrow_id.is_none() {
+                self.hit_rect_border_visible(wx, wy)
             } else {
                 None
             };
-        if self.active_tool == "eraser" && self.hovered_text_id.is_some() {
+        if self.active_tool == "eraser"
+            && (self.hovered_text_id.is_some()
+                || self.hovered_arrow_id.is_some()
+                || self.hovered_rect_id.is_some())
+        {
             self.hover.kind = HoverKind::Eraser;
         }
     }
@@ -458,7 +633,15 @@ impl DrawerSession {
                     let enclosed_atoms =
                         box_select(&self.scene, rect[0], rect[1], rect[2], rect[3]);
                     let enclosed_texts = self.texts_in_rect(rect);
-                    self.apply_enclosed_selection(enclosed_atoms, enclosed_texts, shift);
+                    let enclosed_arrows = self.arrows_in_rect(rect);
+                    let enclosed_rects = self.rects_in_rect(rect);
+                    self.apply_enclosed_selection(
+                        enclosed_atoms,
+                        enclosed_texts,
+                        enclosed_arrows,
+                        enclosed_rects,
+                        shift,
+                    );
                 }
             }
             InteractionState::Lasso { points } => {
@@ -466,7 +649,15 @@ impl DrawerSession {
                     let enclosed_atoms = Self::lasso_poly_points(&points)
                         .map_or_else(Vec::new, |poly| lasso_select(&self.scene, &poly));
                     let enclosed_texts = self.texts_in_lasso(&points);
-                    self.apply_enclosed_selection(enclosed_atoms, enclosed_texts, shift);
+                    let enclosed_arrows = self.arrows_in_lasso(&points);
+                    let enclosed_rects = self.rects_in_lasso(&points);
+                    self.apply_enclosed_selection(
+                        enclosed_atoms,
+                        enclosed_texts,
+                        enclosed_arrows,
+                        enclosed_rects,
+                        shift,
+                    );
                 }
             }
         }
@@ -548,9 +739,13 @@ impl DrawerSession {
         }
         // Empty-canvas drag in any remaining mode triggers the user's active selection mode
         // (Box or Lasso), while a plain click (< 6 px drag) still runs commit_single_click.
+        let eraser_hits_shape = self.active_tool == "eraser"
+            && (self.hit_arrow_visible(wx, wy).is_some()
+                || self.hit_rect_border_visible(wx, wy).is_some());
         if hit_atom(&self.scene, wx, wy).is_none()
             && hit_bond(&self.scene, wx, wy).is_none()
             && self.hit_text(wx, wy).is_none()
+            && !eraser_hits_shape
         {
             self.interaction = InteractionState::PendingEmptyCanvasDrag {
                 start: Point::new(wx, wy),
@@ -578,6 +773,14 @@ impl DrawerSession {
         }
         if let Some(text_id) = self.hit_text(wx, wy) {
             self.handle_select_text_down(text_id, wx, wy, shift, ctrl_or_meta);
+            return true;
+        }
+        if let Some(arrow_id) = self.hit_arrow_visible(wx, wy) {
+            self.handle_select_shape_down(arrow_id, true, wx, wy, shift, ctrl_or_meta);
+            return true;
+        }
+        if let Some(rect_id) = self.hit_rect_border_visible(wx, wy) {
+            self.handle_select_shape_down(rect_id, false, wx, wy, shift, ctrl_or_meta);
             return true;
         }
         if let Some(bond) = hit_bond(&self.scene, wx, wy).cloned() {
@@ -617,6 +820,8 @@ impl DrawerSession {
         if !self.selected_atom_ids.contains(&atom_id) {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
             self.custom_pivot = None;
             self.selected_atom_ids.insert(atom_id);
             self.selection_version = self.selection_version.wrapping_add(1);
@@ -657,6 +862,8 @@ impl DrawerSession {
         if !(self.selected_atom_ids.contains(&a) && self.selected_atom_ids.contains(&b)) {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
             self.custom_pivot = None;
             self.selected_atom_ids.insert(a);
             self.selected_atom_ids.insert(b);
@@ -683,8 +890,52 @@ impl DrawerSession {
         if !self.selected_text_ids.contains(&text_id) {
             self.selected_atom_ids.clear();
             self.selected_text_ids.clear();
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
             self.custom_pivot = None;
             self.selected_text_ids.insert(text_id);
+            self.selection_version = self.selection_version.wrapping_add(1);
+        }
+        self.begin_selection_drag(wx, wy);
+    }
+
+    fn handle_select_shape_down(
+        &mut self,
+        shape_id: String,
+        is_arrow: bool,
+        wx: f64,
+        wy: f64,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
+        if shift || ctrl_or_meta {
+            self.handle_modifier_shape_click(&shape_id, is_arrow, shift, ctrl_or_meta);
+            let now_selected = if is_arrow {
+                self.selected_arrow_ids.contains(&shape_id)
+            } else {
+                self.selected_rect_ids.contains(&shape_id)
+            };
+            if shift && now_selected {
+                self.begin_selection_drag(wx, wy);
+            }
+            return;
+        }
+        let already_selected = if is_arrow {
+            self.selected_arrow_ids.contains(&shape_id)
+        } else {
+            self.selected_rect_ids.contains(&shape_id)
+        };
+        if !already_selected {
+            self.selected_atom_ids.clear();
+            self.selected_text_ids.clear();
+            self.selected_arrow_ids.clear();
+            self.selected_rect_ids.clear();
+            self.custom_pivot = None;
+            if is_arrow {
+                self.selected_arrow_ids.insert(shape_id);
+            } else {
+                self.selected_rect_ids.insert(shape_id);
+            }
             self.selection_version = self.selection_version.wrapping_add(1);
         }
         self.begin_selection_drag(wx, wy);
@@ -846,6 +1097,20 @@ fn step_selection_drag(
         if let Some(orig) = sel_drag.origin_texts.get(&txt.id) {
             txt.x = orig.x + dx;
             txt.y = orig.y + dy;
+        }
+    }
+    for arr in &mut scene.arrows {
+        if let Some((o1, o2)) = sel_drag.origin_arrows.get(&arr.id) {
+            arr.x1 = o1.x + dx;
+            arr.y1 = o1.y + dy;
+            arr.x2 = o2.x + dx;
+            arr.y2 = o2.y + dy;
+        }
+    }
+    for rect in &mut scene.rects {
+        if let Some(orig) = sel_drag.origin_rects.get(&rect.id) {
+            rect.x = orig.x + dx;
+            rect.y = orig.y + dy;
         }
     }
     *scene_revision = scene_revision.wrapping_add(1);

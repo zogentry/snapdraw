@@ -3,10 +3,7 @@
 use crate::dom_listener::Listener as DomListener;
 use crate::drawing_tools::{DrawingTools, Tool};
 use js_sys::{Array, Function};
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{prelude::*, JsCast};
 use web_sys::{
     Document, Element, Event, HtmlButtonElement, HtmlElement, HtmlTemplateElement, KeyboardEvent,
@@ -14,7 +11,6 @@ use web_sys::{
 };
 
 type UiResult<T> = Result<T, JsValue>;
-type Listener = Closure<dyn FnMut(Event)>;
 const BUTTON: &str = "flex items-center justify-center rounded-sm w-8 h-8 transition-[background-color,box-shadow] duration-200 ease-in-out cursor-pointer hover:bg-[var(--hover)] active:bg-[var(--active)]";
 const OVERFLOW_BUTTON: &str = "flex items-center justify-center rounded-sm w-8 h-8 shrink-0 ml-auto transition-[background-color,box-shadow] duration-200 ease-in-out cursor-pointer hover:bg-[var(--hover)] active:bg-[var(--active)]";
 const DOTS_THREE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\" fill=\"currentColor\" width=\"20\" height=\"20\" class=\"w-5 h-5\" aria-hidden=\"true\"><circle cx=\"60\" cy=\"128\" r=\"16\"/><circle cx=\"128\" cy=\"128\" r=\"16\"/><circle cx=\"196\" cy=\"128\" r=\"16\"/></svg>";
@@ -23,7 +19,7 @@ const DOTS_THREE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=
 extern "C" {
     #[wasm_bindgen(extends=Function,typescript_type="(tool: DrawingToolName) => void")]
     pub type ChooseTool;
-    #[wasm_bindgen(extends=Function,typescript_type="(action: 'periodic-table' | 'ring-templates' | 'select-box' | 'select-lasso' | 'create-arrow') => void")]
+    #[wasm_bindgen(extends=Function,typescript_type="(action: 'periodic-table' | 'ring-templates' | 'select-box' | 'select-lasso' | 'create-arrow' | 'create-visual-arrow' | 'create-visual-rect') => void")]
     pub type ToolbarAction;
     #[wasm_bindgen(extends=Function,typescript_type="(element: string, dark: boolean) => string")]
     pub type AtomColor;
@@ -34,106 +30,52 @@ fn find(parent: &Element, selector: &str) -> UiResult<Element> {
         .ok_or_else(|| format!("Missing toolbar control {selector}").into())
 }
 
-struct Hint {
-    window: web_sys::Window,
-    anchor: Element,
-    body: Element,
-    timer: Rc<Cell<Option<i32>>>,
-    enter: Listener,
-    leave: Listener,
-    _show: Closure<dyn FnMut()>,
-}
-impl Hint {
-    fn new(doc: &Document, anchor: &Element) -> UiResult<Self> {
-        let window = doc.default_view().ok_or("Toolbar has no window")?;
-        let body = doc.create_element("div")?;
-        body.set_class_name("fixed z-[9999] rounded-xl border bg-elevated px-3 py-1.5 text-sm text-popover-foreground shadow-lg whitespace-nowrap pointer-events-none border-border -translate-x-1/2");
-        body.set_text_content(Some("Visual Shapes — Coming Soon"));
-        let timer = Rc::new(Cell::new(None));
-        let show: Closure<dyn FnMut()> = Closure::wrap(Box::new({
-            let anchor = anchor.clone();
-            let body = body.clone();
-            let doc = doc.clone();
-            let timer = timer.clone();
-            move || {
-                timer.set(None);
-                if !anchor.is_connected() {
-                    return;
-                }
-                let rect = anchor.get_bounding_client_rect();
-                body.set_attribute(
-                    "style",
-                    &format!(
-                        "left:{}px;top:{}px",
-                        rect.left() + rect.width() / 2.,
-                        rect.bottom() + 8.
-                    ),
-                )
-                .unwrap_throw();
-                if let Some(host) = doc.body() {
-                    host.append_child(&body).unwrap_throw();
-                }
-            }
-        }));
-        let enter: Listener = Closure::wrap(Box::new({
-            let timer = timer.clone();
-            let window = window.clone();
-            let show: Function = show.as_ref().unchecked_ref::<Function>().clone();
-            move |_: Event| {
-                if let Some(old) = timer.take() {
-                    window.clear_timeout_with_handle(old);
-                }
-                timer.set(Some(
-                    window
-                        .set_timeout_with_callback_and_timeout_and_arguments_0(&show, 300)
-                        .unwrap_throw(),
-                ));
-            }
-        }));
-        let leave: Listener = Closure::wrap(Box::new({
-            let body = body.clone();
-            let timer = timer.clone();
-            let window = window.clone();
-            move |_: Event| {
-                if let Some(old) = timer.take() {
-                    window.clear_timeout_with_handle(old);
-                }
-                body.remove();
-            }
-        }));
-        let hint = Self {
-            window,
-            anchor: anchor.clone(),
-            body,
-            timer,
-            enter,
-            leave,
-            _show: show,
-        };
-        anchor
-            .add_event_listener_with_callback("mouseenter", hint.enter.as_ref().unchecked_ref())?;
-        anchor
-            .add_event_listener_with_callback("mouseleave", hint.leave.as_ref().unchecked_ref())?;
-        Ok(hint)
+fn build_visual_shapes_menu(doc: &Document) -> UiResult<HtmlElement> {
+    let menu: HtmlElement = doc.create_element("div")?.dyn_into()?;
+    menu.set_attribute("role", "menu")?;
+    menu.set_attribute("aria-label", "Visual Shapes")?;
+    menu.set_attribute("data-testid", "visual-shapes-menu")?;
+    menu.set_class_name(
+        "absolute top-full left-0 mt-1 bg-elevated border border-frame rounded-md shadow-lg z-[60] py-1 min-w-[164px]",
+    );
+    menu.set_attribute(
+        "style",
+        "display: none; min-width: 164px; background-color: var(--elevated); border-color: var(--frame-border); color: var(--foreground, var(--text-primary));",
+    )?;
+    for (testid, action, label, icon_svg) in [
+        (
+            "shape-insert-arrow",
+            "create-visual-arrow",
+            "Reaction Arrow",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="20" y2="12"/><polyline points="15 7 20 12 15 17"/></svg>"#,
+        ),
+        (
+            "shape-insert-rect",
+            "create-visual-rect",
+            "Highlight Box",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-dasharray="4 2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/></svg>"#,
+        ),
+    ] {
+        let item: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
+        item.set_type("button");
+        item.set_attribute("role", "menuitem")?;
+        item.set_attribute("data-testid", testid)?;
+        item.set_attribute("data-shape-action", action)?;
+        item.set_class_name(
+            "w-full px-3 py-1.5 text-left text-xs hover:bg-muted/50 flex items-center gap-2 cursor-pointer text-foreground",
+        );
+        let icon = doc.create_element("span")?;
+        icon.set_class_name("inline-flex items-center flex-shrink-0 text-accent");
+        icon.set_inner_html(icon_svg);
+        let text = doc.create_element("span")?;
+        text.set_text_content(Some(label));
+        item.append_child(&icon)?;
+        item.append_child(&text)?;
+        menu.append_child(&item)?;
     }
-    fn hide(&self) {
-        if let Some(old) = self.timer.take() {
-            self.window.clear_timeout_with_handle(old);
-        }
-        self.body.remove();
-    }
+    Ok(menu)
 }
-impl Drop for Hint {
-    fn drop(&mut self) {
-        self.hide();
-        let _ = self
-            .anchor
-            .remove_event_listener_with_callback("mouseenter", self.enter.as_ref().unchecked_ref());
-        let _ = self
-            .anchor
-            .remove_event_listener_with_callback("mouseleave", self.leave.as_ref().unchecked_ref());
-    }
-}
+
 fn mark_with_base(button: &Element, base_cls: &str, active: bool) -> UiResult<()> {
     let pressed = if active { "true" } else { "false" };
     if button.get_attribute("aria-pressed").as_deref() != Some(pressed) {
@@ -355,7 +297,8 @@ pub struct ChemistryToolbar {
     lasso_icon: Element,
     arrow: Element,
     placeholder: Element,
-    hint: Hint,
+    shapes_btn: HtmlButtonElement,
+    shapes_menu: HtmlElement,
     overflow: Rc<RefCell<OverflowState>>,
     resize_observer: Option<ResizeObserver>,
     _resize_closure: Closure<dyn FnMut(Array)>,
@@ -537,14 +480,94 @@ impl ChemistryToolbar {
                 },
             )?);
         }
+        let shapes_btn: HtmlButtonElement =
+            find(&placeholder, "[data-visual-shapes-trigger]")?.dyn_into()?;
+        let shapes_menu = build_visual_shapes_menu(&doc)?;
+        placeholder.append_child(&shapes_menu)?;
+        {
+            let sm = shapes_menu.clone();
+            let sb = shapes_btn.clone();
+            listeners.push(DomListener::attach(
+                shapes_btn.as_ref(),
+                "click",
+                move |e: Event| {
+                    e.stop_propagation();
+                    let is_open = sm.style().get_property_value("display").as_deref() != Ok("none");
+                    let next = !is_open;
+                    let _ = sm
+                        .style()
+                        .set_property("display", if next { "block" } else { "none" });
+                    let _ = sb.set_attribute("aria-expanded", if next { "true" } else { "false" });
+                    Ok(())
+                },
+            )?);
+        }
+        {
+            let sm = shapes_menu.clone();
+            let sb = shapes_btn.clone();
+            let action_c = action.clone();
+            listeners.push(DomListener::attach(
+                shapes_menu.as_ref(),
+                "click",
+                move |e: Event| {
+                    e.stop_propagation();
+                    let Some(target) = e.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+                        return Ok(());
+                    };
+                    let Some(btn) = target.closest("[data-shape-action]")? else {
+                        return Ok(());
+                    };
+                    let _ = sm.style().set_property("display", "none");
+                    let _ = sb.set_attribute("aria-expanded", "false");
+                    if let Some(act) = btn.get_attribute("data-shape-action") {
+                        let _ = action_c.call1(&JsValue::UNDEFINED, &act.into());
+                    }
+                    Ok(())
+                },
+            )?);
+        }
+        {
+            let sb_el: Element = shapes_btn.clone().into();
+            let sm_el: Element = shapes_menu.clone().into();
+            let sm = shapes_menu.clone();
+            let sb = shapes_btn.clone();
+            listeners.push(DomListener::capture(
+                doc.as_ref(),
+                "pointerdown",
+                move |e: Event| {
+                    let inside = e
+                        .target()
+                        .and_then(|t| t.dyn_into::<Node>().ok())
+                        .is_some_and(|node| {
+                            sb_el.contains(Some(&node)) || sm_el.contains(Some(&node))
+                        });
+                    if !inside && sm.style().get_property_value("display").as_deref() != Ok("none")
+                    {
+                        let _ = sm.style().set_property("display", "none");
+                        let _ = sb.set_attribute("aria-expanded", "false");
+                    }
+                    Ok(())
+                },
+            )?);
+        }
         {
             let ov = Rc::clone(&overflow);
+            let sm = shapes_menu.clone();
+            let sb = shapes_btn.clone();
             listeners.push(DomListener::capture(
                 doc.as_ref(),
                 "keydown",
                 move |e: Event| {
                     if let Some(ke) = e.dyn_ref::<KeyboardEvent>() {
                         if ke.key() == "Escape" {
+                            if sm.style().get_property_value("display").as_deref() != Ok("none") {
+                                let _ = sm.style().set_property("display", "none");
+                                let _ = sb.set_attribute("aria-expanded", "false");
+                                ke.prevent_default();
+                                ke.stop_propagation();
+                                ke.stop_immediate_propagation();
+                                return Ok(());
+                            }
                             let mut st = ov.borrow_mut();
                             if st.open {
                                 st.close_menu();
@@ -578,7 +601,6 @@ impl ChemistryToolbar {
             row: find(root, "[data-canvas-tools]")?,
             grid_icon: find(&picker, "svg")?,
             box_icon: find(&selection, "svg")?,
-            hint: Hint::new(&doc, &placeholder)?,
             overflow,
             resize_observer: Some(observer),
             _resize_closure: resize_closure,
@@ -590,6 +612,8 @@ impl ChemistryToolbar {
             selection,
             lasso_icon,
             placeholder,
+            shapes_btn,
+            shapes_menu,
             act: tools.active.clone(),
             color,
             last_dark: None,
@@ -686,7 +710,8 @@ impl ChemistryToolbar {
         arrow_button.set_disabled(has_arrow);
         find(&self.arrow, "span")?.set_class_name(if has_arrow { "opacity-40" } else { "" });
         if !show_placeholder {
-            self.hint.hide();
+            let _ = self.shapes_menu.style().set_property("display", "none");
+            let _ = self.shapes_btn.set_attribute("aria-expanded", "false");
         }
         let mut before = None;
         slot(&self.row, &self.placeholder, show_placeholder, &mut before)?;

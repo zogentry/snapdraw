@@ -19,8 +19,10 @@ pub mod session;
 pub use drawer::SnapChemDrawer;
 pub use export::{
     component_to_mol_block, count_scene_scope, export_scene_cdxml, export_scene_mol_v2000,
-    export_scene_png_svg, export_scene_sdf, export_scene_smiles, export_scene_svg,
-    export_scene_svg_scoped, export_scene_svg_with_stereo, format_copy_toast,
+    export_scene_png_svg, export_scene_png_svg_with_shapes,
+    export_scene_png_svg_with_shapes_and_stereo, export_scene_sdf, export_scene_smiles,
+    export_scene_svg, export_scene_svg_scoped, export_scene_svg_with_shapes,
+    export_scene_svg_with_shapes_and_stereo, export_scene_svg_with_stereo, format_copy_toast,
     register_drawer_codecs, resolve_svg_export_scope, CdxmlCodec, ExportScope, MolV2000Codec,
     SdfCodec, SmilesCodec, SvgCodec, PNG_EXPORT_STROKE_HEX,
 };

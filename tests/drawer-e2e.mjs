@@ -1570,6 +1570,117 @@ try {
   const stereoOff = await page.evaluate(() => window.snapdraw.snapshot().stereoLabels || []);
   assert.equal(stereoOff.length, 0, 'disabling stereo labels clears telemetry and canvas descriptors');
 
+  // 15. First-class shape system: Visual Shapes toolbar popover, sidebar rows & visibility, border-vs-interior hit-testing, transforms & SVG export
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+  });
+  const shapesBtn = page.getByTestId('visual-shapes-btn');
+  const shapesMenu = page.getByTestId('visual-shapes-menu');
+  await shapesBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await shapesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-arrow').click();
+  await shapesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-rect').click();
+  await shapesMenu.waitFor({ state: 'hidden', timeout: 5000 });
+
+  const afterPopoverShapes = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterPopoverShapes.arrowCount, 1, 'Visual Shapes -> Reaction Arrow must insert arrow');
+  assert.equal(afterPopoverShapes.rectCount, 1, 'Visual Shapes -> Highlight Box must insert rect');
+
+  // Verify sidebar shows Highlight Box and visibility eye button toggles cleanly
+  const projectTable = page.getByTestId('project-table');
+  const sidebarText = await projectTable.innerText();
+  assert.ok(sidebarText.includes('Highlight Box'), `expected Highlight Box in sidebar, got "${sidebarText}"`);
+  const rectId0 = afterPopoverShapes.rects[0].id;
+  const rectVisBtn = page.getByTestId(`visibility-item-${rectId0}`);
+  await rectVisBtn.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await rectVisBtn.getAttribute('title'), 'Hide from canvas');
+  await rectVisBtn.click();
+  assert.equal(await rectVisBtn.getAttribute('title'), 'Show on canvas');
+  await rectVisBtn.click();
+  assert.equal(await rectVisBtn.getAttribute('title'), 'Hide from canvas');
+
+  // Draw benzene inside a wrapping Highlight Box + Reaction Arrow and verify border-vs-interior selection & transforms
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.reset', {});
+  });
+  await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.click(canvasBox.x + 280, canvasBox.y + 220);
+  await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('selection.set', { atomIds: s.atoms.map(a => a.id) });
+  });
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-rect').click();
+  await shapesBtn.click();
+  await shapesMenu.waitFor({ state: 'visible', timeout: 5000 });
+  await page.getByTestId('shape-insert-arrow').click();
+
+  const schemeSnap = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(schemeSnap.atoms.length, 6);
+  assert.equal(schemeSnap.rectCount, 1);
+  assert.equal(schemeSnap.arrowCount, 1);
+  const innerAtomPt = schemeSnap.atoms[0];
+  const rectObj = schemeSnap.rects[0];
+  const arrObj = schemeSnap.arrows[0];
+
+  await page.locator('[data-action="selection"]').click();
+  // Interior click on inner atom hits atom, NOT enclosing rect
+  await page.mouse.click(innerAtomPt.screenX, innerAtomPt.screenY);
+  const afterInnerClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(afterInnerClick.selectedAtomIds, [innerAtomPt.id], 'interior click must select atom');
+  assert.deepEqual(afterInnerClick.selectedRectIds, [], 'interior click must not select enclosing rect');
+
+  // Border click on left edge of Highlight Box selects rect and shows Delete button
+  const vp = afterInnerClick.viewport;
+  const borderScreenX = canvasBox.x + rectObj.x * vp.scale + vp.panX;
+  const borderScreenY = canvasBox.y + (rectObj.y + rectObj.height * 0.5) * vp.scale + vp.panY;
+  await page.mouse.click(borderScreenX, borderScreenY);
+  const afterBorderClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(afterBorderClick.selectedRectIds, [rectObj.id], 'border click must select rect');
+  assert.deepEqual(afterBorderClick.selectedAtomIds, [], 'border click must deselect inner atom');
+
+  // Keyboard nudge shifts selected rect; Shift-click arrow + rotate + Delete + Undo restores both
+  await page.keyboard.press('ArrowRight');
+  const afterRectNudge = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.ok(afterRectNudge.rects[0].x > rectObj.x, 'ArrowRight must nudge selected rect');
+
+  const vp2 = afterRectNudge.viewport;
+  const arrMidScreenX = canvasBox.x + 0.5 * (arrObj.x1 + arrObj.x2) * vp2.scale + vp2.panX;
+  const arrMidScreenY = canvasBox.y + 0.5 * (arrObj.y1 + arrObj.y2) * vp2.scale + vp2.panY;
+  await page.keyboard.down('Shift');
+  await page.mouse.click(arrMidScreenX, arrMidScreenY);
+  await page.keyboard.up('Shift');
+  const afterShiftArrow = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.deepEqual(afterShiftArrow.selectedRectIds, [rectObj.id]);
+  assert.deepEqual(afterShiftArrow.selectedArrowIds, [arrObj.id]);
+  await page.getByTestId('transform-rotate').waitFor({ state: 'visible', timeout: 5000 });
+
+  await page.keyboard.press('Delete');
+  const afterShapeDelete = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterShapeDelete.rectCount, 0);
+  assert.equal(afterShapeDelete.arrowCount, 0);
+  await page.keyboard.press(`${mod}+z`);
+  const afterShapeUndo = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterShapeUndo.rectCount, 1);
+  assert.equal(afterShapeUndo.arrowCount, 1);
+
+  const shapeExportSvg = await page.evaluate(() => {
+    window.snapdraw.execute('selection.set', { clear: true });
+    return window.snapdraw.exportSvg();
+  });
+  assert.ok(shapeExportSvg.includes('<rect '), 'full SVG export must include VisualRectNode');
+  assert.ok(shapeExportSvg.includes('<polygon '), 'full SVG export must include arrow head polygon');
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);

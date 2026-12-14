@@ -3937,3 +3937,375 @@ fn paste_clipboard_positions_at_top_left_viewport_and_auto_selects() {
         assert!(!sess.selected_atom_ids.contains(aid));
     }
 }
+
+#[test]
+fn first_class_shapes_selection_transforms_sidebar_and_export() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    // Place benzene at (300, 220) inside a Highlight Box enclosing it, plus a Reaction Arrow.
+    sess.set_tool("ring-6").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        300.0,
+        220.0,
+        300.0,
+        220.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 300.0, 220.0, 300.0, 220.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 6);
+    let inner_atom = sess.scene.atoms[0].clone();
+
+    let rect_res = sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({ "x": 240.0, "y": 160.0, "width": 120.0, "height": 120.0, "label": "Highlight" }),
+    );
+    assert!(rect_res.ok);
+    let arrow_res =
+        sess.execute_drawer_command("arrow.insertDefault", &json!({ "x": 400.0, "y": 220.0 }));
+    assert!(arrow_res.ok);
+    assert_eq!(sess.scene.rects.len(), 1);
+    assert_eq!(sess.scene.arrows.len(), 1);
+    let rect_id = sess.scene.rects[0].id.clone();
+    let arrow_id = sess.scene.arrows[0].id.clone();
+
+    // 1. Pure-Rust border/arrow hit-testing: interior hits inner atom, rect border hits rect, arrow hits arrow.
+    assert!(snapdraw_core::scene::hit_rect_border_within(
+        &sess.scene,
+        inner_atom.x,
+        inner_atom.y,
+        7.0
+    )
+    .is_none());
+    assert_eq!(
+        snapdraw_core::scene::hit_rect_border_within(&sess.scene, 242.0, 200.0, 7.0)
+            .map(|r| r.id.as_str()),
+        Some(rect_id.as_str())
+    );
+    let arr_mid_x = 0.5 * (sess.scene.arrows[0].x1 + sess.scene.arrows[0].x2);
+    let arr_mid_y = sess.scene.arrows[0].y1;
+    assert_eq!(
+        snapdraw_core::scene::hit_arrow_within(&sess.scene, arr_mid_x, arr_mid_y + 4.0, 8.0)
+            .map(|a| a.id.as_str()),
+        Some(arrow_id.as_str())
+    );
+
+    // 2. Select mode: clicking inner atom selects atom (NOT rect); clicking rect border selects rect.
+    sess.set_tool("select").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        inner_atom.x,
+        inner_atom.y,
+        inner_atom.x,
+        inner_atom.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        inner_atom.x,
+        inner_atom.y,
+        inner_atom.x,
+        inner_atom.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.selected_atom_ids.contains(&inner_atom.id));
+    assert!(
+        sess.selected_rect_ids.is_empty(),
+        "interior click on atom must not select enclosing rect"
+    );
+
+    sess.handle_pointer(
+        PointerKind::Down,
+        241.0,
+        190.0,
+        241.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 241.0, 190.0, 241.0, 190.0, 0, false, false);
+    assert!(sess.selected_atom_ids.is_empty());
+    assert!(
+        sess.selected_rect_ids.contains(&rect_id),
+        "rect border click must select rect"
+    );
+
+    // Shift-click arrow adds arrow to selection alongside rect.
+    sess.handle_pointer(
+        PointerKind::Down,
+        arr_mid_x,
+        arr_mid_y,
+        arr_mid_x,
+        arr_mid_y,
+        0,
+        true,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        arr_mid_x,
+        arr_mid_y,
+        arr_mid_x,
+        arr_mid_y,
+        0,
+        true,
+        false,
+    );
+    assert!(sess.selected_rect_ids.contains(&rect_id));
+    assert!(sess.selected_arrow_ids.contains(&arrow_id));
+
+    // Marquee & Lasso also select shapes.
+    assert!(sess.handle_key_down("Escape", false, false, false));
+    assert!(!sess.has_any_selection());
+    sess.handle_pointer(
+        PointerKind::Down,
+        220.0,
+        140.0,
+        220.0,
+        140.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        480.0,
+        300.0,
+        480.0,
+        300.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 480.0, 300.0, 480.0, 300.0, 0, false, false);
+    assert!(sess.selected_rect_ids.contains(&rect_id));
+    assert!(sess.selected_arrow_ids.contains(&arrow_id));
+
+    sess.set_tool("lasso").unwrap();
+    sess.clear_selection();
+    sess.handle_pointer(
+        PointerKind::Down,
+        380.0,
+        190.0,
+        380.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        490.0,
+        190.0,
+        490.0,
+        190.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        490.0,
+        250.0,
+        490.0,
+        250.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        380.0,
+        250.0,
+        380.0,
+        250.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 380.0, 250.0, 380.0, 250.0, 0, false, false);
+    assert!(
+        sess.selected_arrow_ids.contains(&arrow_id),
+        "lasso must enclose arrow"
+    );
+
+    // 3. Drag, nudge, rotate (step + RotateSession dial), flip H & V, duplicate, copy/paste, delete & Undo/Redo.
+    sess.set_tool("select").unwrap();
+    sess.clear_selection();
+    sess.selected_rect_ids.insert(rect_id.clone());
+    sess.selected_arrow_ids.insert(arrow_id.clone());
+    let rect_before = sess.scene.rects[0].clone();
+    let arr_before = sess.scene.arrows[0].clone();
+
+    // Pointer drag via selected arrow segment
+    sess.handle_pointer(
+        PointerKind::Down,
+        arr_mid_x,
+        arr_mid_y,
+        arr_mid_x,
+        arr_mid_y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        arr_mid_x + 20.0,
+        arr_mid_y + 10.0,
+        arr_mid_x + 20.0,
+        arr_mid_y + 10.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        arr_mid_x + 20.0,
+        arr_mid_y + 10.0,
+        arr_mid_x + 20.0,
+        arr_mid_y + 10.0,
+        0,
+        false,
+        false,
+    );
+    assert!((sess.scene.rects[0].x - (rect_before.x + 20.0)).abs() < 1e-4);
+    assert!((sess.scene.arrows[0].x1 - (arr_before.x1 + 20.0)).abs() < 1e-4);
+    assert!(sess.undo());
+    assert!((sess.scene.rects[0].x - rect_before.x).abs() < 1e-4);
+
+    // Keyboard nudge & Escape
+    assert!(sess.handle_key_down("ArrowRight", false, false, false));
+    assert!(sess.scene.rects[0].x > rect_before.x);
+    assert!(sess.undo());
+
+    // Rotate 90° via direct call + RotateSession dial on selected arrow
+    sess.clear_selection();
+    sess.selected_arrow_ids.insert(arrow_id.clone());
+    sess.rotate_selected(90.0);
+    assert!((sess.scene.arrows[0].y2 - sess.scene.arrows[0].y1).abs() > 20.0);
+    assert!(sess.undo());
+
+    assert!(sess.start_rotate_session());
+    sess.step_rotate_session(45.0);
+    assert!(sess.complete_rotate_session());
+    assert!((sess.scene.arrows[0].y2 - sess.scene.arrows[0].y1).abs() > 10.0);
+    assert!(sess.undo());
+
+    // Flip H & V on rect + arrow together
+    sess.clear_selection();
+    sess.selected_rect_ids.insert(rect_id.clone());
+    sess.selected_arrow_ids.insert(arrow_id.clone());
+    let rx_before_flip = sess.scene.rects[0].x;
+    sess.flip_selected(FlipAxis::Horizontal);
+    assert_ne!(
+        (sess.scene.rects[0].x * 100.0).round(),
+        (rx_before_flip * 100.0).round()
+    );
+    sess.flip_selected(FlipAxis::Vertical);
+    assert!(sess.undo() && sess.undo());
+
+    // Duplicate & Copy/Paste on shapes
+    sess.duplicate_selected();
+    assert_eq!(sess.scene.rects.len(), 2);
+    assert!(sess.undo());
+
+    sess.selected_rect_ids.insert(rect_id.clone());
+    sess.selected_arrow_ids.insert(arrow_id.clone());
+    assert!(sess.copy_selection());
+    let pasted_atoms = sess.paste_clipboard().unwrap();
+    assert!(pasted_atoms.is_empty());
+    assert_eq!(sess.scene.rects.len(), 2);
+    assert!(!sess.selected_rect_ids.is_empty());
+    assert!(sess.undo());
+
+    // Delete key deletes selected rect & arrow; Undo restores both
+    sess.clear_selection();
+    sess.selected_rect_ids.insert(rect_id.clone());
+    sess.selected_arrow_ids.insert(arrow_id.clone());
+    assert!(sess.handle_key_down("Delete", false, false, false));
+    assert!(sess.scene.rects.is_empty() && sess.scene.arrows.is_empty());
+    assert!(sess.undo());
+    assert_eq!(sess.scene.rects.len(), 1);
+    assert_eq!(sess.scene.arrows.len(), 1);
+
+    // Eraser click deletes rect border & arrow
+    sess.set_tool("eraser").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        241.0,
+        200.0,
+        241.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 241.0, 200.0, 241.0, 200.0, 0, false, false);
+    assert!(sess.scene.rects.is_empty());
+    assert!(sess.undo());
+
+    // Sidebar visibility toggle hides arrow & rect from hit testing, delete_molecule deletes rect by ID
+    sess.hidden_molecules.insert(rect_id.clone());
+    assert!(sess.hit_rect_border_visible(241.0, 200.0).is_none());
+    sess.hidden_molecules.remove(&rect_id);
+    assert!(sess.hit_rect_border_visible(241.0, 200.0).is_some());
+
+    sess.delete_molecule(&MoleculeId::new(&rect_id));
+    assert!(sess.scene.rects.is_empty());
+    assert!(sess.undo());
+    assert_eq!(sess.scene.rects.len(), 1);
+
+    // 4. SVG export (All & shape-scoped Selection) emits <rect and arrow <line>/<polygon>
+    let cache = sess.ensure_render_cache_headless().clone();
+    let full_svg = snapdraw_drawer::export_scene_svg_scoped(
+        &sess.scene,
+        &cache,
+        false,
+        "#1f2937",
+        "",
+        ExportScope::All,
+    );
+    assert!(
+        full_svg.contains("<rect "),
+        "full SVG should contain VisualRectNode"
+    );
+    assert!(
+        full_svg.contains("<polygon "),
+        "full SVG should contain arrow head polygon"
+    );
+
+    let mut sel_atoms = HashSet::new();
+    sel_atoms.clear();
+    let sel_texts = HashSet::new();
+    let mut sel_arrows = HashSet::new();
+    sel_arrows.insert(arrow_id.clone());
+    let mut sel_rects = HashSet::new();
+    sel_rects.insert(rect_id.clone());
+    let shape_svg = snapdraw_drawer::export_scene_svg_with_shapes(
+        &sess.scene,
+        &cache,
+        false,
+        "#1f2937",
+        "",
+        ExportScope::Selection {
+            atom_ids: &sel_atoms,
+            text_ids: &sel_texts,
+        },
+        &sel_arrows,
+        &sel_rects,
+    );
+    assert!(
+        shape_svg.contains("<rect "),
+        "selection SVG should include selected rect"
+    );
+    assert!(
+        shape_svg.contains("<polygon "),
+        "selection SVG should include selected arrow"
+    );
+}

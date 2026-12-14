@@ -913,6 +913,11 @@ impl DrawerSession {
                     );
                 }
             }
+            let sel_arrows: Vec<&str> =
+                self.selected_arrow_ids.iter().map(String::as_str).collect();
+            let sel_rects: Vec<&str> = self.selected_rect_ids.iter().map(String::as_str).collect();
+            obj.insert("selectedArrowIds".to_owned(), json!(sel_arrows));
+            obj.insert("selectedRectIds".to_owned(), json!(sel_rects));
         }
         root
     }

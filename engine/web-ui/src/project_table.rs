@@ -191,9 +191,27 @@ impl RowNodes {
             ));
         }
 
-        // Label or arrow SVG
+        // Label, rect badge, or arrow SVG
         if item_type == "arrow" {
             self.label_slot.set_inner_html(ARROW_SVG);
+        } else if item_type == "rect" {
+            self.label_slot.set_inner_html("");
+            let wrap = doc.create_element("span")?;
+            wrap.set_class_name(
+                "inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap truncate text-left text-foreground max-w-full",
+            );
+            wrap.set_attribute("title", label)?;
+            let icon = doc.create_element("span")?;
+            icon.set_class_name("inline-flex items-center flex-shrink-0 text-accent");
+            icon.set_inner_html(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="10" viewBox="0 0 14 10" aria-hidden="true"><rect x="1" y="1" width="12" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="3 2"/></svg>"#,
+            );
+            let txt = doc.create_element("span")?;
+            txt.set_class_name("truncate");
+            txt.set_text_content(Some(label));
+            wrap.append_child(&icon)?;
+            wrap.append_child(&txt)?;
+            self.label_slot.append_child(&wrap)?;
         } else {
             self.label_slot.set_inner_html("");
             let span = doc.create_element("span")?;
@@ -226,8 +244,9 @@ impl RowNodes {
             self.export_menu.take();
         }
 
-        // Visibility toggle (molecules only, not text-only)
-        let show_vis = item_type == "molecule" && !render_as_text;
+        // Visibility toggle (molecules, arrows, texts, and visual rectangles)
+        let show_vis = (item_type == "molecule" && !render_as_text)
+            || matches!(item_type, "arrow" | "text" | "rect");
         self.vis_btn.set_hidden(!show_vis);
         if show_vis {
             self.vis_btn.set_class_name(if visible {

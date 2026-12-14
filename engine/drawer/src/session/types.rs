@@ -299,6 +299,8 @@ pub struct SelectionDragSession {
     pub start_y: f64,
     pub origin_atoms: HashMap<AtomId, Point>,
     pub origin_texts: HashMap<String, Point>,
+    pub origin_arrows: HashMap<String, (Point, Point)>,
+    pub origin_rects: HashMap<String, Point>,
     pub moved: bool,
 }
 
@@ -317,6 +319,9 @@ pub struct TextDragSession {
 pub struct RotateSession {
     pub before: SceneSnapshot,
     pub origin_atoms: HashMap<AtomId, Point>,
+    pub origin_texts: HashMap<String, Point>,
+    pub origin_arrows: HashMap<String, (Point, Point)>,
+    pub origin_rects: HashMap<String, Point>,
     pub center: Point,
     pub total_deg: f64,
 }
