@@ -12,7 +12,7 @@ use snapdraw_core::model::{
 };
 use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::FlipAxis;
-use snapdraw_drawer::session::{DrawerSession, ShapeStylePatch};
+use snapdraw_drawer::session::{DrawerSession, ShapeFieldValue, ShapeStylePatch};
 use snapdraw_drawer::{
     export_scene_png_svg, export_scene_svg_scoped, resolve_svg_export_scope, BondStyleName,
     DrawerOptions, ExportScope, PointerKind, SnapChemDrawer, BOND_LENGTH, PNG_EXPORT_STROKE_HEX,
@@ -4347,9 +4347,9 @@ fn shape_tuning_updates_styles_clamps_skips_noops_and_isolates_text() {
     let st0 = sess
         .selected_shape_tuning_state("#10b981", "#1f2937")
         .expect("rect should expose shape tuning state");
-    assert!(st0.has_rect && !st0.has_arrow && st0.dashed);
-    assert!((st0.rect_width.unwrap() - 140.0).abs() < 1e-6);
-    assert!((st0.rect_height.unwrap() - 90.0).abs() < 1e-6);
+    assert!(st0.has_rect && !st0.has_arrow && st0.dashed == Some(ShapeFieldValue::Same(true)));
+    assert_eq!(st0.rect_width, Some(ShapeFieldValue::Same(140.0)));
+    assert_eq!(st0.rect_height, Some(ShapeFieldValue::Same(90.0)));
 
     assert!(sess.update_selected_shapes(ShapeStylePatch {
         fill: Some(Some("#3b82f6".to_owned())),
@@ -4389,7 +4389,7 @@ fn shape_tuning_updates_styles_clamps_skips_noops_and_isolates_text() {
     assert!((arr.stroke_width.unwrap() - 12.0).abs() < 1e-6);
     assert!(((arr.x2 - arr.x1).hypot(arr.y2 - arr.y1) - 240.0).abs() < 1e-4);
 
-    // Export SVG matches Canvas2D translucent rect fill + per-arrow shaft stroke / head fill.
+    // Export SVG matches Canvas2D translucent rect fill + trimmed arrow shaft & separate head fill.
     let cache = sess.ensure_render_cache_headless().clone();
     let svg = export_scene_svg_scoped(&sess.scene, &cache, false, "#1f2937", "", ExportScope::All);
     assert!(
@@ -4401,15 +4401,69 @@ fn shape_tuning_updates_styles_clamps_skips_noops_and_isolates_text() {
         "rect SVG must emit custom stroke & width: {svg}"
     );
     assert!(
-        svg.contains(r##"stroke="#2563eb" stroke-width="12.00""##),
-        "arrow SVG must emit shaft stroke & clamped width: {svg}"
+        svg.contains(r##"stroke="#2563eb" stroke-width="12.00" stroke-linecap="butt""##),
+        "arrow SVG must emit shaft stroke, clamped width, and butt cap: {svg}"
+    );
+    let arrow_tip_x = format!(r#"x2="{:.2}""#, sess.scene.arrows[0].x2);
+    assert!(
+        !svg.contains(&arrow_tip_x),
+        "arrow shaft line must terminate inside arrowhead base rather than protruding to tip {arrow_tip_x}: {svg}"
     );
     assert!(
         svg.contains(r##"fill="#f59e0b" stroke="none""##),
         "arrow SVG must emit separate arrowhead fill: {svg}"
     );
 
-    // Clear rect fill & test Undo/Redo restoration.
+    // Multi-selection: shared fields report Same(..), differing fields report Mixed, edits align all.
+    let rect2_res = sess.execute_drawer_command(
+        "draw.addRect",
+        &json!({
+            "x": 400.0,
+            "y": 80.0,
+            "width": 160.0,
+            "height": 115.0,
+            "fill": "#10b981",
+            "stroke": "#ef4444",
+            "strokeWidth": 2.0,
+            "dashed": true,
+        }),
+    );
+    let rect2_id = rect2_res.result.unwrap()["id"].as_str().unwrap().to_owned();
+    sess.select_rects(&[rect_id.clone(), rect2_id.clone()]);
+    let st_multi = sess
+        .selected_shape_tuning_state("#10b981", "#1f2937")
+        .expect("multi-selected rects expose shape tuning state");
+    assert_eq!(st_multi.selected_count, 2);
+    assert_eq!(
+        st_multi.stroke,
+        ShapeFieldValue::Same("#ef4444".to_owned()),
+        "shared stroke must show its common value"
+    );
+    assert_eq!(
+        st_multi.rect_height,
+        ShapeFieldValue::Same(115.0).into(),
+        "shared height must show its common value"
+    );
+    assert_eq!(st_multi.fill, ShapeFieldValue::Mixed);
+    assert_eq!(st_multi.stroke_width, ShapeFieldValue::Mixed);
+    assert_eq!(st_multi.rect_width, Some(ShapeFieldValue::Mixed));
+    assert_eq!(st_multi.dashed, Some(ShapeFieldValue::Mixed));
+
+    // Editing a mixed field aligns all selected shapes and immediately switches it to Same(..).
+    assert!(sess.update_selected_shapes(ShapeStylePatch {
+        stroke_width: Some(3.0),
+        width: Some(190.0),
+        dashed: Some(false),
+        ..Default::default()
+    }));
+    let st_aligned = sess
+        .selected_shape_tuning_state("#10b981", "#1f2937")
+        .unwrap();
+    assert_eq!(st_aligned.stroke_width, ShapeFieldValue::Same(3.0));
+    assert_eq!(st_aligned.rect_width, Some(ShapeFieldValue::Same(190.0)));
+    assert_eq!(st_aligned.dashed, Some(ShapeFieldValue::Same(false)));
+
+    // Clear rect fill on first rect & test Undo/Redo restoration.
     sess.select_rects(&[rect_id]);
     assert!(sess.update_selected_shapes(ShapeStylePatch {
         fill: Some(None),

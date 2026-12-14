@@ -15,8 +15,9 @@ mod types;
 pub use types::{
     BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
     DrawerOptions, HoverSummary, InteractionState, OverlayRequest, PointerKind, RotateSession,
-    SelectionDragSession, SelectionMode, ShapeHandleDragSession, ShapeHandleTarget,
-    ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary, TextDragSession,
+    SelectionDragSession, SelectionMode, ShapeFieldValue, ShapeHandleDragSession,
+    ShapeHandleTarget, ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary,
+    TextDragSession,
 };
 
 use crate::export::{component_to_mol_block, register_drawer_codecs};

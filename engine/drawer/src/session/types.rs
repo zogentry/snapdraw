@@ -363,18 +363,28 @@ pub struct ShapeStylePatch {
     pub arrow_length: Option<f64>,
 }
 
+/// Aggregated field value across 1..N selected shapes (standard multi-select inspector semantics).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeFieldValue<T> {
+    /// Every selected shape contributing to this field shares the same value.
+    Same(T),
+    /// Selected shapes disagree on this field; controls display empty/mixed until edited.
+    Mixed,
+}
+
 /// Read-only snapshot driving the centered lower-toolbar Shape Tuning Bar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapeTuningState {
     pub has_rect: bool,
     pub has_arrow: bool,
-    pub fill: Option<String>,
-    pub stroke: String,
-    pub stroke_width: f64,
-    pub dashed: bool,
-    pub rect_width: Option<f64>,
-    pub rect_height: Option<f64>,
-    pub arrow_length: Option<f64>,
+    pub selected_count: usize,
+    pub fill: ShapeFieldValue<Option<String>>,
+    pub stroke: ShapeFieldValue<String>,
+    pub stroke_width: ShapeFieldValue<f64>,
+    pub dashed: Option<ShapeFieldValue<bool>>,
+    pub rect_width: Option<ShapeFieldValue<f64>>,
+    pub rect_height: Option<ShapeFieldValue<f64>>,
+    pub arrow_length: Option<ShapeFieldValue<f64>>,
 }
 
 /// Transient overlay requests triggered programmatically or by UI actions.

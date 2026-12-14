@@ -1311,24 +1311,31 @@ impl CanvasViewport {
             return Ok(());
         }
         let effective_fill = if fill.trim().is_empty() { stroke } else { fill };
+        let eff_head_len = head_len.max(width * 2.8).min(len);
+        let eff_head_w = head_width.max(width * 2.4);
+        let ux = dx / len;
+        let uy = dy / len;
+        let shaft_trim = (eff_head_len * 0.85).min(len);
         let angle = dy.atan2(dx);
         let ctx = &self.ctx;
         ctx.save();
         ctx.set_stroke_style_str(stroke);
         ctx.set_fill_style_str(effective_fill);
         ctx.set_line_width(width);
-        ctx.set_line_cap("round");
-        ctx.begin_path();
-        ctx.move_to(x1, y1);
-        ctx.line_to(x2, y2);
-        ctx.stroke();
+        ctx.set_line_cap("butt");
+        if len > shaft_trim + 0.5 {
+            ctx.begin_path();
+            ctx.move_to(x1, y1);
+            ctx.line_to(x2 - ux * shaft_trim, y2 - uy * shaft_trim);
+            ctx.stroke();
+        }
 
         ctx.translate(x2, y2)?;
         ctx.rotate(angle)?;
         ctx.begin_path();
         ctx.move_to(0.0, 0.0);
-        ctx.line_to(-head_len, -head_width * 0.5);
-        ctx.line_to(-head_len, head_width * 0.5);
+        ctx.line_to(-eff_head_len, -eff_head_w * 0.5);
+        ctx.line_to(-eff_head_len, eff_head_w * 0.5);
         ctx.close_path();
         ctx.fill();
         ctx.restore();

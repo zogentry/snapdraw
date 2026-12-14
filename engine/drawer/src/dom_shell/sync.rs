@@ -399,7 +399,7 @@ impl DomShell {
     fn sync_chemistry_toolbar(&mut self, session: &DrawerSession) -> Result<(), JsValue> {
         let active_tool_js: Option<ToolName> = if matches!(
             session.active_tool.as_str(),
-            "select" | "lasso" | "pan" | "arrow" | "text"
+            "select" | "lasso" | "pan" | "arrow"
         ) {
             None
         } else {

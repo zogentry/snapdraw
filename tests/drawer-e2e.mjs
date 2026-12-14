@@ -1859,6 +1859,52 @@ try {
     'Undo must restore arrow endpoint in 1 step',
   );
 
+  // Multi-selection: select both rect (stroke=#ef4444, sw=2) and arrow (stroke=#2563eb, sw=3.5) ->
+  // mixed fields show empty/indeterminate, editing aligns all selected objects and displays the shared value.
+  const multiPts = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const r = s.rects[0];
+    const a = s.arrows[0];
+    const vp = s.viewport;
+    const cb = document.querySelector('canvas[data-rust-viewport="true"]').getBoundingClientRect();
+    return {
+      rx: cb.left + r.x * vp.scale + vp.panX,
+      ry: cb.top + (r.y + r.height * 0.5) * vp.scale + vp.panY,
+      ax: cb.left + 0.5 * (a.x1 + a.x2) * vp.scale + vp.panX,
+      ay: cb.top + 0.5 * (a.y1 + a.y2) * vp.scale + vp.panY,
+    };
+  });
+  await page.locator('[data-action="selection"]').click();
+  await page.mouse.click(multiPts.rx, multiPts.ry);
+  await page.keyboard.down('Shift');
+  await page.mouse.click(multiPts.ax, multiPts.ay);
+  await page.keyboard.up('Shift');
+
+  assert.equal(await page.getByTestId('shape-stroke-width').inputValue(), '', 'mixed stroke width must show empty');
+  assert.equal(await page.getByTestId('shape-stroke-width').getAttribute('data-mixed'), 'true');
+  assert.equal(await page.getByTestId('shape-stroke-input').getAttribute('data-mixed'), 'true');
+  assert.equal(await page.getByTestId('shape-fill-input').getAttribute('data-mixed'), 'true');
+
+  // Align stroke and stroke width across both selected shapes -> both align and bar displays the shared value.
+  await page.getByTestId('shape-stroke-input').fill('#0f766e');
+  await page.getByTestId('shape-stroke-width').fill('3');
+  await page.getByTestId('shape-stroke-width').press('Enter');
+  const alignedMulti = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(alignedMulti.rects[0].stroke, '#0f766e');
+  assert.equal(alignedMulti.arrows[0].stroke, '#0f766e');
+  assert.equal(alignedMulti.rects[0].strokeWidth, 3);
+  assert.equal(alignedMulti.arrows[0].strokeWidth, 3);
+  assert.equal(await page.getByTestId('shape-stroke-width').inputValue(), '3', 'aligned width must display shared value');
+  assert.equal(await page.getByTestId('shape-stroke-width').getAttribute('data-mixed'), 'false');
+  assert.equal(await page.getByTestId('shape-stroke-input').getAttribute('data-mixed'), 'false');
+
+  // Visible Text Tool (T) button in lower-left canvas tools activates text tool cleanly.
+  const textToolBtn = page.getByTestId('drawer-text-btn');
+  await textToolBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await textToolBtn.click();
+  const afterTextToolClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterTextToolClick.activeTool, 'text', 'clicking Text Tool button must activate text tool');
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);

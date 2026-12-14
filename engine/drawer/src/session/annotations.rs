@@ -862,70 +862,105 @@ impl DrawerSession {
         true
     }
 
-    /// Return aggregated shape tuning controls for currently selected shapes (`None` for pure atoms or text).
+    /// Return aggregated shape tuning controls across all selected shapes (`None` for pure atoms or text).
+    ///
+    /// Follows standard multi-select inspector rules: any field where all contributing selected shapes
+    /// agree returns [`super::ShapeFieldValue::Same`]; any field where they disagree returns
+    /// [`super::ShapeFieldValue::Mixed`].
     #[must_use]
     pub fn selected_shape_tuning_state(
         &self,
         default_rect_stroke: &str,
         default_arrow_stroke: &str,
     ) -> Option<super::ShapeTuningState> {
-        let first_rect = self
-            .scene
-            .rects
-            .iter()
-            .find(|r| self.selected_rect_ids.contains(&r.id));
-        let first_arrow = self
-            .scene
-            .arrows
-            .iter()
-            .find(|a| self.selected_arrow_ids.contains(&a.id));
-        if first_rect.is_none() && first_arrow.is_none() {
+        use super::ShapeFieldValue;
+
+        fn merge_eq<T: PartialEq>(acc: &mut Option<ShapeFieldValue<T>>, val: T) {
+            match acc {
+                None => *acc = Some(ShapeFieldValue::Same(val)),
+                Some(ShapeFieldValue::Same(prev)) if *prev == val => {}
+                Some(_) => *acc = Some(ShapeFieldValue::Mixed),
+            }
+        }
+
+        fn merge_f64(acc: &mut Option<ShapeFieldValue<f64>>, val: f64, eps: f64) {
+            match acc {
+                None => *acc = Some(ShapeFieldValue::Same(val)),
+                Some(ShapeFieldValue::Same(prev)) if (*prev - val).abs() <= eps => {}
+                Some(_) => *acc = Some(ShapeFieldValue::Mixed),
+            }
+        }
+
+        let norm_opt_color = |raw: Option<&str>| -> Option<String> {
+            raw.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+
+        let mut has_rect = false;
+        let mut has_arrow = false;
+        let mut selected_count = 0usize;
+        let mut fill_acc: Option<ShapeFieldValue<Option<String>>> = None;
+        let mut stroke_acc: Option<ShapeFieldValue<String>> = None;
+        let mut sw_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut dashed_acc: Option<ShapeFieldValue<bool>> = None;
+        let mut rw_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut rh_acc: Option<ShapeFieldValue<f64>> = None;
+        let mut alen_acc: Option<ShapeFieldValue<f64>> = None;
+
+        for r in &self.scene.rects {
+            if !self.selected_rect_ids.contains(&r.id) {
+                continue;
+            }
+            has_rect = true;
+            selected_count += 1;
+            merge_eq(&mut fill_acc, norm_opt_color(r.fill.as_deref()));
+            let stroke = norm_opt_color(r.stroke.as_deref())
+                .unwrap_or_else(|| default_rect_stroke.to_ascii_lowercase());
+            merge_eq(&mut stroke_acc, stroke);
+            let sw = r
+                .stroke_width
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.5);
+            merge_f64(&mut sw_acc, sw, 1e-3);
+            merge_eq(&mut dashed_acc, r.dashed);
+            merge_f64(&mut rw_acc, r.width.abs(), 0.5);
+            merge_f64(&mut rh_acc, r.height.abs(), 0.5);
+        }
+
+        for a in &self.scene.arrows {
+            if !self.selected_arrow_ids.contains(&a.id) {
+                continue;
+            }
+            has_arrow = true;
+            selected_count += 1;
+            merge_eq(&mut fill_acc, norm_opt_color(a.fill.as_deref()));
+            let stroke = norm_opt_color(a.stroke.as_deref())
+                .unwrap_or_else(|| default_arrow_stroke.to_ascii_lowercase());
+            merge_eq(&mut stroke_acc, stroke);
+            let sw = a
+                .stroke_width
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(2.0);
+            merge_f64(&mut sw_acc, sw, 1e-3);
+            merge_f64(&mut alen_acc, (a.x2 - a.x1).hypot(a.y2 - a.y1), 0.5);
+        }
+
+        if selected_count == 0 {
             return None;
         }
-        let has_rect = first_rect.is_some();
-        let has_arrow = first_arrow.is_some();
-        let arrow_length = first_arrow.map(|a| (a.x2 - a.x1).hypot(a.y2 - a.y1));
-        if let Some(r) = first_rect {
-            Some(super::ShapeTuningState {
-                has_rect,
-                has_arrow,
-                fill: r.fill.clone().filter(|s| !s.trim().is_empty()),
-                stroke: r
-                    .stroke
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(default_rect_stroke)
-                    .to_owned(),
-                stroke_width: r
-                    .stroke_width
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(1.5),
-                dashed: r.dashed,
-                rect_width: Some(r.width.abs()),
-                rect_height: Some(r.height.abs()),
-                arrow_length,
-            })
-        } else {
-            let a = first_arrow?;
-            Some(super::ShapeTuningState {
-                has_rect: false,
-                has_arrow: true,
-                fill: a.fill.clone().filter(|s| !s.trim().is_empty()),
-                stroke: a
-                    .stroke
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(default_arrow_stroke)
-                    .to_owned(),
-                stroke_width: a
-                    .stroke_width
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(2.0),
-                dashed: false,
-                rect_width: None,
-                rect_height: None,
-                arrow_length,
-            })
-        }
+
+        Some(super::ShapeTuningState {
+            has_rect,
+            has_arrow,
+            selected_count,
+            fill: fill_acc.unwrap_or(ShapeFieldValue::Mixed),
+            stroke: stroke_acc.unwrap_or(ShapeFieldValue::Mixed),
+            stroke_width: sw_acc.unwrap_or(ShapeFieldValue::Mixed),
+            dashed: dashed_acc,
+            rect_width: rw_acc,
+            rect_height: rh_acc,
+            arrow_length: alen_acc,
+        })
     }
 }

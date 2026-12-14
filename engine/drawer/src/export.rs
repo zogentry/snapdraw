@@ -545,11 +545,14 @@ fn write_svg_arrows(
             let head_len = r
                 .pointer_length
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(10.0);
+                .unwrap_or(10.0)
+                .max(sw * 2.8)
+                .min(len);
             let head_half_w = r
                 .pointer_width
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(9.0)
+                .max(sw * 2.4)
                 * 0.5;
             let esc_stroke = xml_escape(stroke);
             let esc_fill = xml_escape(fill);
@@ -557,15 +560,21 @@ fn write_svg_arrows(
             let uy = dy / len;
             let nx = -uy;
             let ny = ux;
+            let shaft_trim = (head_len * 0.85).min(len);
+            let sx2 = r.x2 - ux * shaft_trim;
+            let sy2 = r.y2 - uy * shaft_trim;
             let hx = r.x2 - ux * head_len;
             let hy = r.y2 - uy * head_len;
+            if len > shaft_trim + 0.5 {
+                let _ = write!(
+                    svg,
+                    r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{esc_stroke}" stroke-width="{sw:.2}" stroke-linecap="butt"/>"#,
+                    r.x1, r.y1, sx2, sy2,
+                );
+            }
             let _ = write!(
                 svg,
-                r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{esc_stroke}" stroke-width="{sw:.2}"/><polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{esc_fill}" stroke="none"/>"#,
-                r.x1,
-                r.y1,
-                r.x2,
-                r.y2,
+                r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{esc_fill}" stroke="none"/>"#,
                 r.x2,
                 r.y2,
                 hx + nx * head_half_w,
