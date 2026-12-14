@@ -247,6 +247,7 @@ pub fn all_help_categories() -> Vec<HelpCategory> {
                     "Zoom, fit, nudge, and escape",
                     &["shortcut", "keyboard", "navigate", "zoom", "pan", "reset", "fit"],
                     &[
+                        "• C: Center view on structures (or assign Carbon when hovering an atom)",
                         "• Arrow keys: Nudge selected items (Shift for fine 2 px steps)",
                         "• Scroll wheel / trackpad: Pan canvas; ⌘/Ctrl+Scroll: Zoom around cursor",
                         "• Space+drag (off-atom) or Middle-click drag: Pan canvas",

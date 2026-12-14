@@ -5,7 +5,7 @@
 use crate::dom_shell::{DomActions, DomShell};
 use crate::export::{
     export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf, export_scene_smiles,
-    export_scene_svg_with_stereo,
+    export_scene_svg_with_shapes_stereo_and_style,
 };
 use crate::render_cache::PlacedAtomLabel;
 use crate::session::{
@@ -27,10 +27,12 @@ use snapdraw_core::registries::{
     AgentEvent, AgentManifest, AgentSnapshot, CommandExecutionResult, PanelState, ThemeDefinition,
 };
 #[cfg(target_arch = "wasm32")]
-use snapdraw_core::scene::{hit_atom, hit_bond, FlipAxis};
+use snapdraw_core::scene::{dist_to_segment, FlipAxis, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE};
 use snapdraw_core::stereo::StereoAnnotation;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(target_arch = "wasm32")]
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
@@ -148,6 +150,16 @@ impl SnapChemDrawer {
                 .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
             {
                 sess.theme_registry.set_system_prefers_dark(mql.matches());
+            }
+            if !sess.minimal {
+                if let Some(raw) = web_sys::window()
+                    .and_then(|w| w.local_storage().ok().flatten())
+                    .and_then(|ls| ls.get_item("snapdraw-settings").ok().flatten())
+                {
+                    if let Ok(saved) = serde_json::from_str::<Value>(&raw) {
+                        sess.update_style(&saved);
+                    }
+                }
             }
         }
         let actions = self.build_dom_actions();
@@ -294,15 +306,20 @@ impl SnapChemDrawer {
         let show_stereo = sess.show_stereo_labels;
         let bond = sess.theme_registry.active().canvas.bond.clone();
         let bg = sess.theme_registry.active().canvas.bg.clone();
+        let style = sess.style.clone();
         let cache = sess.ensure_render_cache_headless().clone();
-        export_scene_svg_with_stereo(
+        let empty = std::collections::HashSet::new();
+        export_scene_svg_with_shapes_stereo_and_style(
             &sess.scene,
             &cache,
             is_dark,
             &bond,
             &bg,
             crate::export::ExportScope::All,
+            &empty,
+            &empty,
             show_stereo,
+            &style,
         )
     }
 
@@ -775,6 +792,7 @@ impl SnapChemDrawer {
 
     pub fn set_show_stereo_labels(&self, show: bool) {
         self.inner.session.borrow_mut().set_show_stereo_labels(show);
+        self.persist_settings_if_mounted(false);
         self.flush_sync_and_notify(true);
     }
 
@@ -805,12 +823,42 @@ impl SnapChemDrawer {
 
     pub fn update_style(&self, patch: Value) {
         self.inner.session.borrow_mut().update_style(&patch);
+        self.persist_settings_if_mounted(false);
         self.flush_sync_and_notify(true);
     }
 
     pub fn reset_style(&self) {
         self.inner.session.borrow_mut().reset_style();
+        self.persist_settings_if_mounted(true);
         self.flush_sync_and_notify(true);
+    }
+
+    fn persist_settings_if_mounted(&self, reset: bool) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.inner.dom.borrow().is_none() {
+                return;
+            }
+            let sess = self.inner.session.borrow();
+            if sess.minimal {
+                return;
+            }
+            if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                if reset {
+                    let _ = ls.remove_item("snapdraw-settings");
+                } else if let Ok(mut payload) = serde_json::to_value(&sess.style) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "showStereoLabels".to_owned(),
+                            Value::Bool(sess.show_stereo_labels),
+                        );
+                    }
+                    let _ = ls.set_item("snapdraw-settings", &payload.to_string());
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = reset;
     }
 
     #[must_use]
@@ -918,6 +966,15 @@ impl SnapChemDrawer {
             .session
             .borrow_mut()
             .execute_drawer_command(command_id, &args);
+        if result.ok {
+            match command_id {
+                "settings.update" | "view.setStereoLabels" => {
+                    self.persist_settings_if_mounted(false)
+                }
+                "settings.reset" => self.persist_settings_if_mounted(true),
+                _ => {}
+            }
+        }
         self.flush_sync_and_notify(true);
         result
     }
@@ -1267,11 +1324,45 @@ impl SnapChemDrawer {
             on_context_menu: Rc::new(move |sx, sy, client_x, client_y| {
                 let mut sess = d_ctx.inner.session.borrow_mut();
                 let world = sess.camera.screen_to_world(sx, sy);
-                let atom_id = hit_atom(&sess.scene, world.x, world.y).map(|a| a.id);
+                let atom_id = {
+                    let mut best: Option<AtomId> = None;
+                    let mut best_dist = HIT_ATOM_RADIUS;
+                    for atom in &sess.scene.atoms {
+                        if sess.hidden_molecules.contains(atom.molecule_id.as_str()) {
+                            continue;
+                        }
+                        let d = (atom.x - world.x).hypot(atom.y - world.y);
+                        if d <= best_dist {
+                            best_dist = d;
+                            best = Some(atom.id);
+                        }
+                    }
+                    best
+                };
                 let bond_id = if atom_id.is_some() {
                     None
                 } else {
-                    hit_bond(&sess.scene, world.x, world.y).map(|b| b.id)
+                    let by_id: HashMap<AtomId, &snapdraw_core::model::AtomNode> =
+                        sess.scene.atoms.iter().map(|a| (a.id, a)).collect();
+                    let mut best: Option<BondId> = None;
+                    let mut best_dist = HIT_BOND_DISTANCE;
+                    for bond in &sess.scene.bonds {
+                        let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b))
+                        else {
+                            continue;
+                        };
+                        if sess.hidden_molecules.contains(a1.molecule_id.as_str())
+                            || sess.hidden_molecules.contains(a2.molecule_id.as_str())
+                        {
+                            continue;
+                        }
+                        let d = dist_to_segment(world.x, world.y, a1.x, a1.y, a2.x, a2.y);
+                        if d <= best_dist {
+                            best_dist = d;
+                            best = Some(bond.id);
+                        }
+                    }
+                    best
                 };
                 if sess.overlay_registry.is_enabled(OverlayId::ContextMenu) {
                     sess.overlay_registry.set_open(OverlayId::ContextMenu, true);
@@ -1768,6 +1859,8 @@ impl SnapChemDrawer {
                         }
                     }
                     d_actx.flush_sync_and_notify(false);
+                } else if act == "counterion" {
+                    let _ = d_actx.cycle_atom_counterion(aid);
                 } else if let Some(el) = act.strip_prefix("el:") {
                     let _ = d_actx.apply_atom_element(aid, el);
                 }
@@ -1789,7 +1882,43 @@ impl SnapChemDrawer {
                         d_cctx.inner.session.borrow_mut().select_all();
                         d_cctx.flush_sync_and_notify(true);
                     }
+                    "recenter" => d_cctx.recenter_view(),
                     "zoom-fit" => d_cctx.zoom_to_fit(),
+                    "clean-2d" => {
+                        let _ = d_cctx.clean_2d();
+                    }
+                    "edit-text" => {
+                        let opened = {
+                            let mut sess = d_cctx.inner.session.borrow_mut();
+                            if let Some(tid) = sess.hit_text(wx, wy) {
+                                sess.open_text_editor_for(&tid)
+                            } else {
+                                false
+                            }
+                        };
+                        if opened {
+                            d_cctx.flush_sync_and_notify(false);
+                        }
+                    }
+                    "delete-target" => {
+                        let deleted = {
+                            let mut sess = d_cctx.inner.session.borrow_mut();
+                            if let Some(tid) = sess.hit_text(wx, wy) {
+                                sess.delete_text(&tid)
+                            } else if let Some(aid) = sess.hit_arrow_visible(wx, wy) {
+                                sess.delete_molecule(&MoleculeId::new(&aid));
+                                true
+                            } else if let Some(rid) = sess.hit_rect_border_visible(wx, wy) {
+                                sess.delete_molecule(&MoleculeId::new(&rid));
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if deleted {
+                            d_cctx.flush_sync_and_notify(true);
+                        }
+                    }
                     "clear" => d_cctx.clear_canvas(),
                     _ => {}
                 }

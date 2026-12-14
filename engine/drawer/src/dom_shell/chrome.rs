@@ -707,7 +707,14 @@ pub(super) fn wire_navbar_and_zoom_listeners(
         &actions.on_paste_text,
         listeners,
     )?;
-    wire_copy_menu(win, nav, &actions.on_export, listeners)?;
+    wire_copy_menu(
+        win,
+        nav,
+        &actions.on_export,
+        &actions.on_toggle_settings,
+        &actions.on_toggle_help,
+        listeners,
+    )?;
     Ok(())
 }
 
@@ -734,6 +741,52 @@ pub(super) fn wire_doc_click_dismiss(
                     .is_some_and(|node| spanel.contains(Some(&node)) || sbtn.contains(Some(&node)));
                 if !inside {
                     on_set(Some(false));
+                }
+            }
+            Ok(())
+        }
+    })?);
+    listeners.push(Listener::capture(doc.as_ref(), "click", {
+        let doc_c = doc.clone();
+        let menu = nav.copy_menu.clone();
+        let cbtn = nav.copy_btn.clone();
+        let spanel = settings_panel.clone();
+        let sbtn = nav.settings_btn.clone();
+        let hbtn = nav.help_btn.clone();
+        let on_set = Rc::clone(&actions.on_toggle_settings);
+        let on_help = Rc::clone(&actions.on_toggle_help);
+        move |e: Event| {
+            let Some(node) = e.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok()) else {
+                return Ok(());
+            };
+            let shapes_trigger = doc_c
+                .query_selector("[data-testid=\"visual-shapes-btn\"]")
+                .ok()
+                .flatten();
+            let shapes_menu = doc_c
+                .query_selector("[data-testid=\"visual-shapes-menu\"]")
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok());
+            if shapes_trigger
+                .as_ref()
+                .is_some_and(|t| t.contains(Some(&node)))
+            {
+                let _ = menu.style().set_property("display", "none");
+                let _ = cbtn.set_attribute("aria-expanded", "false");
+                if is_el_displayed(&spanel) {
+                    on_set(Some(false));
+                }
+                on_help(Some(false));
+            } else if cbtn.contains(Some(&node))
+                || sbtn.contains(Some(&node))
+                || hbtn.contains(Some(&node))
+            {
+                if let Some(sm) = shapes_menu {
+                    let _ = sm.style().set_property("display", "none");
+                }
+                if let Some(st) = shapes_trigger {
+                    let _ = st.set_attribute("aria-expanded", "false");
                 }
             }
             Ok(())
@@ -959,17 +1012,25 @@ fn wire_copy_menu(
     win: &Window,
     nav: &NavbarDom,
     on_export: &ExportCb,
+    on_toggle_settings: &Rc<dyn Fn(Option<bool>)>,
+    on_toggle_help: &Rc<dyn Fn(Option<bool>)>,
     listeners: &mut Vec<Listener>,
 ) -> Result<(), JsValue> {
     listeners.push(Listener::attach(nav.copy_btn.as_ref(), "click", {
         let menu = nav.copy_menu.clone();
         let btn = nav.copy_btn.clone();
+        let close_set = Rc::clone(on_toggle_settings);
+        let close_help = Rc::clone(on_toggle_help);
         move |e: Event| {
             e.stop_propagation();
             if btn.disabled() {
                 return Ok(());
             }
             let next_open = !is_el_displayed(&menu);
+            if next_open {
+                close_set(Some(false));
+                close_help(Some(false));
+            }
             let _ = menu
                 .style()
                 .set_property("display", if next_open { "block" } else { "none" });
@@ -1135,12 +1196,14 @@ fn is_editable_element(el_opt: Option<Element>) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn wire_window_keyboard(
     win: &Window,
     import_dialog: &HtmlElement,
     nav: &NavbarDom,
     settings_panel: &HtmlElement,
     help_modal: &HtmlElement,
+    text_panel: &HtmlElement,
     actions: &DomActions,
     listeners: &mut Vec<Listener>,
 ) -> Result<(), JsValue> {
@@ -1153,11 +1216,13 @@ pub(super) fn wire_window_keyboard(
         let on_set = Rc::clone(&actions.on_toggle_settings);
         let hmodal = help_modal.clone();
         let on_help = Rc::clone(&actions.on_toggle_help);
+        let tpanel = text_panel.clone();
+        let on_text = Rc::clone(&actions.on_toggle_text_panel);
         move |e: Event| {
             if let Some(ke) = e.dyn_ref::<KeyboardEvent>() {
                 if ke.key() == "Escape"
                     && dismiss_escape_popover(
-                        &cmenu, &cbtn, &dlg, &spanel, &on_set, &hmodal, &on_help,
+                        &cmenu, &cbtn, &dlg, &spanel, &on_set, &hmodal, &on_help, &tpanel, &on_text,
                     )
                 {
                     ke.prevent_default();
@@ -1180,6 +1245,7 @@ pub(super) fn wire_window_keyboard(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dismiss_escape_popover(
     cmenu: &HtmlElement,
     cbtn: &HtmlButtonElement,
@@ -1188,6 +1254,8 @@ fn dismiss_escape_popover(
     on_set: &Rc<dyn Fn(Option<bool>)>,
     hmodal: &HtmlElement,
     on_help: &Rc<dyn Fn(Option<bool>)>,
+    tpanel: &HtmlElement,
+    on_text: &Rc<dyn Fn(Option<bool>)>,
 ) -> bool {
     if is_el_displayed(cmenu) {
         let _ = cmenu.style().set_property("display", "none");
@@ -1204,6 +1272,10 @@ fn dismiss_escape_popover(
     }
     if is_el_displayed(hmodal) {
         on_help(Some(false));
+        return true;
+    }
+    if is_el_displayed(tpanel) {
+        on_text(Some(false));
         return true;
     }
     false

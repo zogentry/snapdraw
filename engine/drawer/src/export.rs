@@ -1,9 +1,8 @@
 //! Pure-Rust chemical export helpers (SVG, MDL V2000 MOL, SDF, CDXML, and SMILES) for `snapchem-drawer`.
 
 use crate::render_cache::{
-    bond_to_v3_shape, estimate_text_box_size_styled, PlacedAtomLabel, RenderCache,
-    ATOM_FONT_FAMILY, ATOM_FONT_SIZE, BOND_LENGTH, BOND_SPACING, BOND_THICKNESS, BOND_WEDGE,
-    DOUBLE_BOND_SHORTENING,
+    bond_to_v3_shape, estimate_text_box_size_styled, EditorStyleSettings, PlacedAtomLabel,
+    RenderCache, ATOM_FONT_FAMILY, BOND_LENGTH,
 };
 use snapdraw_core::abbreviations::{derive_element_from_label, expand_component_for_export};
 use snapdraw_core::elements::{cpk_color, element_by_symbol, is_element_symbol};
@@ -399,6 +398,7 @@ fn compute_svg_bounds_with_shapes<'a>(
     ([min_x, min_y, max_x, max_y], atom_ids)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_svg_bond(
     svg: &mut String,
     bond: &BondEdge,
@@ -407,6 +407,7 @@ fn write_svg_bond(
     a2: &AtomNode,
     cache: &RenderCache,
     esc_bond: &str,
+    style: &EditorStyleSettings,
 ) {
     let (r1, r2) = if let Some(slice) = cache.bond_clips.get(idx * 8..(idx + 1) * 8) {
         (
@@ -444,8 +445,8 @@ fn write_svg_bond(
             shape,
             orient,
             ends,
-            spacing: BOND_SPACING,
-            shortening: DOUBLE_BOND_SHORTENING,
+            spacing: style.bond_spacing_px,
+            shortening: style.double_bond_shortening,
             r1,
             r2,
         });
@@ -460,7 +461,7 @@ fn write_svg_bond(
     }
 
     let Some((x1, y1, x2, y2)) =
-        compute_wedge_or_hash_endpoints(a1.x, a1.y, a2.x, a2.y, BOND_WEDGE, r1, r2)
+        compute_wedge_or_hash_endpoints(a1.x, a1.y, a2.x, a2.y, style.bond_wedge_px, r1, r2)
     else {
         return;
     };
@@ -472,22 +473,23 @@ fn write_svg_bond(
     }
     let nx = -dy / len;
     let ny = dx / len;
+    let wedge_half = style.bond_wedge_px * 0.5;
     match shape {
         3 => {
             let _ = write!(
                 svg,
                 r#"<polygon points="{x1:.2},{y1:.2} {:.2},{:.2} {:.2},{:.2}" fill="{esc_bond}" stroke="none"/>"#,
-                x2 + nx * 3.2,
-                y2 + ny * 3.2,
-                x2 - nx * 3.2,
-                y2 - ny * 3.2,
+                x2 + nx * wedge_half,
+                y2 + ny * wedge_half,
+                x2 - nx * wedge_half,
+                y2 - ny * wedge_half,
             );
         }
         4 => {
             let steps = (len / 3.5).round().max(3.0) as usize;
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;
-                let w = t * 3.2;
+                let w = wedge_half * (0.15 + 0.85 * t);
                 let mx = x1 + dx * t;
                 let my = y1 + dy * t;
                 let _ = write!(
@@ -507,7 +509,7 @@ fn write_svg_bond(
                 let t = s as f64 / steps as f64;
                 let d = t * len;
                 let amp = (d / (2.5 * 3.5) * std::f64::consts::TAU).sin()
-                    * (BOND_WEDGE * 0.7)
+                    * (style.bond_wedge_px * 0.7)
                     * (0.3 + 0.7 * t);
                 if s > 0 {
                     svg.push(' ');
@@ -598,7 +600,9 @@ fn write_svg_arrows(
     scene: &SceneSnapshot,
     bond_color: &str,
     arrow_filter: Option<&HashSet<String>>,
+    style: &EditorStyleSettings,
 ) {
+    let (def_head_len, def_head_w) = style.arrow_head_size.dimensions();
     for r in &scene.arrows {
         if let Some(ids) = arrow_filter {
             if !ids.contains(&r.id) {
@@ -626,13 +630,13 @@ fn write_svg_arrows(
             let head_len = r
                 .pointer_length
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(10.0)
+                .unwrap_or(def_head_len)
                 .max(sw * 2.8)
                 .min(len);
             let head_half_w = r
                 .pointer_width
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(9.0)
+                .unwrap_or(def_head_w)
                 .max(sw * 2.4)
                 * 0.5;
             let esc_stroke = xml_escape(stroke);
@@ -667,17 +671,22 @@ fn write_svg_arrows(
     }
 }
 
-fn write_svg_text_runs(svg: &mut String, runs: &[ParsedLabelRun], has_charge_sup: bool) {
-    let sub_size = ATOM_FONT_SIZE * SUBSCRIPT_FONT_RATIO;
-    let sup_size = ATOM_FONT_SIZE * SUPERSCRIPT_FONT_RATIO;
-    let charge_dx = ATOM_FONT_SIZE * CHARGE_KERN_X_RATIO;
+fn write_svg_text_runs(
+    svg: &mut String,
+    runs: &[ParsedLabelRun],
+    has_charge_sup: bool,
+    atom_font_size: f64,
+) {
+    let sub_size = atom_font_size * SUBSCRIPT_FONT_RATIO;
+    let sup_size = atom_font_size * SUPERSCRIPT_FONT_RATIO;
+    let charge_dx = atom_font_size * CHARGE_KERN_X_RATIO;
     let charge_idx = has_charge_sup.then(|| runs.len().saturating_sub(1));
     let mut cur_dy = 0.0_f64;
     for (r_idx, run) in runs.iter().enumerate() {
         let target_dy = match run.kind {
             LabelRunKind::Normal => 0.0,
-            LabelRunKind::Subscript => ATOM_FONT_SIZE * SUBSCRIPT_DY_RATIO,
-            LabelRunKind::Superscript => ATOM_FONT_SIZE * SUPERSCRIPT_DY_RATIO,
+            LabelRunKind::Subscript => atom_font_size * SUBSCRIPT_DY_RATIO,
+            LabelRunKind::Superscript => atom_font_size * SUPERSCRIPT_DY_RATIO,
         };
         let delta = target_dy - cur_dy;
         cur_dy = target_dy;
@@ -707,19 +716,33 @@ fn write_svg_text_runs(svg: &mut String, runs: &[ParsedLabelRun], has_charge_sup
     }
 }
 
-fn write_svg_atom_label(svg: &mut String, atom: &AtomNode, lbl: &PlacedAtomLabel, is_dark: bool) {
+fn write_svg_atom_label(
+    svg: &mut String,
+    atom: &AtomNode,
+    lbl: &PlacedAtomLabel,
+    is_dark: bool,
+    bond_color: &str,
+    style: &EditorStyleSettings,
+) {
     let parsed_lines = split_atom_label_lines(&atom.element, &lbl.display_text, 0);
     if parsed_lines.is_empty() {
         return;
     }
+    let font_size = style.atom_font_size_px;
+    let weight = style.label_weight;
     let est = estimate_anchored_label_layout(
         &atom.element,
         &lbl.display_text,
         0,
         lbl.anchor_right,
-        ATOM_FONT_SIZE,
+        font_size,
     );
-    let color = cpk_color(&atom.element, is_dark);
+    let color = if style.use_cpk_colors {
+        cpk_color(&atom.element, is_dark)
+    } else {
+        bond_color
+    };
+    let esc_color = xml_escape(color);
     let esc_font = xml_escape(ATOM_FONT_FAMILY);
     let anchor_x = atom.x + lbl.dx;
     let anchor_y = atom.y + lbl.dy;
@@ -742,9 +765,9 @@ fn write_svg_atom_label(svg: &mut String, atom: &AtomNode, lbl: &PlacedAtomLabel
         };
         let _ = write!(
             svg,
-            r#"<text x="{x_pos:.2}" y="{anchor_y:.2}" fill="{color}" font-family="{esc_font}" font-size="{ATOM_FONT_SIZE}" font-weight="700" text-anchor="{text_anchor}" dominant-baseline="central">"#
+            r#"<text x="{x_pos:.2}" y="{anchor_y:.2}" fill="{esc_color}" font-family="{esc_font}" font-size="{font_size:.1}" font-weight="{weight}" text-anchor="{text_anchor}" dominant-baseline="central">"#
         );
-        write_svg_text_runs(svg, &pline.runs, pline.has_charge_sup);
+        write_svg_text_runs(svg, &pline.runs, pline.has_charge_sup, font_size);
         svg.push_str("</text>");
         return;
     }
@@ -758,9 +781,9 @@ fn write_svg_atom_label(svg: &mut String, atom: &AtomNode, lbl: &PlacedAtomLabel
         };
         let _ = write!(
             svg,
-            r#"<text x="{x_pos:.2}" y="{line_y:.2}" fill="{color}" font-family="{esc_font}" font-size="{ATOM_FONT_SIZE}" font-weight="700" text-anchor="{text_anchor}" dominant-baseline="central">"#
+            r#"<text x="{x_pos:.2}" y="{line_y:.2}" fill="{esc_color}" font-family="{esc_font}" font-size="{font_size:.1}" font-weight="{weight}" text-anchor="{text_anchor}" dominant-baseline="central">"#
         );
-        write_svg_text_runs(svg, &pline.runs, pline.has_charge_sup);
+        write_svg_text_runs(svg, &pline.runs, pline.has_charge_sup, font_size);
         svg.push_str("</text>");
     }
 }
@@ -770,29 +793,38 @@ fn write_svg_placed_charge(
     atom: &AtomNode,
     chg: &crate::render_cache::PlacedCharge,
     is_dark: bool,
+    bond_color: &str,
+    style: &EditorStyleSettings,
 ) {
-    let color = cpk_color(&atom.element, is_dark);
+    let color = if style.use_cpk_colors {
+        cpk_color(&atom.element, is_dark)
+    } else {
+        bond_color
+    };
+    let esc_color = xml_escape(color);
     let esc_font = xml_escape(ATOM_FONT_FAMILY);
     let esc_text = xml_escape(&chg.text);
+    let font_size = style.atom_font_size_px;
+    let weight = style.label_weight;
     if chg.circled && chg.charge.unsigned_abs() == 1 {
-        let badge_size = ATOM_FONT_SIZE * 0.78;
+        let badge_size = font_size * 0.78;
         let radius = badge_size * 0.45;
         let _ = write!(
             svg,
-            r#"<circle cx="{:.2}" cy="{:.2}" r="{radius:.2}" fill="none" stroke="{color}" stroke-width="1.2"/>"#,
+            r#"<circle cx="{:.2}" cy="{:.2}" r="{radius:.2}" fill="none" stroke="{esc_color}" stroke-width="1.2"/>"#,
             chg.x, chg.y
         );
         let glyph_size = badge_size * 0.85;
         let _ = write!(
             svg,
-            r#"<text x="{:.2}" y="{:.2}" fill="{color}" font-family="{esc_font}" font-size="{glyph_size:.1}" font-weight="700" text-anchor="middle" dominant-baseline="central">{esc_text}</text>"#,
+            r#"<text x="{:.2}" y="{:.2}" fill="{esc_color}" font-family="{esc_font}" font-size="{glyph_size:.1}" font-weight="{weight}" text-anchor="middle" dominant-baseline="central">{esc_text}</text>"#,
             chg.x, chg.y
         );
     } else {
-        let sup_size = (ATOM_FONT_SIZE * SUPERSCRIPT_FONT_RATIO).max(7.5);
+        let sup_size = (font_size * SUPERSCRIPT_FONT_RATIO).max(7.5);
         let _ = write!(
             svg,
-            r#"<text x="{:.2}" y="{:.2}" fill="{color}" font-family="{esc_font}" font-size="{sup_size:.1}" font-weight="700" text-anchor="middle" dominant-baseline="central">{esc_text}</text>"#,
+            r#"<text x="{:.2}" y="{:.2}" fill="{esc_color}" font-family="{esc_font}" font-size="{sup_size:.1}" font-weight="{weight}" text-anchor="middle" dominant-baseline="central">{esc_text}</text>"#,
             chg.x, chg.y
         );
     }
@@ -803,6 +835,7 @@ fn write_svg_texts(
     scene: &SceneSnapshot,
     bond_color: &str,
     scope: ExportScope<'_>,
+    style: &EditorStyleSettings,
 ) {
     for t in &scene.texts {
         if !scope_includes_text(scope, t) {
@@ -811,18 +844,19 @@ fn write_svg_texts(
         let size = t
             .font_size
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(16.0);
+            .unwrap_or(style.text_font_size_px);
         let family = t
             .font_family
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(ATOM_FONT_FAMILY);
+            .unwrap_or(&style.text_font_family);
         let fill = t
             .fill
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or(style.text_color.as_deref())
             .unwrap_or(bond_color);
         let weight_attr = if t.bold { r#" font-weight="bold""# } else { "" };
         let style_attr = if t.italic {
@@ -912,6 +946,7 @@ struct ShapeExportFilter<'a> {
     arrows: Option<&'a HashSet<String>>,
     rects: Option<&'a HashSet<String>>,
     show_stereo_labels: bool,
+    style: Option<&'a EditorStyleSettings>,
 }
 
 fn export_scene_svg_internal(
@@ -923,6 +958,8 @@ fn export_scene_svg_internal(
     scope: ExportScope<'_>,
     filters: ShapeExportFilter<'_>,
 ) -> String {
+    let default_style = EditorStyleSettings::default();
+    let style = filters.style.unwrap_or(&default_style);
     let ([mut min_x, mut min_y, mut max_x, mut max_y], atom_ids) =
         compute_svg_bounds_with_shapes(scene, cache, scope, filters.arrows, filters.rects);
     if filters.show_stereo_labels {
@@ -972,12 +1009,13 @@ fn export_scene_svg_internal(
     let esc_bond = xml_escape(bond_color);
     let _ = write!(
         svg,
-        r#"<g stroke="{esc_bond}" stroke-width="{BOND_THICKNESS:.2}" stroke-linecap="round" stroke-linejoin="round" fill="none">"#
+        r#"<g stroke="{esc_bond}" stroke-width="{:.2}" stroke-linecap="round" stroke-linejoin="round" fill="none">"#,
+        style.bond_thickness_px
     );
     for (idx, bond) in scene.bonds.iter().enumerate() {
         if atom_ids.contains(&bond.a) && atom_ids.contains(&bond.b) {
             if let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) {
-                write_svg_bond(&mut svg, bond, idx, a1, a2, cache, &esc_bond);
+                write_svg_bond(&mut svg, bond, idx, a1, a2, cache, &esc_bond, style);
             }
         }
     }
@@ -994,6 +1032,7 @@ fn export_scene_svg_internal(
             matches!(scope, ExportScope::Selection { .. })
                 .then_some(filters.arrows)
                 .flatten(),
+            style,
         );
     }
     svg.push_str("</g>");
@@ -1001,17 +1040,17 @@ fn export_scene_svg_internal(
     for a in &scene.atoms {
         if atom_ids.contains(&a.id) {
             if let Some(lbl) = cache.formatted_labels.get(&a.id) {
-                write_svg_atom_label(&mut svg, a, lbl, is_dark);
+                write_svg_atom_label(&mut svg, a, lbl, is_dark, bond_color, style);
             }
             if let Some(chg) = cache.placed_charges.get(&a.id) {
-                write_svg_placed_charge(&mut svg, a, chg, is_dark);
+                write_svg_placed_charge(&mut svg, a, chg, is_dark, bond_color, style);
             }
         }
     }
     if filters.show_stereo_labels {
         write_svg_stereo_labels(&mut svg, scene, cache, &atom_ids, scope, is_dark);
     }
-    write_svg_texts(&mut svg, scene, bond_color, scope);
+    write_svg_texts(&mut svg, scene, bond_color, scope, style);
     svg.push_str("</svg>");
     svg
 }
@@ -1103,6 +1142,36 @@ pub fn export_scene_svg_with_shapes_and_stereo(
     selected_rect_ids: &HashSet<String>,
     show_stereo_labels: bool,
 ) -> String {
+    export_scene_svg_with_shapes_stereo_and_style(
+        scene,
+        cache,
+        is_dark,
+        bond_color,
+        bg_color,
+        scope,
+        selected_arrow_ids,
+        selected_rect_ids,
+        show_stereo_labels,
+        &EditorStyleSettings::default(),
+    )
+}
+
+/// Export the scene restricted to `scope` plus selected arrows, visual rectangles, stereo labels,
+/// and live [`EditorStyleSettings`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn export_scene_svg_with_shapes_stereo_and_style(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    is_dark: bool,
+    bond_color: &str,
+    bg_color: &str,
+    scope: ExportScope<'_>,
+    selected_arrow_ids: &HashSet<String>,
+    selected_rect_ids: &HashSet<String>,
+    show_stereo_labels: bool,
+    style: &EditorStyleSettings,
+) -> String {
     export_scene_svg_internal(
         scene,
         cache,
@@ -1114,6 +1183,7 @@ pub fn export_scene_svg_with_shapes_and_stereo(
             arrows: Some(selected_arrow_ids),
             rects: Some(selected_rect_ids),
             show_stereo_labels,
+            style: Some(style),
         },
     )
 }
@@ -1166,6 +1236,29 @@ pub fn export_scene_png_svg_with_shapes_and_stereo(
     selected_rect_ids: &HashSet<String>,
     show_stereo_labels: bool,
 ) -> String {
+    export_scene_png_svg_with_shapes_stereo_and_style(
+        scene,
+        cache,
+        scope,
+        selected_arrow_ids,
+        selected_rect_ids,
+        show_stereo_labels,
+        &EditorStyleSettings::default(),
+    )
+}
+
+/// Export the scoped SVG + selected shapes, stereo labels, and live [`EditorStyleSettings`]
+/// using light-mode strokes on transparent background for PNG rasterization.
+#[must_use]
+pub fn export_scene_png_svg_with_shapes_stereo_and_style(
+    scene: &SceneSnapshot,
+    cache: &RenderCache,
+    scope: ExportScope<'_>,
+    selected_arrow_ids: &HashSet<String>,
+    selected_rect_ids: &HashSet<String>,
+    show_stereo_labels: bool,
+    style: &EditorStyleSettings,
+) -> String {
     export_scene_svg_internal(
         scene,
         cache,
@@ -1177,6 +1270,7 @@ pub fn export_scene_png_svg_with_shapes_and_stereo(
             arrows: Some(selected_arrow_ids),
             rects: Some(selected_rect_ids),
             show_stereo_labels,
+            style: Some(style),
         },
     )
 }
@@ -1861,7 +1955,7 @@ pub fn register_drawer_codecs(registry: &mut snapdraw_core::CodecRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render_cache::{build_render_cache, estimate_anchored_label_box};
+    use crate::render_cache::{build_render_cache, estimate_anchored_label_box, ATOM_FONT_SIZE};
     use snapdraw_core::model::{ArrowNode, BondId, MoleculeId};
 
     fn atom(

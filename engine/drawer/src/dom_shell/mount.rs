@@ -148,6 +148,7 @@ impl DomShell {
             &nav,
             &settings_dom.settings_panel,
             &help_dom.help_modal,
+            &text_dom.text_panel,
             &actions,
             &mut listeners,
         )?;

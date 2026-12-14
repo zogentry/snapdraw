@@ -64,7 +64,7 @@ pub(super) fn build_help_modal(doc: &Document, portal_body: &Element) -> Result<
 
     let help_card = doc.create_element("div")?;
     help_card.set_class_name(
-        "w-[400px] max-h-[80vh] flex flex-col bg-elevated rounded-lg shadow-md overflow-hidden",
+        "w-[400px] max-w-[calc(100vw-16px)] max-h-[80vh] flex flex-col bg-elevated rounded-lg shadow-md overflow-hidden",
     );
 
     let (help_hdr, help_close_btn) = build_help_header(doc)?;
@@ -294,7 +294,7 @@ pub(super) fn build_tour_overlay(
     let tour_step_counter = doc.create_element("span")?;
     tour_step_counter.set_class_name("text-xs text-muted");
     tour_step_counter.set_attribute("data-testid", "tour-step-counter")?;
-    tour_step_counter.set_text_content(Some("1 of 16"));
+    tour_step_counter.set_text_content(Some("1 of 11"));
 
     let tour_btns = doc.create_element("div")?;
     tour_btns.set_class_name("flex items-center gap-2");

@@ -4,8 +4,8 @@ use super::helpers::{
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
     count_scene_scope, export_scene_cdxml_scoped, export_scene_mol_v2000_scoped,
-    export_scene_png_svg_with_shapes_and_stereo, export_scene_sdf_scoped,
-    export_scene_smiles_scoped, export_scene_svg_with_shapes_and_stereo, format_copy_toast,
+    export_scene_png_svg_with_shapes_stereo_and_style, export_scene_sdf_scoped,
+    export_scene_smiles_scoped, export_scene_svg_with_shapes_stereo_and_style, format_copy_toast,
     ExportScope,
 };
 use crate::session::{BondStyleName, DrawerSession, OverlayRequest};
@@ -146,6 +146,14 @@ impl ContextMenuOverlay {
         for &(sym, key, act) in ATOM_MENU_ELEMENTS {
             push_atom_menu_item(&defs, &mut actions, key, sym, "atom", act)?;
         }
+        push_atom_menu_item(
+            &defs,
+            &mut actions,
+            "",
+            "Cycle Counterion",
+            "text",
+            "counterion",
+        )?;
 
         let active = if atom.label.is_some() {
             ""
@@ -257,15 +265,28 @@ impl ContextMenuOverlay {
     }
 
     fn open_canvas_menu(p: &ContextMenuParams<'_>, pos: &MenuPosition) -> Result<Self, JsValue> {
-        let canvas_items: &[(&str, &str, &str)] = &[
-            ("", "Ring Templates", "ring-templates"),
-            ("", "Periodic Table", "periodic-table"),
-            ("⌘A", "Select All", "select-all"),
-            ("0", "Zoom to Fit", "zoom-fit"),
-            ("", "Clear Canvas", "clear"),
-        ];
+        let canvas_items: Vec<(&str, &str, &str)> = if p.session.hit_text(p.wx, p.wy).is_some() {
+            vec![
+                ("E", "Edit Text", "edit-text"),
+                ("Del", "Delete Text", "delete-target"),
+            ]
+        } else if p.session.hit_arrow_visible(p.wx, p.wy).is_some() {
+            vec![("Del", "Delete Arrow", "delete-target")]
+        } else if p.session.hit_rect_border_visible(p.wx, p.wy).is_some() {
+            vec![("Del", "Delete Shape", "delete-target")]
+        } else {
+            vec![
+                ("", "Ring Templates", "ring-templates"),
+                ("", "Periodic Table", "periodic-table"),
+                ("⌘A", "Select All", "select-all"),
+                ("C", "Center View", "recenter"),
+                ("0", "Zoom to Fit", "zoom-fit"),
+                ("", "Clean 2D", "clean-2d"),
+                ("", "Clear Canvas", "clear"),
+            ]
+        };
         let defs = Array::new();
-        for &(key, label, _) in canvas_items {
+        for &(key, label, _) in &canvas_items {
             let obj = Object::new();
             Reflect::set(&obj, &"key".into(), &key.into())?;
             Reflect::set(&obj, &"label".into(), &label.into())?;
@@ -508,9 +529,31 @@ fn sync_label_dropdown(ctx: &DropdownSyncCtx) {
     ctx.row_els.borrow_mut().clear();
     ctx.dropdown.set_inner_html("");
     if let Ok(dd_html) = ctx.dropdown.clone().dyn_into::<HtmlElement>() {
-        let _ = dd_html
-            .style()
-            .set_property("display", if showing { "block" } else { "none" });
+        let st = dd_html.style();
+        let _ = st.set_property("display", if showing { "block" } else { "none" });
+        if showing {
+            let near_bottom = ctx
+                .dropdown
+                .parent_element()
+                .map(|p| p.get_bounding_client_rect().bottom())
+                .zip(
+                    web_sys::window()
+                        .and_then(|w| w.inner_height().ok())
+                        .and_then(|v| v.as_f64()),
+                )
+                .is_some_and(|(bot, vh)| bot + 140.0 > vh);
+            if near_bottom {
+                let _ = st.set_property("top", "auto");
+                let _ = st.set_property("bottom", "100%");
+                let _ = st.set_property("margin-top", "0px");
+                let _ = st.set_property("margin-bottom", "4px");
+            } else {
+                let _ = st.remove_property("top");
+                let _ = st.remove_property("bottom");
+                let _ = st.remove_property("margin-top");
+                let _ = st.remove_property("margin-bottom");
+            }
+        }
     }
     if !showing {
         return;
@@ -1020,7 +1063,7 @@ impl DomShell {
 
         let exported = match fmt {
             "svg" => {
-                let svg = export_scene_svg_with_shapes_and_stereo(
+                let svg = export_scene_svg_with_shapes_stereo_and_style(
                     &session.scene,
                     &cache,
                     is_dark,
@@ -1030,6 +1073,7 @@ impl DomShell {
                     &sel_arrows,
                     &sel_rects,
                     session.show_stereo_labels,
+                    &session.style,
                 );
                 let toast = format_copy_toast("Copied", atoms, mols, annots, "SVG");
                 self.deliver_text_export(
@@ -1042,13 +1086,14 @@ impl DomShell {
                 true
             }
             "png" => {
-                let svg = export_scene_png_svg_with_shapes_and_stereo(
+                let svg = export_scene_png_svg_with_shapes_stereo_and_style(
                     &session.scene,
                     &cache,
                     scope,
                     &sel_arrows,
                     &sel_rects,
                     session.show_stereo_labels,
+                    &session.style,
                 );
                 let toast = format_copy_toast("Copied", atoms, mols, annots, "PNG");
                 export_svg_as_png(

@@ -6395,6 +6395,7 @@ fn bond_tools_keyboard_1_2_charge_enter_space_shift_r_and_carbon_guard() {
             ..
         }
     ));
+    sess.close_all_overlays();
     sess.pending_overlay = OverlayRequest::None;
 
     // Off-atom Space arms panning cursor
@@ -6760,4 +6761,201 @@ fn outward_only_ring_fusion_drawer_session_never_overlaps_single_benzene() {
             assert!(d > 10.0, "fused benzene atoms must not overlap: dist={d}");
         }
     }
+}
+
+#[test]
+fn settings_style_drives_render_cache_and_svg_export_and_resets_cleanly() {
+    use snapdraw_drawer::export::{export_scene_svg_with_shapes_stereo_and_style, ExportScope};
+    use snapdraw_drawer::render_cache::{
+        build_render_cache_with_style, estimate_anchored_label_box, estimate_text_box_size,
+    };
+
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 6, "x": 200.0, "y": 200.0 }));
+    let a0 = sess.scene.atoms[0].id;
+    let b0 = sess.scene.bonds[0].id;
+    let _ = sess.apply_atom_label(a0, "O");
+    let _ = sess.set_bond_style(b0, snapdraw_drawer::session::BondStyleName::Wedge);
+
+    sess.update_style(&json!({
+        "atomFontSizePx": 22.0,
+        "labelWeight": 400,
+        "useCpkColors": false,
+        "bondThicknessPx": 3.0,
+        "bondSpacingPx": 9.0,
+        "bondWedgePx": 10.0,
+        "doubleBondShortening": 0.45,
+        "showStereoLabels": false
+    }));
+    assert!(!sess.show_stereo_labels);
+
+    let cache = build_render_cache_with_style(
+        &sess.scene,
+        sess.scene_revision,
+        &sess.style,
+        |el, txt, chg, ar| {
+            estimate_anchored_label_box(el, txt, chg, ar, sess.style.atom_font_size_px)
+        },
+        |content, sz, _| estimate_text_box_size(content, sz),
+    );
+    let clip_22 = cache.atom_clip_rects.get(&a0).copied().unwrap();
+
+    let empty = std::collections::HashSet::new();
+    let svg = export_scene_svg_with_shapes_stereo_and_style(
+        &sess.scene,
+        &cache,
+        false,
+        "#123456",
+        "#ffffff",
+        ExportScope::All,
+        &empty,
+        &empty,
+        sess.show_stereo_labels,
+        &sess.style,
+    );
+    assert!(
+        svg.contains(r#"font-size="22.0""#),
+        "expected 22.0 font size: {svg}"
+    );
+    assert!(
+        svg.contains(r#"font-weight="400""#),
+        "expected 400 weight: {svg}"
+    );
+    assert!(
+        svg.contains(r##"fill="#123456""##),
+        "monochrome CPK=off must use bond color: {svg}"
+    );
+    assert!(
+        svg.contains(r#"stroke-width="3.00""#),
+        "expected 3.00 bond stroke: {svg}"
+    );
+
+    // Default style yields smaller clip box & restores showStereoLabels=true on reset_style
+    sess.reset_style();
+    assert!(sess.show_stereo_labels);
+    assert_eq!(sess.style.label_weight, 600);
+    let default_cache = build_render_cache_with_style(
+        &sess.scene,
+        sess.scene_revision,
+        &sess.style,
+        |el, txt, chg, ar| {
+            estimate_anchored_label_box(el, txt, chg, ar, sess.style.atom_font_size_px)
+        },
+        |content, sz, _| estimate_text_box_size(content, sz),
+    );
+    let clip_def = default_cache.atom_clip_rects.get(&a0).copied().unwrap();
+    assert!(
+        (clip_22[2] - clip_22[0]) > (clip_def[2] - clip_def[0]),
+        "larger atomFontSizePx must expand computed label clip box"
+    );
+}
+
+#[test]
+fn c_key_centers_view_when_not_hovering_atom_and_space_tap_opens_context_menu() {
+    use snapdraw_drawer::session::OverlayRequest;
+
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.camera.width = 900.0;
+    sess.camera.height = 600.0;
+    sess.execute_drawer_command(
+        "draw.ring",
+        &json!({ "sides": 6, "x": 1600.0, "y": -900.0 }),
+    );
+    let a0_id = sess.scene.atoms[0].id;
+    let a0_pos = sess.scene.atoms[0].pos();
+    let _ = sess.apply_atom_label(a0_id, "N");
+
+    // 1. Plain C with no hovered atom centers view onto off-screen ring
+    assert!(sess.handle_key_down("c", false, false, false));
+    let s0 = sess.camera.world_to_screen(a0_pos.x, a0_pos.y);
+    assert!(
+        s0.x >= 40.0 && s0.x <= 860.0 && s0.y >= 40.0 && s0.y <= 560.0,
+        "C shortcut must center off-screen structure into viewport: {s0:?}"
+    );
+
+    // 2. Hovering atom N + pressing C restores element to C without re-centering away
+    sess.handle_pointer(
+        PointerKind::Move,
+        s0.x,
+        s0.y,
+        a0_pos.x,
+        a0_pos.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().target_atom_id, Some(a0_id.0));
+    assert!(sess.handle_key_down("c", false, false, false));
+    assert_eq!(sess.scene.atoms[0].element, "C");
+
+    // 3. Spacebar tap over hovered atom opens Atom context menu; tapping again closes it
+    assert!(sess.handle_key_down(" ", false, false, false));
+    sess.handle_key_up(" ", false);
+    assert!(matches!(
+        sess.pending_overlay,
+        OverlayRequest::ContextMenu {
+            atom_id: Some(id),
+            ..
+        } if id == a0_id
+    ));
+    sess.pending_overlay = OverlayRequest::None;
+    assert!(sess.handle_key_down(" ", false, false, false));
+    sess.handle_key_up(" ", false);
+    assert!(matches!(sess.pending_overlay, OverlayRequest::CloseAll));
+    sess.pending_overlay = OverlayRequest::None;
+
+    // 4. Off-atom Space + drag pan must NOT open context menu on keyup
+    sess.handle_pointer(
+        PointerKind::Move,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.handle_key_down(" ", false, false, false));
+    sess.handle_pointer(
+        PointerKind::Down,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        240.0,
+        220.0,
+        200.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 240.0, 220.0, 200.0, 200.0, 0, false, false);
+    sess.handle_key_up(" ", false);
+    assert!(
+        matches!(sess.pending_overlay, OverlayRequest::None),
+        "Spacebar drag pan must not open context menu"
+    );
+}
+
+#[test]
+fn clean_2d_honors_style_bond_length_setting() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 6, "x": 200.0, "y": 200.0 }));
+    sess.update_style(&json!({ "bondLengthPx": 36.0 }));
+    assert!(sess.clean_selection_or_all().unwrap());
+    let b = &sess.scene.bonds[0];
+    let a1 = sess.scene.atoms.iter().find(|a| a.id == b.a).unwrap();
+    let a2 = sess.scene.atoms.iter().find(|a| a.id == b.b).unwrap();
+    let len = (a2.x - a1.x).hypot(a2.y - a1.y);
+    assert!(
+        (len - 36.0).abs() < 0.2,
+        "Clean 2D must normalize bond length to style.bond_length_px=36, got {len}"
+    );
 }

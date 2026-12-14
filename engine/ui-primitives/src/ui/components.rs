@@ -934,7 +934,7 @@ pub mod web {
     ) -> ViewResult<(Element, HtmlInputElement)> {
         let lbl = doc.create_element("label")?;
         lbl.set_class_name(super::SWITCH_LABEL_CLASS);
-        let rel = append_el(doc, &lbl, "span", "relative", None)?;
+        let rel = append_el(doc, &lbl, "span", "relative inline-block", None)?;
         let inp: HtmlInputElement = append_el(doc, &rel, "input", super::SWITCH_INPUT_CLASS, None)?
             .dyn_into()
             .map_err(|_| ViewError::new("Failed HtmlInputElement cast"))?;

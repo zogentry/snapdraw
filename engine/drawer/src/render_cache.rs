@@ -326,6 +326,7 @@ fn push_offset_bond_obstacle(
     off: f64,
     trim_start: f64,
     trim_end: f64,
+    bond_thickness: f64,
 ) {
     let [x1, y1, x2, y2] = endpoints;
     let dx = x2 - x1;
@@ -343,7 +344,7 @@ fn push_offset_bond_obstacle(
         y1: y1 + dy * trim_start + ny * off,
         x2: x1 + dx * (1.0 - trim_end) + nx * off,
         y2: y1 + dy * (1.0 - trim_end) + ny * off,
-        half_width: BOND_THICKNESS * 0.5 + 0.5,
+        half_width: bond_thickness * 0.5 + 0.5,
     });
 }
 
@@ -351,10 +352,15 @@ fn build_bond_obstacles(
     scene: &SceneSnapshot,
     by_id: &HashMap<AtomId, &AtomNode>,
     adj: &HashMap<AtomId, Vec<AtomId>>,
+    style: &EditorStyleSettings,
 ) -> (Vec<u32>, Vec<u32>, Vec<BondObstacle>) {
     let mut shapes = Vec::with_capacity(scene.bonds.len());
     let mut orients = Vec::with_capacity(scene.bonds.len());
     let mut obstacles = Vec::with_capacity(scene.bonds.len() * 2 + scene.arrows.len());
+    let bond_thickness = style.bond_thickness_px;
+    let bond_spacing = style.bond_spacing_px;
+    let bond_wedge = style.bond_wedge_px;
+    let shortening = style.double_bond_shortening;
 
     for bond in &scene.bonds {
         let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
@@ -370,8 +376,8 @@ fn build_bond_obstacles(
         orients.push(orient);
 
         let hw = match shape {
-            3..=5 => BOND_WEDGE * 0.5 + 1.0,
-            _ => BOND_THICKNESS * 0.5 + 0.5,
+            3..=5 => bond_wedge * 0.5 + 1.0,
+            _ => bond_thickness * 0.5 + 0.5,
         };
         let pts = [a1.x, a1.y, a2.x, a2.y];
         obstacles.push(BondObstacle {
@@ -386,16 +392,8 @@ fn build_bond_obstacles(
 
         let deg1 = adj.get(&bond.a).map_or(0, Vec::len);
         let deg2 = adj.get(&bond.b).map_or(0, Vec::len);
-        let t_start = if deg1 <= 1 {
-            0.0
-        } else {
-            DOUBLE_BOND_SHORTENING * 0.5
-        };
-        let t_end = if deg2 <= 1 {
-            0.0
-        } else {
-            DOUBLE_BOND_SHORTENING * 0.5
-        };
+        let t_start = if deg1 <= 1 { 0.0 } else { shortening * 0.5 };
+        let t_end = if deg2 <= 1 { 0.0 } else { shortening * 0.5 };
 
         if shape == 1 {
             match orient {
@@ -405,41 +403,60 @@ fn build_bond_obstacles(
                         &mut obstacles,
                         bond,
                         pts,
-                        side * BOND_SPACING,
+                        side * bond_spacing,
                         t_start,
                         t_end,
+                        bond_thickness,
                     );
                 }
                 _ => {
                     let sym_t = if deg1 <= 1 || deg2 <= 1 {
                         0.0
                     } else {
-                        DOUBLE_BOND_SHORTENING * 0.5
+                        shortening * 0.5
                     };
                     push_offset_bond_obstacle(
                         &mut obstacles,
                         bond,
                         pts,
-                        BOND_SPACING * 0.5,
+                        bond_spacing * 0.5,
                         sym_t,
                         sym_t,
+                        bond_thickness,
                     );
                     push_offset_bond_obstacle(
                         &mut obstacles,
                         bond,
                         pts,
-                        -BOND_SPACING * 0.5,
+                        -bond_spacing * 0.5,
                         sym_t,
                         sym_t,
+                        bond_thickness,
                     );
                 }
             }
         } else if shape == 2 {
-            let triple_off = BOND_SPACING * snapdraw_web_ui::atom_label::TRIPLE_BOND_SPACING_RATIO;
+            let triple_off = bond_spacing * snapdraw_web_ui::atom_label::TRIPLE_BOND_SPACING_RATIO;
             let tt_start = t_start * snapdraw_web_ui::atom_label::TRIPLE_BOND_TRIM_SCALE;
             let tt_end = t_end * snapdraw_web_ui::atom_label::TRIPLE_BOND_TRIM_SCALE;
-            push_offset_bond_obstacle(&mut obstacles, bond, pts, triple_off, tt_start, tt_end);
-            push_offset_bond_obstacle(&mut obstacles, bond, pts, -triple_off, tt_start, tt_end);
+            push_offset_bond_obstacle(
+                &mut obstacles,
+                bond,
+                pts,
+                triple_off,
+                tt_start,
+                tt_end,
+                bond_thickness,
+            );
+            push_offset_bond_obstacle(
+                &mut obstacles,
+                bond,
+                pts,
+                -triple_off,
+                tt_start,
+                tt_end,
+                bond_thickness,
+            );
         }
     }
 
@@ -527,6 +544,7 @@ struct PlacementOutputs {
     atom_script_rects: BTreeMap<AtomId, Vec<[f64; 4]>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_atom_labels_two_pass(
     scene: &SceneSnapshot,
     by_id: &HashMap<AtomId, &AtomNode>,
@@ -534,6 +552,7 @@ fn place_atom_labels_two_pass(
     bond_order_sum: &HashMap<AtomId, i32>,
     bond_obstacles: &[BondObstacle],
     text_boxes: &BTreeMap<String, PlacedTextBox>,
+    atom_font_size: f64,
     mut measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
 ) -> PlacementOutputs {
     let mut entries: Vec<LabeledAtomEntry<'_>> = Vec::new();
@@ -614,8 +633,8 @@ fn place_atom_labels_two_pass(
             neighbors: &e.neighbor_coords,
             bond_obstacles,
             box_obstacles: &obs,
-            font_width: ATOM_FONT_SIZE * 0.68,
-            font_height: ATOM_FONT_SIZE,
+            font_width: atom_font_size * 0.68,
+            font_height: atom_font_size,
         };
         let (pl, world_box, score) =
             solve_atom_label_placement_measured(&query, &mut cached_measure);
@@ -646,8 +665,8 @@ fn place_atom_labels_two_pass(
                 neighbors: &e.neighbor_coords,
                 bond_obstacles,
                 box_obstacles: &obs,
-                font_width: ATOM_FONT_SIZE * 0.68,
-                font_height: ATOM_FONT_SIZE,
+                font_width: atom_font_size * 0.68,
+                font_height: atom_font_size,
             };
             let (pl, world_box, score) =
                 solve_atom_label_placement_measured(&query, &mut cached_measure);
@@ -685,7 +704,7 @@ fn place_atom_labels_two_pass(
             &pl.text,
             0,
             pl.anchor_right,
-            ATOM_FONT_SIZE,
+            atom_font_size,
         );
         let body_offset = if !est.script_rects.is_empty() {
             [
@@ -744,6 +763,7 @@ fn place_formal_charges(
     atom_clip_rects: &BTreeMap<AtomId, [f64; 4]>,
     bond_obstacles: &[BondObstacle],
     text_boxes: &BTreeMap<String, PlacedTextBox>,
+    atom_font_size: f64,
 ) -> BTreeMap<AtomId, PlacedCharge> {
     let mut charged: Vec<(&AtomNode, usize)> = scene
         .atoms
@@ -805,7 +825,7 @@ fn place_formal_charges(
             neighbors: &neighbor_coords,
             bond_obstacles,
             box_obstacles: &box_obstacles,
-            font_height: ATOM_FONT_SIZE,
+            font_height: atom_font_size,
         };
         if let Some(cp) = solve_charge_placement(&query) {
             peer_charge_boxes.push(cp.bbox);
@@ -827,19 +847,19 @@ fn place_formal_charges(
     placed_charges
 }
 
-fn bond_stroke_offsets(shape: u32, orient: u32) -> [f64; 3] {
+fn bond_stroke_offsets(shape: u32, orient: u32, bond_spacing: f64, bond_wedge: f64) -> [f64; 3] {
     match shape {
         1 => match orient {
-            0 => [0.0, -BOND_SPACING, 0.0],
-            1 => [0.0, BOND_SPACING, 0.0],
-            _ => [-BOND_SPACING * 0.5, BOND_SPACING * 0.5, 0.0],
+            0 => [0.0, -bond_spacing, 0.0],
+            1 => [0.0, bond_spacing, 0.0],
+            _ => [-bond_spacing * 0.5, bond_spacing * 0.5, 0.0],
         },
         2 => {
-            let t = BOND_SPACING * TRIPLE_BOND_SPACING_RATIO;
+            let t = bond_spacing * TRIPLE_BOND_SPACING_RATIO;
             [0.0, -t, t]
         }
-        3..=5 => [-BOND_WEDGE * 0.5, 0.0, BOND_WEDGE * 0.5],
-        6 => [-BOND_SPACING * 0.5, BOND_SPACING * 0.5, 0.0],
+        3..=5 => [-bond_wedge * 0.5, 0.0, bond_wedge * 0.5],
+        6 => [-bond_spacing * 0.5, bond_spacing * 0.5, 0.0],
         _ => [0.0, 0.0, 0.0],
     }
 }
@@ -888,21 +908,14 @@ pub fn build_render_cache_with_styled_text(
     measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
     measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
 ) -> RenderCache {
-    build_render_cache_inner(
-        scene,
-        revision,
-        16.0,
-        ATOM_FONT_FAMILY,
-        measure_box,
-        measure_text,
-    )
+    let default_style = EditorStyleSettings::default();
+    build_render_cache_inner(scene, revision, &default_style, measure_box, measure_text)
 }
 
 fn build_render_cache_inner(
     scene: &SceneSnapshot,
     revision: u64,
-    default_font_size: f64,
-    default_font_family: &str,
+    style: &EditorStyleSettings,
     measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
     mut measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
 ) -> RenderCache {
@@ -928,11 +941,12 @@ fn build_render_cache_inner(
 
     let text_boxes = collect_text_boxes(
         scene,
-        default_font_size,
-        default_font_family,
+        style.text_font_size_px,
+        &style.text_font_family,
         &mut measure_text,
     );
-    let (bond_shapes, bond_orients, bond_obstacles) = build_bond_obstacles(scene, &by_id, &adj);
+    let (bond_shapes, bond_orients, bond_obstacles) =
+        build_bond_obstacles(scene, &by_id, &adj, style);
     let PlacementOutputs {
         formatted_labels,
         atom_clip_rects,
@@ -945,6 +959,7 @@ fn build_render_cache_inner(
         &bond_order_sum,
         &bond_obstacles,
         &text_boxes,
+        style.atom_font_size_px,
         measure_box,
     );
 
@@ -955,6 +970,7 @@ fn build_render_cache_inner(
         &atom_clip_rects,
         &bond_obstacles,
         &text_boxes,
+        style.atom_font_size_px,
     );
 
     let mut bond_coords = Vec::with_capacity(scene.bonds.len() * 4);
@@ -976,7 +992,8 @@ fn build_render_cache_inner(
         };
         let shape = bond_shapes.get(idx).copied().unwrap_or(0);
         let orient = bond_orients.get(idx).copied().unwrap_or(2);
-        let all_offs = bond_stroke_offsets(shape, orient);
+        let all_offs =
+            bond_stroke_offsets(shape, orient, style.bond_spacing_px, style.bond_wedge_px);
         let offs = &all_offs[..bond_stroke_offset_count(shape)];
 
         let b1 = atom_body_rects.get(&bond.a).copied().unwrap_or([0.0; 4]);
@@ -1424,15 +1441,9 @@ pub fn build_render_cache_with_style_and_styled_text(
     measure_box: impl FnMut(&str, &str, i32, bool) -> [f64; 4],
     measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
 ) -> RenderCache {
-    let mut cache = build_render_cache_inner(
-        scene,
-        revision,
-        style.text_font_size_px,
-        &style.text_font_family,
-        measure_box,
-        measure_text,
-    );
-    let pad_delta = style.label_clearance_px - ATOM_LABEL_PAD_X;
+    let clamped = style.clone().clamped();
+    let mut cache = build_render_cache_inner(scene, revision, &clamped, measure_box, measure_text);
+    let pad_delta = clamped.label_clearance_px - ATOM_LABEL_PAD_X;
     if pad_delta.abs() > 1e-6 {
         for rect in cache.atom_clip_rects.values_mut() {
             rect[0] -= pad_delta;

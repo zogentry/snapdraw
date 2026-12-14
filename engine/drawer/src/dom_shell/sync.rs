@@ -135,6 +135,22 @@ impl DomShell {
             self.last_help_key = None;
             return;
         }
+        let _ = self.copy_menu.style().set_property("display", "none");
+        let _ = self.copy_btn.set_attribute("aria-expanded", "false");
+        if let Ok(Some(sm)) = self
+            .doc
+            .query_selector("[data-testid=\"visual-shapes-menu\"]")
+        {
+            if let Ok(sm_el) = sm.dyn_into::<web_sys::HtmlElement>() {
+                let _ = sm_el.style().set_property("display", "none");
+            }
+        }
+        if let Ok(Some(sb)) = self
+            .doc
+            .query_selector("[data-testid=\"visual-shapes-btn\"]")
+        {
+            let _ = sb.set_attribute("aria-expanded", "false");
+        }
         let raw_rect = self.help_trigger_wrap.get_bounding_client_rect();
         let wrap_rect = if raw_rect.width() > 0.0 {
             raw_rect
@@ -142,10 +158,12 @@ impl DomShell {
             self.nav_overflow_btn.get_bounding_client_rect()
         };
         let vw = self.viewport_width_or(1440.0);
+        let vh = self.viewport_height_or(960.0);
         let clamped_left = wrap_rect.left().min((vw - 408.0).max(8.0)).max(8.0);
+        let clamped_top = (wrap_rect.bottom() + 4.0).clamp(8.0, (vh - 160.0).max(8.0));
         let help_st = self.help_modal.style();
-        let _ = help_st.set_property("top", &format!("{}px", wrap_rect.bottom() + 4.0));
-        let _ = help_st.set_property("left", &format!("{clamped_left}px"));
+        let _ = help_st.set_property("top", &format!("{clamped_top:.1}px"));
+        let _ = help_st.set_property("left", &format!("{clamped_left:.1}px"));
         if self.help_search_input.value() != session.help_query {
             self.help_search_input.set_value(&session.help_query);
         }
@@ -176,12 +194,33 @@ impl DomShell {
             },
         );
         if session.settings_open {
+            let _ = self.copy_menu.style().set_property("display", "none");
+            let _ = self.copy_btn.set_attribute("aria-expanded", "false");
+            if let Ok(Some(sm)) = self
+                .doc
+                .query_selector("[data-testid=\"visual-shapes-menu\"]")
+            {
+                if let Ok(sm_el) = sm.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = sm_el.style().set_property("display", "none");
+                }
+            }
+            if let Ok(Some(sb)) = self
+                .doc
+                .query_selector("[data-testid=\"visual-shapes-btn\"]")
+            {
+                let _ = sb.set_attribute("aria-expanded", "false");
+            }
             let btn_rect = self.settings_btn.get_bounding_client_rect();
             let vw = self.viewport_width_or(1440.0);
+            let vh = self.viewport_height_or(960.0);
             let clamped_left = btn_rect.left().min((vw - 296.0).max(8.0)).max(8.0);
+            let clamped_top = (btn_rect.bottom() + 4.0).clamp(8.0, (vh - 160.0).max(8.0));
+            let max_h = (vh - clamped_top - 12.0).max(160.0);
             let st = self.settings_panel.style();
-            let _ = st.set_property("top", &format!("{}px", btn_rect.bottom() + 4.0));
-            let _ = st.set_property("left", &format!("{clamped_left}px"));
+            let _ = st.set_property("top", &format!("{clamped_top:.1}px"));
+            let _ = st.set_property("left", &format!("{clamped_left:.1}px"));
+            let _ = st.set_property("max-height", &format!("{max_h:.1}px"));
+            let _ = st.set_property("overflow-y", "auto");
         }
         self.sync_settings_sliders(session);
         let _ = self.text_panel.style().set_property(
@@ -316,6 +355,16 @@ impl DomShell {
             .ok()
             .flatten()
             .or_else(|| {
+                if step.id == "arrow-tool" {
+                    self.doc
+                        .query_selector(r#"[data-testid="visual-shapes-btn"]"#)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
                 if step.is_canvas_step {
                     self.doc
                         .query_selector(r#"[data-tour="canvas"]"#)
@@ -369,19 +418,25 @@ impl DomShell {
         const TOOLTIP_WIDTH: f64 = 320.0;
         const TOOLTIP_GAP: f64 = 16.0;
         const SCREEN_PADDING: f64 = 16.0;
-        let (raw_x, raw_y) = match placement {
-            "top" => (rx + rw / 2.0 - TOOLTIP_WIDTH / 2.0, ry - TOOLTIP_GAP),
-            "bottom" => (rx + rw / 2.0 - TOOLTIP_WIDTH / 2.0, ry + rh + TOOLTIP_GAP),
-            "left" => (rx - TOOLTIP_WIDTH - TOOLTIP_GAP, ry + rh / 2.0),
-            "right" => (rx + rw + TOOLTIP_GAP, ry + rh / 2.0),
-            _ => (rx, ry + rh + TOOLTIP_GAP),
-        };
         let _ = self.tour_tooltip.style().set_property("display", "block");
         let tooltip_h = self
             .tour_tooltip
             .get_bounding_client_rect()
             .height()
-            .max(200.0);
+            .max(160.0);
+        let (raw_x, raw_y) = match placement {
+            "top" => (
+                rx + rw / 2.0 - TOOLTIP_WIDTH / 2.0,
+                ry - tooltip_h - TOOLTIP_GAP,
+            ),
+            "bottom" => (rx + rw / 2.0 - TOOLTIP_WIDTH / 2.0, ry + rh + TOOLTIP_GAP),
+            "left" => (
+                rx - TOOLTIP_WIDTH - TOOLTIP_GAP,
+                ry + rh / 2.0 - tooltip_h / 2.0,
+            ),
+            "right" => (rx + rw + TOOLTIP_GAP, ry + rh / 2.0 - tooltip_h / 2.0),
+            _ => (rx, ry + rh + TOOLTIP_GAP),
+        };
         let max_x = (win_w - TOOLTIP_WIDTH - SCREEN_PADDING).max(SCREEN_PADDING);
         let max_y = (win_h - tooltip_h - SCREEN_PADDING).max(SCREEN_PADDING);
         let tx = raw_x.clamp(SCREEN_PADDING, max_x);

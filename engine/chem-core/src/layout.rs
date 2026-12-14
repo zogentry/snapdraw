@@ -790,16 +790,33 @@ pub fn normalize_scene_scale(
 
 /// Re-layout either components touched by `selected_atom_ids` (if non-empty) or
 /// every connected component in `scene`, keeping each cleaned component centered
-/// on its original centroid.
+/// on its original centroid and using `CANONICAL_BOND_LENGTH` (`27.0` px).
 #[must_use]
 pub fn clean_scene_2d(
     scene: &SceneSnapshot,
     selected_atom_ids: Option<&HashSet<AtomId>>,
 ) -> SceneSnapshot {
+    clean_scene_2d_with_bond_length(scene, selected_atom_ids, CANONICAL_BOND_LENGTH)
+}
+
+/// Re-layout either components touched by `selected_atom_ids` (if non-empty) or
+/// every connected component in `scene` with an explicit target single-bond length.
+#[must_use]
+pub fn clean_scene_2d_with_bond_length(
+    scene: &SceneSnapshot,
+    selected_atom_ids: Option<&HashSet<AtomId>>,
+    bond_length_px: f64,
+) -> SceneSnapshot {
     let mut out = scene.clone();
     if out.atoms.is_empty() {
         return out;
     }
+    let target_len = if bond_length_px.is_finite() && bond_length_px > 1.0 {
+        bond_length_px.clamp(15.0, 40.0)
+    } else {
+        CANONICAL_BOND_LENGTH
+    };
+    let scale = target_len / CANONICAL_BOND_LENGTH;
     let by_id: HashMap<AtomId, usize> = out
         .atoms
         .iter()
@@ -836,6 +853,12 @@ pub fn clean_scene_2d(
             220.0
         };
         layout_single_component(&comp, &mut out.atoms, &by_id, &out.bonds, cx, cy);
+        if (scale - 1.0).abs() > 1e-6 && comp.len() > 1 {
+            for &gi in &comp {
+                out.atoms[gi].x = cx + (out.atoms[gi].x - cx) * scale;
+                out.atoms[gi].y = cy + (out.atoms[gi].y - cy) * scale;
+            }
+        }
     }
     out
 }

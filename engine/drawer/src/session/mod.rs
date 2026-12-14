@@ -76,6 +76,7 @@ pub struct DrawerSession {
     pub last_pointer_world: Option<Point>,
     pub shift_held: bool,
     pub space_held: bool,
+    pub space_pan_used: bool,
     pub interaction: InteractionState,
     pub has_dom_text_editor: bool,
     pub text_editor_open: bool,
@@ -168,6 +169,7 @@ impl DrawerSession {
             last_pointer_world: None,
             shift_held: false,
             space_held: false,
+            space_pan_used: false,
             interaction: InteractionState::Idle,
             has_dom_text_editor: false,
             text_editor_open: false,
@@ -1168,11 +1170,16 @@ impl DrawerSession {
 
     pub fn set_help_open(&mut self, open: bool) {
         self.help_open = open;
+        if open {
+            self.settings_open = false;
+            self.text_panel_open = false;
+        }
     }
 
     pub fn set_settings_open(&mut self, open: bool) {
         self.settings_open = open;
         if open {
+            self.help_open = false;
             self.text_panel_open = false;
         }
     }
@@ -1180,6 +1187,7 @@ impl DrawerSession {
     pub fn set_text_panel_open(&mut self, open: bool) {
         self.text_panel_open = open;
         if open {
+            self.help_open = false;
             self.settings_open = false;
         }
     }
@@ -1211,6 +1219,7 @@ impl DrawerSession {
 
     pub fn reset_style(&mut self) {
         self.style = EditorStyleSettings::default();
+        self.show_stereo_labels = true;
         self.style_revision = self.style_revision.wrapping_add(1);
         self.render_cache = None;
         self.emit_event(
