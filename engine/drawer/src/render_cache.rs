@@ -5,14 +5,20 @@
 
 use serde::{Deserialize, Serialize};
 use snapdraw_core::elements::implicit_hydrogens;
-use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondOrder, BondStereo, SceneSnapshot};
-use snapdraw_core::scene::{auto_double_bond_orient, validate_scene_valences};
+use snapdraw_core::model::{
+    AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, SceneSnapshot,
+};
+use snapdraw_core::scene::{
+    auto_double_bond_orient, shortest_cycle_centroid, validate_scene_valences,
+};
+use snapdraw_core::stereo::perceive_stereochemistry;
 pub use snapdraw_web_ui::atom_label::estimate_label_width;
 use snapdraw_web_ui::atom_label::{
     bond_endpoint_clip_rect, estimate_anchored_label_box as shared_estimate_anchored_label_box,
     estimate_anchored_label_layout, solve_atom_label_placement_measured, solve_charge_placement,
-    AtomLabelPlacement, BondObstacle, ChargePlacementQuery, PlacementQuery, LABEL_PAD_X,
-    LABEL_PAD_Y, TRIPLE_BOND_SPACING_RATIO,
+    solve_stereo_label_placement, AtomLabelPlacement, BondObstacle, ChargePlacementQuery,
+    PlacementQuery, StereoPlacementQuery, StereoTargetKind, LABEL_PAD_X, LABEL_PAD_Y,
+    TRIPLE_BOND_SPACING_RATIO,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -81,6 +87,19 @@ pub struct PlacedTextBox {
     pub line_height: f64,
 }
 
+/// Resolved collision-aware placement for one `(R)`/`(S)` or `(E)`/`(Z)` stereo descriptor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacedStereoLabel {
+    pub atom_id: Option<AtomId>,
+    pub bond_id: Option<BondId>,
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Precomputed typed rendering buffers for one scene revision.
 #[derive(Debug, Clone, Default)]
 pub struct RenderCache {
@@ -88,6 +107,7 @@ pub struct RenderCache {
     pub adj: HashMap<AtomId, Vec<AtomId>>,
     pub formatted_labels: BTreeMap<AtomId, PlacedAtomLabel>,
     pub placed_charges: BTreeMap<AtomId, PlacedCharge>,
+    pub placed_stereo_labels: Vec<PlacedStereoLabel>,
     pub atom_clip_rects: BTreeMap<AtomId, [f64; 4]>,
     pub text_boxes: BTreeMap<String, PlacedTextBox>,
     pub bond_coords: Vec<f64>,
@@ -945,12 +965,22 @@ pub fn build_render_cache_with_text(
     }
 
     let invalid_valence_atoms = validate_scene_valences(scene).into_iter().collect();
+    let placed_stereo_labels = place_stereo_labels(
+        scene,
+        &by_id,
+        &adj,
+        &atom_clip_rects,
+        &placed_charges,
+        &bond_obstacles,
+        &text_boxes,
+    );
 
     RenderCache {
         revision,
         adj,
         formatted_labels,
         placed_charges,
+        placed_stereo_labels,
         atom_clip_rects,
         text_boxes,
         bond_coords,
@@ -961,6 +991,130 @@ pub fn build_render_cache_with_text(
         bond_clips,
         invalid_valence_atoms,
     }
+}
+
+fn place_stereo_labels(
+    scene: &SceneSnapshot,
+    by_id: &HashMap<AtomId, &AtomNode>,
+    adj: &HashMap<AtomId, Vec<AtomId>>,
+    atom_clip_rects: &BTreeMap<AtomId, [f64; 4]>,
+    placed_charges: &BTreeMap<AtomId, PlacedCharge>,
+    bond_obstacles: &[BondObstacle],
+    text_boxes: &BTreeMap<String, PlacedTextBox>,
+) -> Vec<PlacedStereoLabel> {
+    let anns = perceive_stereochemistry(scene);
+    if anns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ring_centroids_pts: Vec<[f64; 2]> = Vec::new();
+    for bond in &scene.bonds {
+        if let Some(c) = shortest_cycle_centroid(scene, bond.a, bond.b) {
+            if !ring_centroids_pts
+                .iter()
+                .any(|prev| (prev[0] - c.x).hypot(prev[1] - c.y) < 2.0)
+            {
+                ring_centroids_pts.push([c.x, c.y]);
+            }
+        }
+    }
+    let mut ring_centroids = Vec::with_capacity(ring_centroids_pts.len() * 2);
+    for pt in ring_centroids_pts {
+        ring_centroids.extend_from_slice(&pt);
+    }
+
+    let mut box_obstacles = Vec::with_capacity(
+        atom_clip_rects.len() * 4
+            + placed_charges.len() * 4
+            + text_boxes.len() * 4
+            + anns.len() * 4,
+    );
+    for (aid, rel) in atom_clip_rects {
+        if let Some(a) = by_id.get(aid) {
+            box_obstacles.extend_from_slice(&[
+                a.x + rel[0],
+                a.y + rel[1],
+                a.x + rel[2],
+                a.y + rel[3],
+            ]);
+        }
+    }
+    for chg in placed_charges.values() {
+        box_obstacles.extend_from_slice(&chg.bbox);
+    }
+    for tb in text_boxes.values() {
+        box_obstacles.extend_from_slice(&[tb.x, tb.y, tb.x + tb.width, tb.y + tb.height]);
+    }
+
+    let mut out = Vec::with_capacity(anns.len());
+    for ann in anns {
+        if let Some(aid) = ann.atom_id {
+            let Some(atom) = by_id.get(&aid) else {
+                continue;
+            };
+            let mut neighbors = Vec::new();
+            if let Some(nids) = adj.get(&aid) {
+                for nid in nids {
+                    if let Some(na) = by_id.get(nid) {
+                        neighbors.push(na.x);
+                        neighbors.push(na.y);
+                    }
+                }
+            }
+            let placed = solve_stereo_label_placement(&StereoPlacementQuery {
+                label: &ann.label,
+                kind: StereoTargetKind::AtomCenter,
+                anchor_x: atom.x,
+                anchor_y: atom.y,
+                bond_dx: 0.0,
+                bond_dy: 0.0,
+                neighbors: &neighbors,
+                ring_centroids: &ring_centroids,
+                bond_obstacles,
+                box_obstacles: &box_obstacles,
+            });
+            box_obstacles.extend_from_slice(&placed.bbox);
+            out.push(PlacedStereoLabel {
+                atom_id: Some(aid),
+                bond_id: None,
+                label: ann.label,
+                x: placed.x,
+                y: placed.y,
+                width: placed.width,
+                height: placed.height,
+            });
+        } else if let Some(bid) = ann.bond_id {
+            let Some(bond) = scene.bonds.iter().find(|b| b.id == bid) else {
+                continue;
+            };
+            let (Some(a1), Some(a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
+                continue;
+            };
+            let placed = solve_stereo_label_placement(&StereoPlacementQuery {
+                label: &ann.label,
+                kind: StereoTargetKind::DoubleBond,
+                anchor_x: 0.5 * (a1.x + a2.x),
+                anchor_y: 0.5 * (a1.y + a2.y),
+                bond_dx: a2.x - a1.x,
+                bond_dy: a2.y - a1.y,
+                neighbors: &[],
+                ring_centroids: &ring_centroids,
+                bond_obstacles,
+                box_obstacles: &box_obstacles,
+            });
+            box_obstacles.extend_from_slice(&placed.bbox);
+            out.push(PlacedStereoLabel {
+                atom_id: None,
+                bond_id: Some(bid),
+                label: ann.label,
+                x: placed.x,
+                y: placed.y,
+                width: placed.width,
+                height: placed.height,
+            });
+        }
+    }
+    out
 }
 
 /// Reaction arrow head preset size matching SnapDraw Arrows settings tab.

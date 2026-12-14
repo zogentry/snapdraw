@@ -1,5 +1,5 @@
 [package]
 name = "snapdraw-bond-geometry"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 publish = false

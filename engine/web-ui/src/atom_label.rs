@@ -2324,6 +2324,192 @@ pub fn solve_charge_placement(query: &ChargePlacementQuery<'_>) -> Option<Charge
     best.map(|(_, p)| p)
 }
 
+/// Stereo anchor kind for collision-aware `(R)`/`(S)` & `(E)`/`(Z)` label placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StereoTargetKind {
+    AtomCenter,
+    DoubleBond,
+}
+
+/// Input geometry for placing a collision-aware `(R)`/`(S)` or `(E)`/`(Z)` stereo label.
+pub struct StereoPlacementQuery<'a> {
+    pub label: &'a str,
+    pub kind: StereoTargetKind,
+    /// Anchor coordinates (`atom.x, atom.y` or double-bond midpoint).
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    /// Bond vector `(dx, dy)` for `DoubleBond` (ignored for `AtomCenter`).
+    pub bond_dx: f64,
+    pub bond_dy: f64,
+    /// Flat `[nx, ny, ...]` world coordinates of bonded neighbors.
+    pub neighbors: &'a [f64],
+    /// Flat `[cx, cy, ...]` ring centroids so labels strongly prefer exterior placement.
+    pub ring_centroids: &'a [f64],
+    /// All scene bond and arrow obstacles.
+    pub bond_obstacles: &'a [BondObstacle],
+    /// Flat `[min_x, min_y, max_x, max_y, ...]` world boxes for labels, charges, texts, and peer stereo labels.
+    pub box_obstacles: &'a [f64],
+}
+
+/// Resolved world-space placement for one stereochemistry label.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StereoPlacement {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub bbox: [f64; 4],
+}
+
+#[must_use]
+pub fn solve_stereo_label_placement(query: &StereoPlacementQuery<'_>) -> StereoPlacement {
+    let char_count = query.label.chars().count().max(2) as f64;
+    let width = char_count * 6.8 + 4.0;
+    let height = 13.5;
+    let hw = width * 0.5;
+    let hh = height * 0.5;
+    let pad = 1.8;
+
+    let mut candidates: Vec<(f64, f64, f64, f64)> = Vec::new();
+    match query.kind {
+        StereoTargetKind::DoubleBond if query.bond_dx.hypot(query.bond_dy) > 1e-4 => {
+            let len = query.bond_dx.hypot(query.bond_dy);
+            let tx = query.bond_dx / len;
+            let ty = query.bond_dy / len;
+            let nx = -ty;
+            let ny = tx;
+            let mut order_bias = 0.0_f64;
+            for &dist in &[13.0_f64, 17.5, 22.5, 28.0] {
+                for &tang in &[0.0_f64, -5.0, 5.0] {
+                    for &side in &[1.0_f64, -1.0] {
+                        let cx = query.anchor_x + side * nx * dist + tx * tang;
+                        let cy = query.anchor_y + side * ny * dist + ty * tang;
+                        candidates.push((cx, cy, dist, order_bias));
+                        order_bias += 1.0;
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut angles: Vec<f64> = Vec::new();
+            let mut n_angles: Vec<f64> = query
+                .neighbors
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|p| {
+                    let dx = p[0] - query.anchor_x;
+                    let dy = p[1] - query.anchor_y;
+                    (dx.hypot(dy) > 1e-4).then(|| dy.atan2(dx).rem_euclid(std::f64::consts::TAU))
+                })
+                .collect();
+            n_angles.sort_by(|a, b| a.total_cmp(b));
+            if !n_angles.is_empty() {
+                let mut gaps: Vec<(f64, f64)> = Vec::with_capacity(n_angles.len());
+                for i in 0..n_angles.len() {
+                    let a0 = n_angles[i];
+                    let a1 = if i + 1 < n_angles.len() {
+                        n_angles[i + 1]
+                    } else {
+                        n_angles[0] + std::f64::consts::TAU
+                    };
+                    let width_ang = (a1 - a0).max(0.0);
+                    let mid = (a0 + width_ang * 0.5).rem_euclid(std::f64::consts::TAU);
+                    gaps.push((width_ang, mid));
+                }
+                gaps.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for &(_, mid) in &gaps {
+                    angles.push(mid);
+                }
+            }
+            for step in 0..16 {
+                let ang = ((step as f64) * std::f64::consts::TAU / 16.0
+                    - std::f64::consts::FRAC_PI_4)
+                    .rem_euclid(std::f64::consts::TAU);
+                let duplicate = angles.iter().any(|&prev| {
+                    let diff = (prev - ang).abs();
+                    diff.min(std::f64::consts::TAU - diff) < 0.14
+                });
+                if !duplicate {
+                    angles.push(ang);
+                }
+            }
+
+            let mut order_bias = 0.0_f64;
+            for &dist in &[15.0_f64, 19.5, 24.5, 30.0] {
+                for &ang in &angles {
+                    let cx = query.anchor_x + ang.cos() * dist;
+                    let cy = query.anchor_y + ang.sin() * dist;
+                    candidates.push((cx, cy, dist, order_bias));
+                    order_bias += 0.6;
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(f64, StereoPlacement)> = None;
+    for (cx, cy, radial_dist, order_bias) in candidates {
+        let tight = [cx - hw, cy - hh, cx + hw, cy + hh];
+        let padded = [cx - hw - pad, cy - hh - pad, cx + hw + pad, cy + hh + pad];
+
+        let mut score = radial_dist * 3.0 + order_bias * 0.8;
+        if cx < query.anchor_x {
+            score += 0.1;
+        }
+        for obs in query.bond_obstacles {
+            let overlap = segment_aabb_overlap(obs.x1, obs.y1, obs.x2, obs.y2, padded);
+            if overlap > 0.0 {
+                score += overlap * 80_000.0 + 5_000.0;
+            }
+            let dist = segment_aabb_distance(obs.x1, obs.y1, obs.x2, obs.y2, tight);
+            let min_clear = obs.half_width + 2.5;
+            if dist < min_clear {
+                score += 4_000.0 * (min_clear - dist) + 1_500.0;
+            }
+        }
+        for b in query.box_obstacles.as_chunks::<4>().0 {
+            let obs_padded = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
+            let area = aabb_overlap_area(padded, obs_padded);
+            if area > 0.0 {
+                score += area * 80_000.0 + 1_500.0;
+            }
+        }
+        for rc in query.ring_centroids.as_chunks::<2>().0 {
+            let d_ring = (cx - rc[0]).hypot(cy - rc[1]);
+            let d_anchor = (query.anchor_x - rc[0]).hypot(query.anchor_y - rc[1]);
+            if d_ring < d_anchor + 2.0 {
+                score += 650.0 + (d_anchor + 8.0 - d_ring).max(0.0) * 40.0;
+            }
+        }
+
+        if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+            best = Some((
+                score,
+                StereoPlacement {
+                    x: cx,
+                    y: cy,
+                    width,
+                    height,
+                    bbox: tight,
+                },
+            ));
+        }
+    }
+
+    best.map(|(_, p)| p).unwrap_or(StereoPlacement {
+        x: query.anchor_x + 15.0,
+        y: query.anchor_y - 12.0,
+        width,
+        height,
+        bbox: [
+            query.anchor_x + 15.0 - hw,
+            query.anchor_y - 12.0 - hh,
+            query.anchor_x + 15.0 + hw,
+            query.anchor_y - 12.0 + hh,
+        ],
+    })
+}
+
 #[cfg(test)]
 mod placement_tests {
     use super::*;
@@ -3119,5 +3305,91 @@ mod placement_tests {
             );
             assert_eq!((pl.dx, pl.dy), (0.0, 0.0));
         }
+    }
+
+    #[test]
+    fn stereo_labels_avoid_bonds_rings_charges_texts_and_peer_stereo_labels() {
+        // Stereocenter inside a vertical bond corner with a ring centroid to the left and a text box above-right
+        let bond_obstacles = vec![
+            BondObstacle {
+                a_id: 1,
+                b_id: 2,
+                x1: 200.0,
+                y1: 200.0,
+                x2: 176.6,
+                y2: 213.5,
+                half_width: 2.5,
+            },
+            BondObstacle {
+                a_id: 1,
+                b_id: 3,
+                x1: 200.0,
+                y1: 200.0,
+                x2: 176.6,
+                y2: 186.5,
+                half_width: 2.5,
+            },
+            BondObstacle {
+                a_id: 1,
+                b_id: 4,
+                x1: 200.0,
+                y1: 200.0,
+                x2: 227.0,
+                y2: 200.0,
+                half_width: 2.5,
+            },
+        ];
+        // Text box directly below-right + atom box near (200, 178)
+        let mut box_obstacles = vec![206.0, 206.0, 240.0, 224.0, 190.0, 170.0, 214.0, 186.0];
+        let p1 = solve_stereo_label_placement(&StereoPlacementQuery {
+            label: "(R)",
+            kind: StereoTargetKind::AtomCenter,
+            anchor_x: 200.0,
+            anchor_y: 200.0,
+            bond_dx: 0.0,
+            bond_dy: 0.0,
+            neighbors: &[176.6, 213.5, 176.6, 186.5, 227.0, 200.0],
+            ring_centroids: &[160.0, 200.0],
+            bond_obstacles: &bond_obstacles,
+            box_obstacles: &box_obstacles,
+        });
+        for obs in &bond_obstacles {
+            assert_eq!(
+                segment_aabb_overlap(obs.x1, obs.y1, obs.x2, obs.y2, p1.bbox),
+                0.0,
+                "stereo label {:?} overlapped bond {:?}",
+                p1.bbox,
+                obs
+            );
+        }
+        for b in box_obstacles.as_chunks::<4>().0 {
+            assert_eq!(
+                aabb_overlap_area(p1.bbox, [b[0], b[1], b[2], b[3]]),
+                0.0,
+                "stereo label {:?} overlapped box obstacle {:?}",
+                p1.bbox,
+                b
+            );
+        }
+
+        // Second adjacent stereocenter right beside first must avoid peer label bbox
+        box_obstacles.extend_from_slice(&p1.bbox);
+        let p2 = solve_stereo_label_placement(&StereoPlacementQuery {
+            label: "(S)",
+            kind: StereoTargetKind::AtomCenter,
+            anchor_x: 227.0,
+            anchor_y: 200.0,
+            bond_dx: 0.0,
+            bond_dy: 0.0,
+            neighbors: &[200.0, 200.0, 250.4, 213.5],
+            ring_centroids: &[],
+            bond_obstacles: &bond_obstacles,
+            box_obstacles: &box_obstacles,
+        });
+        assert_eq!(
+            aabb_overlap_area(p1.bbox, p2.bbox),
+            0.0,
+            "adjacent (R) and (S) stereo labels must never overlap each other"
+        );
     }
 }

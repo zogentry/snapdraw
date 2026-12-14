@@ -3,8 +3,8 @@ use super::helpers::{
 };
 use super::{AtomActionCb, CanvasActionCb, DomShell, TextCommitCb};
 use crate::export::{
-    export_scene_cdxml, export_scene_mol_v2000, export_scene_png_svg, export_scene_sdf,
-    export_scene_smiles, export_scene_svg_scoped, resolve_svg_export_scope,
+    export_scene_cdxml, export_scene_mol_v2000, export_scene_sdf, export_scene_smiles,
+    export_scene_svg_with_stereo, resolve_svg_export_scope, PNG_EXPORT_STROKE_HEX,
 };
 use crate::session::{BondStyleName, DrawerSession, OverlayRequest};
 use js_sys::{Array, Function, Object, Reflect};
@@ -998,13 +998,14 @@ impl DomShell {
 
         match fmt {
             "svg" => {
-                let svg = export_scene_svg_scoped(
+                let svg = crate::export::export_scene_svg_with_stereo(
                     &session.scene,
                     &cache,
                     is_dark,
                     &bond_color,
                     &bg_color,
                     scope,
+                    session.show_stereo_labels,
                 );
                 self.deliver_text_export(
                     act,
@@ -1015,7 +1016,15 @@ impl DomShell {
                 );
             }
             "png" => {
-                let svg = export_scene_png_svg(&session.scene, &cache, scope);
+                let svg = export_scene_svg_with_stereo(
+                    &session.scene,
+                    &cache,
+                    false,
+                    PNG_EXPORT_STROKE_HEX,
+                    "",
+                    scope,
+                    session.show_stereo_labels,
+                );
                 export_svg_as_png(
                     &self.win,
                     &self.doc,

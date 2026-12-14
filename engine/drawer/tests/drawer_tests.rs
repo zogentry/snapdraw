@@ -3706,3 +3706,102 @@ fn hover_delete_removes_hovered_atom_bond_or_text_and_respects_selection() {
         "hovered atom must remain untouched when selection is active"
     );
 }
+
+#[test]
+fn stereo_labels_build_collision_free_cache_placements_and_svg() {
+    fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+        a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+    }
+    fn seg_hits_box(x1: f64, y1: f64, x2: f64, y2: f64, b: [f64; 4]) -> bool {
+        (0..=32).any(|i| {
+            let t = f64::from(i) / 32.0;
+            let px = x1 + (x2 - x1) * t;
+            let py = y1 + (y2 - y1) * t;
+            px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3]
+        })
+    }
+
+    let mut sess = DrawerSession::default();
+    // Adjacent chiral centers (2R,3S)-butane-2,3-diol + stereogenic alkene
+    sess.import_text_auto("C[C@H](O)[C@@H](O)/C=C/F", None, true)
+        .unwrap();
+    sess.set_show_stereo_labels(true);
+    let cache = sess.ensure_render_cache_headless().clone();
+    assert!(
+        cache.placed_stereo_labels.len() >= 2,
+        "expected >= 2 chiral stereo labels in cache, got {}",
+        cache.placed_stereo_labels.len()
+    );
+
+    // Every stereo label box must clear all bond segments, atom clip rects, charges, and peer stereo labels
+    for (i, st) in cache.placed_stereo_labels.iter().enumerate() {
+        let box_a = [
+            st.x - st.width * 0.5,
+            st.y - st.height * 0.5,
+            st.x + st.width * 0.5,
+            st.y + st.height * 0.5,
+        ];
+        for bond in &sess.scene.bonds {
+            let a1 = sess.scene.atoms.iter().find(|a| a.id == bond.a).unwrap();
+            let a2 = sess.scene.atoms.iter().find(|a| a.id == bond.b).unwrap();
+            assert!(
+                !seg_hits_box(a1.x, a1.y, a2.x, a2.y, box_a),
+                "stereo label {} {:?} overlapped bond {:?}->{:?}",
+                st.label,
+                box_a,
+                (a1.x, a1.y),
+                (a2.x, a2.y)
+            );
+        }
+        for atom in &sess.scene.atoms {
+            if let Some(rel) = cache.atom_clip_rects.get(&atom.id) {
+                let abs_rect = [
+                    atom.x + rel[0],
+                    atom.y + rel[1],
+                    atom.x + rel[2],
+                    atom.y + rel[3],
+                ];
+                assert!(
+                    !boxes_overlap(box_a, abs_rect),
+                    "stereo label {} {:?} overlapped atom label {:?}",
+                    st.label,
+                    box_a,
+                    abs_rect
+                );
+            }
+        }
+        for (j, peer) in cache.placed_stereo_labels.iter().enumerate() {
+            if i != j {
+                let box_b = [
+                    peer.x - peer.width * 0.5,
+                    peer.y - peer.height * 0.5,
+                    peer.x + peer.width * 0.5,
+                    peer.y + peer.height * 0.5,
+                ];
+                assert!(
+                    !boxes_overlap(box_a, box_b),
+                    "stereo labels {} and {} overlapped: {:?} vs {:?}",
+                    st.label,
+                    peer.label,
+                    box_a,
+                    box_b
+                );
+            }
+        }
+    }
+
+    let svg = snapdraw_drawer::export_scene_svg_with_stereo(
+        &sess.scene,
+        &cache,
+        false,
+        "#18181b",
+        "#ffffff",
+        ExportScope::All,
+        true,
+    );
+    assert!(svg.contains("font-weight=\"700\""));
+    assert!(svg.contains("paint-order=\"stroke fill\""));
+    assert!(
+        svg.contains("(2R)") || svg.contains("(R)") || svg.contains("(S)") || svg.contains("(2S)")
+    );
+}

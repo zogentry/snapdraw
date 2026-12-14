@@ -1422,6 +1422,73 @@ try {
   const afterUndoBond = await page.evaluate(() => window.snapdraw.snapshot());
   assert.equal(afterUndoBond.bonds.length, 2);
 
+  // 13. Bold, collision-aware stereochemistry label placement & SVG export parity
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'C[C@H](O)[C@@H](O)/C=C/F', replace: true });
+    window.snapdraw.execute('view.setStereoLabels', { enabled: true });
+    window.snapdraw.renderNow();
+  });
+  await page.waitForTimeout(80);
+  const stereoCheck = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const labels = snap.stereoLabels || [];
+    const byId = new Map(snap.atoms.map(a => [a.id, a]));
+    const boxesOverlap = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+    const segHitsBox = (x1, y1, x2, y2, b) => {
+      for (let i = 0; i <= 32; i++) {
+        const t = i / 32;
+        const px = x1 + (x2 - x1) * t;
+        const py = y1 + (y2 - y1) * t;
+        if (px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3]) return true;
+      }
+      return false;
+    };
+    let bondCollisions = 0;
+    let peerCollisions = 0;
+    let atomCollisions = 0;
+    for (let i = 0; i < labels.length; i++) {
+      const s = labels[i];
+      const bx = [s.x - s.width * 0.5, s.y - s.height * 0.5, s.x + s.width * 0.5, s.y + s.height * 0.5];
+      for (const bond of snap.bonds) {
+        const a1 = byId.get(bond.a);
+        const a2 = byId.get(bond.b);
+        if (a1 && a2 && segHitsBox(a1.x, a1.y, a2.x, a2.y, bx)) bondCollisions++;
+      }
+      for (const a of snap.atoms) {
+        if (a.label && a.label !== 'C') {
+          const abox = [a.x - 7, a.y - 7, a.x + 7, a.y + 7];
+          if (boxesOverlap(bx, abox)) atomCollisions++;
+        }
+      }
+      for (let j = i + 1; j < labels.length; j++) {
+        const p = labels[j];
+        const pb = [p.x - p.width * 0.5, p.y - p.height * 0.5, p.x + p.width * 0.5, p.y + p.height * 0.5];
+        if (boxesOverlap(bx, pb)) peerCollisions++;
+      }
+    }
+    const svg = window.snapdraw.exportSvg();
+    return {
+      count: labels.length,
+      texts: labels.map(l => l.label),
+      bondCollisions,
+      peerCollisions,
+      atomCollisions,
+      svg,
+    };
+  });
+  assert.ok(stereoCheck.count >= 2, `expected >= 2 stereo labels, got ${stereoCheck.count}`);
+  assert.equal(stereoCheck.bondCollisions, 0, 'stereo labels must not overlap any bond segments');
+  assert.equal(stereoCheck.peerCollisions, 0, 'adjacent stereo labels must not overlap each other');
+  assert.equal(stereoCheck.atomCollisions, 0, 'stereo labels must not overlap heteroatom labels');
+  assert.ok(/font-weight="700"/.test(stereoCheck.svg), 'exported SVG must preserve bold stereo font weight');
+  assert.ok(/paint-order="stroke fill"/.test(stereoCheck.svg), 'exported SVG must preserve thickened stroke paint-order');
+  await page.evaluate(() => {
+    window.snapdraw.execute('view.setStereoLabels', { enabled: false });
+    window.snapdraw.renderNow();
+  });
+  const stereoOff = await page.evaluate(() => window.snapdraw.snapshot().stereoLabels || []);
+  assert.equal(stereoOff.length, 0, 'disabling stereo labels clears telemetry and canvas descriptors');
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
