@@ -3599,11 +3599,198 @@ try {
   await page.keyboard.up('Shift');
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 0, 'static Shift+click toggles selected component off');
 
+  // 24. Chem/Stereo/SMARTS/Transforms parity (PR #29, v1.14.0)
+  // 24a. Stretched-edge normalization before ring fusion: Cmd/Ctrl+drag stretches ethyl tip, then ring-6 hover/click normalizes to 27px
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('io.importSmiles', { smiles: 'Cc1ccccc1', replace: true });
+    window.snapdraw.execute('selection.set', { clear: true });
+  });
+  const s24 = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const deg = new Map(snap.atoms.map(a => [a.id, 0]));
+    for (const b of snap.bonds) {
+      deg.set(b.a, (deg.get(b.a) || 0) + 1);
+      deg.set(b.b, (deg.get(b.b) || 0) + 1);
+    }
+    const tip = snap.atoms.find(a => deg.get(a.id) === 1);
+    const bond = snap.bonds.find(b => b.a === tip.id || b.b === tip.id);
+    const anchorId = bond.a === tip.id ? bond.b : bond.a;
+    const anchor = snap.atoms.find(a => a.id === anchorId);
+    return { tip, anchor };
+  });
+  await page.locator('[data-tool="single"]').click();
+  await page.keyboard.down(mod);
+  await page.mouse.move(s24.tip.screenX, s24.tip.screenY);
+  await page.mouse.down();
+  const stretchDx = s24.tip.x - s24.anchor.x;
+  const stretchDy = s24.tip.y - s24.anchor.y;
+  await page.mouse.move(s24.tip.screenX + stretchDx, s24.tip.screenY + stretchDy, { steps: 4 });
+  await page.mouse.up();
+  await page.keyboard.up(mod);
+  await page.keyboard.press('Escape');
+
+  const stretchedSnap = await page.evaluate(id => window.snapdraw.snapshot().atoms.find(a => a.id === id), s24.tip.id);
+  const stretchedLen = Math.hypot(stretchedSnap.x - s24.anchor.x, stretchedSnap.y - s24.anchor.y);
+  assert.ok(stretchedLen > 45, `expected stretched bond > 45px, got ${stretchedLen}`);
+
+  await page.locator('[data-tool="ring-6"]').click();
+  const midStretched = await toScreen(0.5 * (s24.anchor.x + stretchedSnap.x), 0.5 * (s24.anchor.y + stretchedSnap.y) - 4);
+  await page.mouse.move(midStretched.x, midStretched.y);
+  const hov24 = await page.evaluate(() => window.snapdraw.hover());
+  assert.equal(hov24.mode, 'fused');
+  await page.mouse.click(midStretched.x, midStretched.y);
+  const afterFuseNorm = await page.evaluate(ids => {
+    const snap = window.snapdraw.snapshot();
+    const tip = snap.atoms.find(a => a.id === ids.tipId);
+    const anc = snap.atoms.find(a => a.id === ids.ancId);
+    return { len: Math.hypot(tip.x - anc.x, tip.y - anc.y), ancDx: Math.abs(anc.x - ids.ancX) };
+  }, { tipId: s24.tip.id, ancId: s24.anchor.id, ancX: s24.anchor.x });
+  assert.ok(Math.abs(afterFuseNorm.len - 27) < 1e-3, `stretched edge must normalize to 27px on ring fusion, got ${afterFuseNorm.len}`);
+  assert.ok(afterFuseNorm.ancDx < 1e-4, 'heavier benzene anchor must stay pinned');
+  await page.keyboard.press(`${mod}+z`);
+  const afterUndo24 = await page.evaluate(id => window.snapdraw.snapshot().atoms.find(a => a.id === id), s24.tip.id);
+  assert.ok(Math.hypot(afterUndo24.x - s24.anchor.x, afterUndo24.y - s24.anchor.y) > 45, 'Undo must restore stretched bond');
+
+  // 24b. Multi-molecule per-centroid rotation & flip + 1-anchor diagonal pendant partial flip
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('io.importSmiles', { smiles: 'c1ccccc1.C1CCCC1', replace: true });
+    window.snapdraw.execute('selection.set', { all: true });
+  });
+  const centroidsBefore = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const m1 = snap.atoms.filter(a => a.moleculeId === snap.atoms[0].moleculeId);
+    const m2 = snap.atoms.filter(a => a.moleculeId !== snap.atoms[0].moleculeId);
+    const avg = arr => ({
+      x: arr.reduce((s, a) => s + a.x, 0) / arr.length,
+      y: arr.reduce((s, a) => s + a.y, 0) / arr.length,
+    });
+    return { c1: avg(m1), c2: avg(m2), a0: { x: m1[0].x, y: m1[0].y }, mol1Id: snap.atoms[0].moleculeId };
+  });
+  await page.evaluate(() => window.snapdraw.execute('transform.rotate', { degrees: 45 }));
+  const afterRot24 = await page.evaluate(mol1Id => {
+    const snap = window.snapdraw.snapshot();
+    const m1 = snap.atoms.filter(a => a.moleculeId === mol1Id);
+    return { x: m1[0].x, y: m1[0].y };
+  }, centroidsBefore.mol1Id);
+  assert.ok(Math.hypot(afterRot24.x - centroidsBefore.a0.x, afterRot24.y - centroidsBefore.a0.y) > 5, 'atoms inside mol-1 must rotate');
+  await page.evaluate(() => window.snapdraw.execute('transform.flip', { axis: 'horizontal' }));
+  const centroidsAfter = await page.evaluate(mol1Id => {
+    const snap = window.snapdraw.snapshot();
+    const m1 = snap.atoms.filter(a => a.moleculeId === mol1Id);
+    const m2 = snap.atoms.filter(a => a.moleculeId !== mol1Id);
+    const avg = arr => ({
+      x: arr.reduce((s, a) => s + a.x, 0) / arr.length,
+      y: arr.reduce((s, a) => s + a.y, 0) / arr.length,
+    });
+    return { c1: avg(m1), c2: avg(m2) };
+  }, centroidsBefore.mol1Id);
+  assert.ok(Math.hypot(centroidsAfter.c1.x - centroidsBefore.c1.x, centroidsAfter.c1.y - centroidsBefore.c1.y) < 1e-4, 'mol-1 must rotate/flip around its own centroid');
+  assert.ok(Math.hypot(centroidsAfter.c2.x - centroidsBefore.c2.x, centroidsAfter.c2.y - centroidsBefore.c2.y) < 1e-4, 'mol-2 must rotate/flip around its own centroid');
+
+  // 1-anchor diagonal pendant flips along attachment bond (H) and perpendicular (V)
+  await page.evaluate(() => {
+    window.snapdraw.execute('io.importSmiles', { smiles: 'CCc1ccccc1', replace: true });
+    window.snapdraw.execute('selection.set', { all: true });
+    window.snapdraw.execute('transform.rotate', { degrees: 23 });
+  });
+  const pend = await page.evaluate(() => {
+    const snap = window.snapdraw.snapshot();
+    const deg = new Map(snap.atoms.map(a => [a.id, 0]));
+    const adj = new Map(snap.atoms.map(a => [a.id, []]));
+    for (const b of snap.bonds) {
+      deg.set(b.a, (deg.get(b.a) || 0) + 1);
+      deg.set(b.b, (deg.get(b.b) || 0) + 1);
+      adj.get(b.a).push(b.b);
+      adj.get(b.b).push(b.a);
+    }
+    const ch3 = snap.atoms.find(a => deg.get(a.id) === 1);
+    const ch2Id = adj.get(ch3.id)[0];
+    const ipsoId = adj.get(ch2Id).find(id => id !== ch3.id);
+    const ch2 = snap.atoms.find(a => a.id === ch2Id);
+    const ipso = snap.atoms.find(a => a.id === ipsoId);
+    window.snapdraw.execute('selection.set', { atomIds: [ch2.id, ch3.id] });
+    return { ipso, ch2, ch3 };
+  });
+  await page.evaluate(() => window.snapdraw.execute('transform.flip', { axis: 'horizontal' }));
+  const pendH = await page.evaluate(ids => {
+    const snap = window.snapdraw.snapshot();
+    return {
+      ch2: snap.atoms.find(a => a.id === ids.ch2Id),
+      ch3: snap.atoms.find(a => a.id === ids.ch3Id),
+    };
+  }, { ch2Id: pend.ch2.id, ch3Id: pend.ch3.id });
+  assert.ok(Math.hypot(pendH.ch2.x - pend.ch2.x, pendH.ch2.y - pend.ch2.y) < 1e-4, 'H-flip must keep attachment atom on bond axis');
+  const cross0 = (pend.ch2.x - pend.ipso.x) * (pend.ch3.y - pend.ipso.y) - (pend.ch2.y - pend.ipso.y) * (pend.ch3.x - pend.ipso.x);
+  const crossH = (pendH.ch2.x - pend.ipso.x) * (pendH.ch3.y - pend.ipso.y) - (pendH.ch2.y - pend.ipso.y) * (pendH.ch3.x - pend.ipso.x);
+  assert.ok(Math.abs(crossH + cross0) < 1e-3, 'H-flip must reflect ch3 across diagonal attachment bond');
+  await page.evaluate(() => window.snapdraw.execute('transform.flip', { axis: 'vertical' }));
+  const pendV = await page.evaluate(id => window.snapdraw.snapshot().atoms.find(a => a.id === id), pend.ch2.id);
+  assert.ok(Math.hypot(pendV.x - (2 * pend.ipso.x - pend.ch2.x), pendV.y - (2 * pend.ipso.y - pend.ch2.y)) < 1e-4, 'V-flip must reflect ch2 across perpendicular through ipso');
+
+  // 24c. Narrow-end-only wedge stereo: wide-end chiral carbon never falsely labeled; wedge flip transfers label
+  const adjChiralV3 = JSON.stringify({
+    version: '3.0.0',
+    molecules: [{
+      id: 'mol-1',
+      vertices: [
+        { id: 1, x: 240, y: 240, label: 'C', element: 'C' },
+        { id: 2, x: 267, y: 240, label: 'C', element: 'C' },
+        { id: 3, x: 226.5, y: 216.6, label: 'I', element: 'I' },
+        { id: 4, x: 226.5, y: 263.4, label: 'Br', element: 'Br' },
+        { id: 5, x: 280.5, y: 216.6, label: 'F', element: 'F' },
+        { id: 6, x: 280.5, y: 263.4, label: 'Cl', element: 'Cl' },
+      ],
+      edges: [
+        { id: 1, vertices: [0, 1], shape: 3 },
+        { id: 2, vertices: [0, 2], shape: 0 },
+        { id: 3, vertices: [0, 3], shape: 0 },
+        { id: 4, vertices: [1, 4], shape: 0 },
+        { id: 5, vertices: [1, 5], shape: 0 },
+      ],
+    }],
+    arrows: [],
+    texts: [],
+  });
+  await page.evaluate(raw => {
+    window.snapdraw.importV3(raw);
+    window.snapdraw.execute('view.setStereoLabels', { show: true });
+    window.snapdraw.execute('view.zoomReset', {});
+  }, adjChiralV3);
+  const st1 = await page.evaluate(() => window.snapdraw.snapshot().stereoLabels || []);
+  assert.equal(st1.length, 1, `expected exactly 1 narrow-end stereo label, got ${JSON.stringify(st1)}`);
+  assert.equal(st1[0].atomId, 1);
+
+  // Clicking the wedge bond flips narrow end to atom 2 -> stereo label moves exclusively to atom 2
+  const b1Mid = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    return {
+      x: 0.5 * (s.atoms[0].screenX + s.atoms[1].screenX),
+      y: 0.5 * (s.atoms[0].screenY + s.atoms[1].screenY),
+    };
+  });
+  await page.locator('[data-tool="wedge"]').click();
+  await page.mouse.click(b1Mid.x, b1Mid.y);
+  const st2 = await page.evaluate(() => window.snapdraw.snapshot().stereoLabels || []);
+  assert.equal(st2.length, 1, `flipped narrow-end stereo must yield 1 label, got ${JSON.stringify(st2)}`);
+  assert.equal(st2[0].atomId, 2);
+
+  // 24d. SMARTS bracket edge cases via AgentBridge substructure search
+  await page.evaluate(() => window.snapdraw.execute('io.importSmiles', { smiles: 'c1ccc2[nH]ccc2c1.C1CCCCC1', replace: true }));
+  const smArom = await page.evaluate(() => window.snapdraw.execute('search.substructure', { query: '[a;r5]' }));
+  assert.equal(smArom.result.matchCount, 1);
+  assert.equal(smArom.result.atomIds.length, 9);
+  const smAliph = await page.evaluate(() => window.snapdraw.execute('search.substructure', { query: '[A;r6]' }));
+  assert.equal(smAliph.result.matchCount, 1);
+  assert.equal(smAliph.result.atomIds.length, 6);
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, chem-stereo-smarts-transforms parity, themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

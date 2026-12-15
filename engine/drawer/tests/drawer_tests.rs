@@ -8169,3 +8169,180 @@ fn canonical_target_area_gesture_matrix_regression() {
     assert!(sess.selected_atom_ids.is_empty());
     assert!((sess.scene.atoms[2].y - u_pos.y).abs() < 1e-6);
 }
+
+#[test]
+fn chem_parity_stretched_fusion_multi_centroid_transforms_and_smarts_brackets() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+
+    // 1. Multi-molecule per-centroid rotation & flip + Undo + mixed selection shared pivot
+    sess.import_text_auto("c1ccccc1.C1CCCC1", None, true)
+        .unwrap();
+    let comps = snapdraw_core::connected_components(&sess.scene);
+    assert_eq!(comps.len(), 2);
+    let m1_ids = comps[0].clone();
+    let m2_ids = comps[1].clone();
+    let centroid = |s: &DrawerSession, ids: &[AtomId]| {
+        let sx = s
+            .scene
+            .atoms
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .map(|a| a.x)
+            .sum::<f64>();
+        let sy = s
+            .scene
+            .atoms
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .map(|a| a.y)
+            .sum::<f64>();
+        (sx / ids.len() as f64, sy / ids.len() as f64)
+    };
+    let c1_0 = centroid(&sess, &m1_ids);
+    let c2_0 = centroid(&sess, &m2_ids);
+    sess.select_all();
+    assert!(sess.rotate_selected(60.0));
+    let c1_r = centroid(&sess, &m1_ids);
+    let c2_r = centroid(&sess, &m2_ids);
+    assert!((c1_r.0 - c1_0.0).abs() < 1e-6 && (c1_r.1 - c1_0.1).abs() < 1e-6);
+    assert!((c2_r.0 - c2_0.0).abs() < 1e-6 && (c2_r.1 - c2_0.1).abs() < 1e-6);
+    assert!(sess.flip_selected(FlipAxis::Horizontal));
+    let c1_f = centroid(&sess, &m1_ids);
+    let c2_f = centroid(&sess, &m2_ids);
+    assert!((c1_f.0 - c1_0.0).abs() < 1e-6 && (c2_f.0 - c2_0.0).abs() < 1e-6);
+    assert!(sess.undo() && sess.undo());
+
+    // Mixed selection (molecules + text) keeps shared pivot behavior
+    let tid = sess
+        .commit_new_text(300.0, 120.0, "cat", None, None, None)
+        .unwrap();
+    sess.select_all();
+    sess.selected_text_ids.insert(tid);
+    assert!(sess.rotate_selected(90.0));
+    let c1_mix = centroid(&sess, &m1_ids);
+    assert!(
+        (c1_mix.0 - c1_0.0).hypot(c1_mix.1 - c1_0.1) > 10.0,
+        "mixed atom+text selection must rotate around shared pivot"
+    );
+    assert!(sess.undo());
+
+    // 2. Stretched-edge hover + click ring fusion via DrawerSession + Undo restores stretched bond
+    sess.execute_drawer_command("canvas.clear", &json!({}));
+    sess.execute_drawer_command(
+        "draw.ring",
+        &json!({ "sides": 6, "aromatic": true, "x": 200.0, "y": 200.0 }),
+    );
+    let anchor = sess.scene.atoms[0].pos();
+    let anchor_id = sess.scene.atoms[0].id;
+    let tip_id = sess.scene.allocate_atom_id();
+    let tip_mol = sess.scene.atoms[0].molecule_id.clone();
+    sess.scene
+        .atoms
+        .push(AtomNode::carbon(tip_id, anchor.x + 54.0, anchor.y, tip_mol));
+    let stretched_bid = sess.scene.allocate_bond_id();
+    sess.scene
+        .bonds
+        .push(BondEdge::single(stretched_bid, anchor_id, tip_id));
+    sess.history = snapdraw_core::UndoHistory::new(sess.scene.clone());
+
+    sess.set_tool("ring-6").unwrap();
+    let mx = anchor.x + 27.0;
+    let my = anchor.y - 4.0;
+    sess.handle_pointer(PointerKind::Move, mx, my, mx, my, 0, false, false);
+    assert_eq!(sess.hover_summary().mode, "fused");
+    assert_eq!(sess.hover.moved_atoms.len(), 1);
+    sess.handle_pointer(PointerKind::Down, mx, my, mx, my, 0, false, false);
+    sess.handle_pointer(PointerKind::Up, mx, my, mx, my, 0, false, false);
+    let tip_after = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == tip_id)
+        .unwrap()
+        .pos();
+    assert!((tip_after.x - (anchor.x + 27.0)).abs() < 1e-6);
+    assert!(sess.undo());
+    let tip_undone = sess
+        .scene
+        .atoms
+        .iter()
+        .find(|a| a.id == tip_id)
+        .unwrap()
+        .pos();
+    assert!((tip_undone.x - (anchor.x + 54.0)).abs() < 1e-6);
+
+    // 3. SMARTS search_substructure exercises [a], [A], [r5], [r6]
+    sess.execute_drawer_command("canvas.clear", &json!({}));
+    sess.import_text_auto("c1ccc2[nH]ccc2c1.C1CCCCC1", None, true)
+        .unwrap();
+    let res_arom = sess.search_substructure("[a;r5]");
+    assert_eq!(res_arom["matchCount"].as_u64(), Some(1));
+    assert_eq!(res_arom["atomIds"].as_array().unwrap().len(), 9);
+    let res_aliph = sess.search_substructure("[A;r6]");
+    assert_eq!(res_aliph["matchCount"].as_u64(), Some(1));
+    assert_eq!(res_aliph["atomIds"].as_array().unwrap().len(), 6);
+
+    // 4. Narrow-end-only SMILES @/@@ & CDXML stereo export/roundtrip parity
+    use snapdraw_drawer::export::{export_scene_cdxml, export_scene_smiles};
+    sess.execute_drawer_command("canvas.clear", &json!({}));
+    sess.import_text_auto("N[C@@H](C)C(=O)O", None, true)
+        .unwrap();
+    let ala_smi = export_scene_smiles(&sess.scene, None);
+    assert!(ala_smi.contains('@'), "L-alanine must emit @/@@: {ala_smi}");
+    let ala_cdxml = export_scene_cdxml(&sess.scene, None).unwrap();
+    assert!(
+        ala_cdxml.contains("WedgeBegin") || ala_cdxml.contains("WedgedHashBegin"),
+        "L-alanine CDXML must preserve narrow-end wedge/dash: {ala_cdxml}"
+    );
+    let mut roundtrip = DrawerSession::new(DrawerOptions::default());
+    roundtrip.import_text_auto(&ala_smi, None, true).unwrap();
+    let labels: Vec<String> = snapdraw_core::perceive_stereochemistry(&roundtrip.scene)
+        .into_iter()
+        .map(|s| s.label)
+        .collect();
+    assert_eq!(labels, vec!["(S)"]);
+
+    // Adjacent chiral-capable centers with 1 narrow-end wedge must emit exactly ONE @/@@ token (not two)
+    let mol = snapdraw_core::MoleculeId::new("mol-1");
+    let mk_a = |id: u64, x: f64, y: f64, el: &str| AtomNode {
+        id: AtomId(id),
+        x,
+        y,
+        element: el.to_owned(),
+        label: None,
+        charge: 0,
+        isotope: None,
+        molecule_id: mol.clone(),
+    };
+    let adj_scene = snapdraw_core::SceneSnapshot {
+        atoms: vec![
+            mk_a(1, 100.0, 100.0, "C"),
+            mk_a(2, 127.0, 100.0, "C"),
+            mk_a(3, 86.5, 76.6, "I"),
+            mk_a(4, 86.5, 123.4, "Br"),
+            mk_a(5, 140.5, 76.6, "F"),
+            mk_a(6, 140.5, 123.4, "Cl"),
+        ],
+        bonds: vec![
+            BondEdge::new(
+                snapdraw_core::BondId(1),
+                AtomId(1),
+                AtomId(2),
+                BondOrder::Single,
+                BondStereo::Wedge,
+                None,
+            ),
+            BondEdge::single(snapdraw_core::BondId(2), AtomId(1), AtomId(3)),
+            BondEdge::single(snapdraw_core::BondId(3), AtomId(1), AtomId(4)),
+            BondEdge::single(snapdraw_core::BondId(4), AtomId(2), AtomId(5)),
+            BondEdge::single(snapdraw_core::BondId(5), AtomId(2), AtomId(6)),
+        ],
+        ..snapdraw_core::SceneSnapshot::empty()
+    };
+    let adj_smi = export_scene_smiles(&adj_scene, None);
+    let chiral_tokens = adj_smi.matches("[C@").count();
+    assert_eq!(
+        chiral_tokens, 1,
+        "only narrow-end stereocenter must emit @/@@ in SMILES: {adj_smi}"
+    );
+}

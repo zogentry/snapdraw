@@ -13,8 +13,8 @@ use snapdraw_core::model::{
 };
 use snapdraw_core::scene::{
     delete_atoms, delete_bond, delete_molecule, duplicate_atoms, flip_atoms, nudge_atoms,
-    optimal_extension_angle, regular_polygon_blank, resolve_transform_plan, rotate_atoms, FlipAxis,
-    HoverPlan, TransformPlan,
+    optimal_extension_angle, regular_polygon_blank, resolve_transform_plan,
+    resolve_transform_plans, rotate_atoms, FlipAxis, HoverPlan, TransformPlan,
 };
 use snapdraw_core::stereo::{perceive_stereochemistry, StereoAnnotation};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
@@ -371,7 +371,7 @@ impl DrawerSession {
         let arrow_ids: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
         let rect_ids: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
         if text_ids.is_empty() && arrow_ids.is_empty() && rect_ids.is_empty() {
-            if self.active_transform_plan().is_none() {
+            if resolve_transform_plans(&self.scene, &ids, self.custom_pivot).is_empty() {
                 return false;
             }
             let pivot = self.custom_pivot;
@@ -437,7 +437,7 @@ impl DrawerSession {
         let arrow_ids: HashSet<String> = self.selected_arrow_ids.iter().cloned().collect();
         let rect_ids: HashSet<String> = self.selected_rect_ids.iter().cloned().collect();
         if text_ids.is_empty() && arrow_ids.is_empty() && rect_ids.is_empty() {
-            if self.active_transform_plan().is_none() {
+            if resolve_transform_plans(&self.scene, &ids, self.custom_pivot).is_empty() {
                 return false;
             }
             let pivot = self.custom_pivot;
