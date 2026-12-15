@@ -266,21 +266,12 @@ fn cmp_cip(a: &CipNode, b: &CipNode) -> Ordering {
 }
 
 fn bond_stereo_z_from(atom_id: AtomId, bond: &BondEdge) -> f64 {
+    if bond.a != atom_id {
+        return 0.0;
+    }
     match bond.stereo {
-        BondStereo::Wedge => {
-            if bond.a == atom_id {
-                1.0
-            } else {
-                -1.0
-            }
-        }
-        BondStereo::Dash => {
-            if bond.a == atom_id {
-                -1.0
-            } else {
-                1.0
-            }
-        }
+        BondStereo::Wedge => 1.0,
+        BondStereo::Dash => -1.0,
         BondStereo::None | BondStereo::Racemic | BondStereo::DoubleEither => 0.0,
     }
 }
@@ -330,14 +321,14 @@ fn perceive_tetrahedral_at_atom(
         return None;
     }
 
-    // Require at least one explicit Wedge or Dash bond; ignore Racemic centers.
+    // Require at least one explicit narrow-end Wedge or Dash bond; ignore Racemic centers.
     let mut has_wedge_or_dash = false;
     for link in links {
         let b = &bonds[link.bond_idx];
         if b.stereo == BondStereo::Racemic {
             return None;
         }
-        if matches!(b.stereo, BondStereo::Wedge | BondStereo::Dash) {
+        if b.a == center.id && matches!(b.stereo, BondStereo::Wedge | BondStereo::Dash) {
             has_wedge_or_dash = true;
         }
     }

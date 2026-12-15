@@ -15,7 +15,7 @@
 //!   and SMARTS default (single-or-aromatic)
 //! - Branching `(...)` and ring closures `1`..`9`, `%10`..`%99`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Target molecule atom properties precomputed once per molecule.
 #[derive(Debug, Clone)]
@@ -38,14 +38,18 @@ pub struct TargetGraph {
 #[derive(Debug, Clone)]
 pub enum AtomPrim {
     Any,
+    Aromatic(bool),
     Element {
         atomic_num: u8,
         aromatic: Option<bool>,
     },
     HydrogenCount(u8),
     Connectivity(u8),
+    ExplicitDegree(u8),
+    Valence(u8),
     InRing,
     RingCount(u8),
+    RingSize(u8),
     Charge(i8),
     Recursive(Box<SmartsQuery>),
 }
@@ -276,19 +280,87 @@ fn bond_matches(expr: BondExpr, order: u8, is_aromatic: bool) -> bool {
     }
 }
 
+fn bfs_distances_without_edge(
+    t: &TargetGraph,
+    start: usize,
+    edge_u: usize,
+    edge_v: usize,
+    max_dist: usize,
+) -> Vec<usize> {
+    let n = t.atoms.len();
+    let mut dist = vec![usize::MAX; n];
+    let mut q = VecDeque::new();
+    dist[start] = 0;
+    q.push_back(start);
+    while let Some(cur) = q.pop_front() {
+        if dist[cur] >= max_dist {
+            continue;
+        }
+        for &(nb, _, _) in &t.adj[cur] {
+            if (cur == edge_u && nb == edge_v) || (cur == edge_v && nb == edge_u) {
+                continue;
+            }
+            if dist[nb] == usize::MAX {
+                dist[nb] = dist[cur] + 1;
+                q.push_back(nb);
+            }
+        }
+    }
+    dist
+}
+
+fn atom_in_ring_of_size(t: &TargetGraph, idx: usize, target_size: u8) -> bool {
+    if target_size == 0 {
+        return t.atoms[idx].ring_count == 0;
+    }
+    let size = usize::from(target_size);
+    if size < 3 || size > t.atoms.len() {
+        return false;
+    }
+    let target_path_len = size - 1;
+    let max_from_idx = size / 2;
+    let d_idx = bfs_distances_without_edge(t, idx, usize::MAX, usize::MAX, max_from_idx);
+    for u in 0..t.atoms.len() {
+        if d_idx[u] > max_from_idx {
+            continue;
+        }
+        for &(v, _, _) in &t.adj[u] {
+            if u >= v || d_idx[v] > max_from_idx {
+                continue;
+            }
+            let du = bfs_distances_without_edge(t, u, u, v, target_path_len);
+            if du[v] != target_path_len || du[idx] == usize::MAX {
+                continue;
+            }
+            let dv = bfs_distances_without_edge(t, v, u, v, target_path_len);
+            if dv[idx] != usize::MAX && du[idx] + dv[idx] == target_path_len {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn eval_atom_expr(expr: &AtomExpr, t: &TargetGraph, idx: usize) -> bool {
     let a = &t.atoms[idx];
     match expr {
         AtomExpr::Prim(p) => match p {
             AtomPrim::Any => true,
+            AtomPrim::Aromatic(req) => a.aromatic == *req,
             AtomPrim::Element {
                 atomic_num,
                 aromatic,
             } => a.atomic_num == *atomic_num && aromatic.is_none_or(|req| a.aromatic == req),
             AtomPrim::HydrogenCount(h) => a.implicit_h == *h,
             AtomPrim::Connectivity(x) => a.total_degree == *x,
+            AtomPrim::ExplicitDegree(d) => t.adj[idx].len() == usize::from(*d),
+            AtomPrim::Valence(v) => {
+                let bond_sum: u16 = t.adj[idx].iter().map(|&(_, ord, _)| u16::from(ord)).sum();
+                bond_sum + u16::from(a.implicit_h) == u16::from(*v)
+            }
             AtomPrim::InRing => a.ring_count > 0,
             AtomPrim::RingCount(r) => a.ring_count == *r,
+            AtomPrim::RingSize(n) => atom_in_ring_of_size(t, idx, *n),
             AtomPrim::Charge(c) => a.charge == *c,
             AtomPrim::Recursive(sub) => sub.matches_at_root(t, idx),
         },
@@ -427,11 +499,11 @@ impl<'a> Parser<'a> {
         }
         if ch == b'A' {
             self.pos += 1;
-            return Ok(AtomExpr::Prim(AtomPrim::Any));
+            return Ok(AtomExpr::Prim(AtomPrim::Aromatic(false)));
         }
         if ch == b'a' {
             self.pos += 1;
-            return Ok(AtomExpr::Prim(AtomPrim::Any));
+            return Ok(AtomExpr::Prim(AtomPrim::Aromatic(true)));
         }
         // Two-letter organic subset (Cl, Br).
         if self.pos + 1 < self.bytes.len() {
@@ -461,6 +533,7 @@ impl<'a> Parser<'a> {
             b'S' => (16, Some(false)),
             b'F' => (9, Some(false)),
             b'I' => (53, Some(false)),
+            b'b' => (5, Some(true)),
             b'c' => (6, Some(true)),
             b'n' => (7, Some(true)),
             b'o' => (8, Some(true)),
@@ -482,11 +555,13 @@ impl<'a> Parser<'a> {
 
 fn is_explicitly_aromatic(expr: &AtomExpr) -> bool {
     match expr {
+        AtomExpr::Prim(AtomPrim::Aromatic(true)) => true,
         AtomExpr::Prim(AtomPrim::Element {
             aromatic: Some(true),
             ..
         }) => true,
         AtomExpr::And(list) => list.iter().any(is_explicitly_aromatic),
+        AtomExpr::Or(list) => !list.is_empty() && list.iter().all(is_explicitly_aromatic),
         _ => false,
     }
 }
@@ -514,34 +589,81 @@ fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
     parts
 }
 
+fn is_charge_only_segment(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' | b'-' => {
+                let sign = bytes[i];
+                let mut count = 0usize;
+                while i < bytes.len() && bytes[i] == sign {
+                    count += 1;
+                    i += 1;
+                }
+                if count == 1 {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            b'&' => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn parse_bracket_expr(inner: &str) -> Result<AtomExpr, String> {
     let and_parts = split_top_level(inner, b';');
     if and_parts.len() > 1 {
         let mut items = Vec::with_capacity(and_parts.len());
-        for part in and_parts {
-            items.push(parse_or_expr(part)?);
+        for (idx, part) in and_parts.iter().enumerate() {
+            let sibling_has_non_charge = and_parts
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != idx && !is_charge_only_segment(other));
+            items.push(parse_or_expr(part, !sibling_has_non_charge)?);
         }
         return Ok(AtomExpr::And(items));
     }
-    parse_or_expr(inner)
+    parse_or_expr(inner, true)
 }
 
-fn parse_or_expr(s: &str) -> Result<AtomExpr, String> {
+fn parse_or_expr(s: &str, allow_standalone_h: bool) -> Result<AtomExpr, String> {
     let or_parts = split_top_level(s, b',');
     if or_parts.len() > 1 {
         let mut items = Vec::with_capacity(or_parts.len());
         for part in or_parts {
-            items.push(parse_and_tokens(part)?);
+            items.push(parse_and_tokens(part, allow_standalone_h)?);
         }
         return Ok(AtomExpr::Or(items));
     }
-    parse_and_tokens(s)
+    parse_and_tokens(s, allow_standalone_h)
 }
 
-fn parse_and_tokens(s: &str) -> Result<AtomExpr, String> {
+#[derive(Clone)]
+enum ParsedToken {
+    Prim(AtomPrim, bool),
+    BareH,
+}
+
+fn try_two_letter_element(s: &str, i: usize) -> Option<u8> {
+    let bytes = s.as_bytes();
+    if i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase() {
+        element_atomic_num(&s[i..i + 2])
+    } else {
+        None
+    }
+}
+
+fn parse_and_tokens(s: &str, allow_standalone_h: bool) -> Result<AtomExpr, String> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut items = Vec::new();
+    let mut tokens: Vec<ParsedToken> = Vec::new();
     while i < bytes.len() {
         let negated = if bytes[i] == b'!' {
             i += 1;
@@ -550,9 +672,16 @@ fn parse_and_tokens(s: &str) -> Result<AtomExpr, String> {
             false
         };
         if i >= bytes.len() {
-            break;
+            return Err(format!("dangling '!' in SMARTS bracket '{s}'"));
         }
-        let prim = match bytes[i] {
+        match bytes[i] {
+            b'&' => {
+                if negated {
+                    return Err(format!("unexpected '!&' in SMARTS bracket '{s}'"));
+                }
+                i += 1;
+                continue;
+            }
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
                 i += 2;
                 let start = i;
@@ -565,8 +694,14 @@ fn parse_and_tokens(s: &str) -> Result<AtomExpr, String> {
                     }
                     i += 1;
                 }
+                if depth != 0 {
+                    return Err(format!("unclosed '$(' in SMARTS bracket '{s}'"));
+                }
                 let sub = &s[start..i - 1];
-                AtomPrim::Recursive(Box::new(SmartsQuery::parse(sub)?))
+                tokens.push(ParsedToken::Prim(
+                    AtomPrim::Recursive(Box::new(SmartsQuery::parse(sub)?)),
+                    negated,
+                ));
             }
             b'#' => {
                 i += 1;
@@ -575,58 +710,172 @@ fn parse_and_tokens(s: &str) -> Result<AtomExpr, String> {
                     i += 1;
                 }
                 let num: u8 = s[start..i].parse().map_err(|_| "invalid atomic number")?;
-                AtomPrim::Element {
-                    atomic_num: num,
-                    aromatic: None,
-                }
+                tokens.push(ParsedToken::Prim(
+                    AtomPrim::Element {
+                        atomic_num: num,
+                        aromatic: None,
+                    },
+                    negated,
+                ));
             }
             b'H' => {
-                i += 1;
-                let count = parse_opt_u8(s, &mut i).unwrap_or(1);
-                AtomPrim::HydrogenCount(count)
-            }
-            b'X' => {
-                i += 1;
-                let deg = parse_opt_u8(s, &mut i).unwrap_or(1);
-                AtomPrim::Connectivity(deg)
-            }
-            b'R' => {
-                i += 1;
-                match parse_opt_u8(s, &mut i) {
-                    Some(cnt) => AtomPrim::RingCount(cnt),
-                    None => AtomPrim::InRing,
+                if let Some(anum) = try_two_letter_element(s, i) {
+                    i += 2;
+                    tokens.push(ParsedToken::Prim(
+                        AtomPrim::Element {
+                            atomic_num: anum,
+                            aromatic: Some(false),
+                        },
+                        negated,
+                    ));
+                } else {
+                    i += 1;
+                    if let Some(count) = parse_opt_u8(s, &mut i) {
+                        tokens.push(ParsedToken::Prim(AtomPrim::HydrogenCount(count), negated));
+                    } else if !negated {
+                        tokens.push(ParsedToken::BareH);
+                    } else {
+                        tokens.push(ParsedToken::Prim(AtomPrim::HydrogenCount(1), true));
+                    }
                 }
             }
-            b'+' => {
+            b'X' => {
+                if let Some(anum) = try_two_letter_element(s, i) {
+                    i += 2;
+                    tokens.push(ParsedToken::Prim(
+                        AtomPrim::Element {
+                            atomic_num: anum,
+                            aromatic: Some(false),
+                        },
+                        negated,
+                    ));
+                } else {
+                    i += 1;
+                    let deg = parse_opt_u8(s, &mut i).unwrap_or(1);
+                    tokens.push(ParsedToken::Prim(AtomPrim::Connectivity(deg), negated));
+                }
+            }
+            b'D' => {
+                if let Some(anum) = try_two_letter_element(s, i) {
+                    i += 2;
+                    tokens.push(ParsedToken::Prim(
+                        AtomPrim::Element {
+                            atomic_num: anum,
+                            aromatic: Some(false),
+                        },
+                        negated,
+                    ));
+                } else {
+                    i += 1;
+                    let deg = parse_opt_u8(s, &mut i).unwrap_or(1);
+                    tokens.push(ParsedToken::Prim(AtomPrim::ExplicitDegree(deg), negated));
+                }
+            }
+            b'R' => {
+                if let Some(anum) = try_two_letter_element(s, i) {
+                    i += 2;
+                    tokens.push(ParsedToken::Prim(
+                        AtomPrim::Element {
+                            atomic_num: anum,
+                            aromatic: Some(false),
+                        },
+                        negated,
+                    ));
+                } else {
+                    i += 1;
+                    let prim = match parse_opt_u8(s, &mut i) {
+                        Some(cnt) => AtomPrim::RingCount(cnt),
+                        None => AtomPrim::InRing,
+                    };
+                    tokens.push(ParsedToken::Prim(prim, negated));
+                }
+            }
+            b'r' => {
                 i += 1;
-                let mag = parse_opt_u8(s, &mut i).unwrap_or(1) as i8;
-                AtomPrim::Charge(mag)
+                let prim = match parse_opt_u8(s, &mut i) {
+                    Some(cnt) => AtomPrim::RingSize(cnt),
+                    None => AtomPrim::InRing,
+                };
+                tokens.push(ParsedToken::Prim(prim, negated));
+            }
+            b'v' => {
+                i += 1;
+                let val = parse_opt_u8(s, &mut i).unwrap_or(1);
+                tokens.push(ParsedToken::Prim(AtomPrim::Valence(val), negated));
+            }
+            b'+' => {
+                let mut count = 0i8;
+                while i < bytes.len() && bytes[i] == b'+' {
+                    count = count.saturating_add(1);
+                    i += 1;
+                }
+                let mag = if count == 1 {
+                    parse_opt_u8(s, &mut i).map_or(1, |v| v.min(127) as i8)
+                } else {
+                    count
+                };
+                tokens.push(ParsedToken::Prim(AtomPrim::Charge(mag), negated));
             }
             b'-' => {
-                i += 1;
-                let mag = parse_opt_u8(s, &mut i).unwrap_or(1) as i8;
-                AtomPrim::Charge(-mag)
+                let mut count = 0i8;
+                while i < bytes.len() && bytes[i] == b'-' {
+                    count = count.saturating_add(1);
+                    i += 1;
+                }
+                let mag = if count == 1 {
+                    parse_opt_u8(s, &mut i).map_or(1, |v| v.min(127) as i8)
+                } else {
+                    count
+                };
+                tokens.push(ParsedToken::Prim(AtomPrim::Charge(-mag), negated));
             }
             b'*' => {
                 i += 1;
-                AtomPrim::Any
+                tokens.push(ParsedToken::Prim(AtomPrim::Any, negated));
             }
-            b'c' | b'n' | b'o' | b's' | b'p' => {
+            b'a' => {
+                i += 1;
+                tokens.push(ParsedToken::Prim(AtomPrim::Aromatic(true), negated));
+            }
+            b'b' | b'c' | b'n' | b'o' | b's' | b'p' => {
                 let c = bytes[i];
                 i += 1;
                 let anum = match c {
+                    b'b' => 5,
                     b'c' => 6,
                     b'n' => 7,
                     b'o' => 8,
                     b's' => 16,
                     _ => 15,
                 };
-                AtomPrim::Element {
-                    atomic_num: anum,
-                    aromatic: Some(true),
-                }
+                tokens.push(ParsedToken::Prim(
+                    AtomPrim::Element {
+                        atomic_num: anum,
+                        aromatic: Some(true),
+                    },
+                    negated,
+                ));
             }
-            b'A'..=b'Z' => {
+            b'A' => {
+                let is_r_digit = bytes.get(i + 1) == Some(&b'r')
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_digit);
+                if !is_r_digit {
+                    if let Some(anum) = try_two_letter_element(s, i) {
+                        i += 2;
+                        tokens.push(ParsedToken::Prim(
+                            AtomPrim::Element {
+                                atomic_num: anum,
+                                aromatic: Some(false),
+                            },
+                            negated,
+                        ));
+                        continue;
+                    }
+                }
+                i += 1;
+                tokens.push(ParsedToken::Prim(AtomPrim::Aromatic(false), negated));
+            }
+            b'B'..=b'Z' => {
                 let start = i;
                 i += 1;
                 if i < bytes.len() && bytes[i].is_ascii_lowercase() {
@@ -638,20 +887,51 @@ fn parse_and_tokens(s: &str) -> Result<AtomExpr, String> {
                 let sym = &s[start..i];
                 let anum = element_atomic_num(sym)
                     .ok_or_else(|| format!("unknown element '{sym}' in SMARTS bracket"))?;
-                AtomPrim::Element {
-                    atomic_num: anum,
-                    aromatic: Some(false),
-                }
-            }
-            b'&' => {
-                i += 1;
-                continue;
+                tokens.push(ParsedToken::Prim(
+                    AtomPrim::Element {
+                        atomic_num: anum,
+                        aromatic: Some(false),
+                    },
+                    negated,
+                ));
             }
             other => {
                 return Err(format!(
                     "unexpected char '{}' in bracket SMARTS '{s}'",
                     other as char
                 ))
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return Err("empty SMARTS bracket expression".into());
+    }
+    let has_non_charge_other = tokens
+        .iter()
+        .any(|t| matches!(t, ParsedToken::Prim(p, _) if !matches!(p, AtomPrim::Charge(_))));
+    let standalone_h = allow_standalone_h
+        && !has_non_charge_other
+        && tokens
+            .iter()
+            .filter(|t| matches!(t, ParsedToken::BareH))
+            .count()
+            == 1;
+    let mut items = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let (prim, negated) = match tok {
+            ParsedToken::Prim(p, neg) => (p, neg),
+            ParsedToken::BareH => {
+                if standalone_h {
+                    (
+                        AtomPrim::Element {
+                            atomic_num: 1,
+                            aromatic: None,
+                        },
+                        false,
+                    )
+                } else {
+                    (AtomPrim::HydrogenCount(1), false)
+                }
             }
         };
         let expr = AtomExpr::Prim(prim);
@@ -709,5 +989,323 @@ mod tests {
             SCAFFOLDS.len(),
             "unparsed scaffolds: {malformed:?}"
         );
+    }
+
+    fn mk_target(
+        atoms: &[(u8, bool, u8, u8, i8)],
+        bonds: &[(usize, usize, u8, bool)],
+    ) -> TargetGraph {
+        let mut adj = vec![Vec::new(); atoms.len()];
+        for &(u, v, ord, arom) in bonds {
+            adj[u].push((v, ord, arom));
+            adj[v].push((u, ord, arom));
+        }
+        let target_atoms = atoms
+            .iter()
+            .enumerate()
+            .map(
+                |(i, &(atomic_num, aromatic, implicit_h, ring_count, charge))| TargetAtom {
+                    atomic_num,
+                    aromatic,
+                    implicit_h,
+                    total_degree: (adj[i].len() as u8).saturating_add(implicit_h),
+                    ring_count,
+                    charge,
+                },
+            )
+            .collect();
+        TargetGraph {
+            atoms: target_atoms,
+            adj,
+        }
+    }
+
+    fn benzene_target() -> TargetGraph {
+        mk_target(
+            &[(6, true, 1, 1, 0); 6],
+            &[
+                (0, 1, 2, true),
+                (1, 2, 1, true),
+                (2, 3, 2, true),
+                (3, 4, 1, true),
+                (4, 5, 2, true),
+                (5, 0, 1, true),
+            ],
+        )
+    }
+
+    fn cyclohexane_target() -> TargetGraph {
+        mk_target(
+            &[(6, false, 2, 1, 0); 6],
+            &[
+                (0, 1, 1, false),
+                (1, 2, 1, false),
+                (2, 3, 1, false),
+                (3, 4, 1, false),
+                (4, 5, 1, false),
+                (5, 0, 1, false),
+            ],
+        )
+    }
+
+    #[test]
+    fn aromatic_and_aliphatic_primitives_a_and_big_a_work_inside_and_outside_brackets() {
+        let benz = benzene_target();
+        let cyc = cyclohexane_target();
+        let pyr = mk_target(
+            &[
+                (7, true, 0, 1, 0),
+                (6, true, 1, 1, 0),
+                (6, true, 1, 1, 0),
+                (6, true, 1, 1, 0),
+                (6, true, 1, 1, 0),
+                (6, true, 1, 1, 0),
+            ],
+            &[
+                (0, 1, 2, true),
+                (1, 2, 1, true),
+                (2, 3, 2, true),
+                (3, 4, 1, true),
+                (4, 5, 2, true),
+                (5, 0, 1, true),
+            ],
+        );
+
+        let q_arom_brack = SmartsQuery::parse("[a]").unwrap();
+        let q_aliph_brack = SmartsQuery::parse("[A]").unwrap();
+        assert_eq!(q_arom_brack.find_all(&benz, 10).len(), 6);
+        assert!(q_arom_brack.find_first(&cyc).is_none());
+        assert_eq!(q_aliph_brack.find_all(&cyc, 10).len(), 6);
+        assert!(q_aliph_brack.find_first(&benz).is_none());
+
+        // Outside brackets `a` / `A` are aromatic / aliphatic (never `*`)
+        let q_arom_ring = SmartsQuery::parse("a1aaaaa1").unwrap();
+        let q_aliph_ring = SmartsQuery::parse("A1AAAAA1").unwrap();
+        assert!(q_arom_ring.find_first(&benz).is_some());
+        assert!(q_arom_ring.find_first(&pyr).is_some());
+        assert!(q_arom_ring.find_first(&cyc).is_none());
+        assert!(q_aliph_ring.find_first(&cyc).is_some());
+        assert!(q_aliph_ring.find_first(&benz).is_none());
+
+        // [#6;a] vs [#6;A]
+        assert_eq!(
+            SmartsQuery::parse("[#6;a]")
+                .unwrap()
+                .find_all(&pyr, 10)
+                .len(),
+            5
+        );
+        assert!(SmartsQuery::parse("[#6;A]")
+            .unwrap()
+            .find_first(&pyr)
+            .is_none());
+    }
+
+    #[test]
+    fn standalone_hydrogen_vs_attached_h_count_and_multichar_charges() {
+        // Explicit H-C-H methane fragment vs implicit-H ethane
+        let ch_explicit = mk_target(
+            &[(6, false, 3, 0, 0), (1, false, 0, 0, 0)],
+            &[(0, 1, 1, false)],
+        );
+        let implicit_ch = mk_target(
+            &[(6, false, 1, 0, 0), (6, false, 3, 0, 0)],
+            &[(0, 1, 1, false)],
+        );
+
+        let q_h_atom = SmartsQuery::parse("[H]").unwrap();
+        assert_eq!(q_h_atom.find_all(&ch_explicit, 10), vec![vec![1]]);
+        assert!(q_h_atom.find_first(&implicit_ch).is_none());
+
+        let q_hf = SmartsQuery::parse("[H,F]").unwrap();
+        assert_eq!(q_hf.find_all(&ch_explicit, 10), vec![vec![1]]);
+        assert!(q_hf.find_first(&implicit_ch).is_none());
+
+        let q_ch = SmartsQuery::parse("[C;H]").unwrap();
+        assert_eq!(q_ch.find_all(&implicit_ch, 10), vec![vec![0]]);
+        assert!(q_ch.find_first(&ch_explicit).is_none());
+
+        let q_h1 = SmartsQuery::parse("[H1]").unwrap();
+        assert_eq!(q_h1.find_all(&implicit_ch, 10), vec![vec![0]]);
+        assert!(SmartsQuery::parse("[!H0]")
+            .unwrap()
+            .find_first(&implicit_ch)
+            .is_some());
+
+        // Multi-char charges: [++], [--], [Fe+++], [H+], [H-]
+        let ions = mk_target(
+            &[
+                (26, false, 0, 0, 2), // Fe2+
+                (26, false, 0, 0, 3), // Fe3+
+                (26, false, 0, 0, 1), // Fe+
+                (8, false, 0, 0, -2), // O2-
+                (8, false, 1, 0, -1), // OH-
+                (1, false, 0, 0, 1),  // H+
+            ],
+            &[],
+        );
+        assert_eq!(
+            SmartsQuery::parse("[++]").unwrap().find_all(&ions, 10),
+            vec![vec![0]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[Fe++]").unwrap().find_all(&ions, 10),
+            vec![vec![0]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[Fe+++]").unwrap().find_all(&ions, 10),
+            vec![vec![1]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[--]").unwrap().find_all(&ions, 10),
+            vec![vec![3]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[H+]").unwrap().find_all(&ions, 10),
+            vec![vec![5]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[+2]").unwrap().find_all(&ions, 10),
+            vec![vec![0]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[-2]").unwrap().find_all(&ions, 10),
+            vec![vec![3]]
+        );
+    }
+
+    #[test]
+    fn ring_size_explicit_degree_and_valence_primitives() {
+        // Indole: 6-membered benzene (0..=5) fused on (4,5) to 5-membered pyrrole (4,5,6,7,8)
+        let indole = mk_target(
+            &[
+                (6, true, 1, 1, 0), // 0 benzene-only
+                (6, true, 1, 1, 0), // 1 benzene-only
+                (6, true, 1, 1, 0), // 2 benzene-only
+                (6, true, 1, 1, 0), // 3 benzene-only
+                (6, true, 0, 2, 0), // 4 bridgehead
+                (6, true, 0, 2, 0), // 5 bridgehead
+                (7, true, 1, 1, 0), // 6 pyrrole-only
+                (6, true, 1, 1, 0), // 7 pyrrole-only
+                (6, true, 1, 1, 0), // 8 pyrrole-only
+            ],
+            &[
+                (0, 1, 2, true),
+                (1, 2, 1, true),
+                (2, 3, 2, true),
+                (3, 4, 1, true),
+                (4, 5, 2, true),
+                (5, 0, 1, true),
+                (5, 6, 1, true),
+                (6, 7, 1, true),
+                (7, 8, 2, true),
+                (8, 4, 1, true),
+            ],
+        );
+
+        let mut r5: Vec<usize> = SmartsQuery::parse("[r5]")
+            .unwrap()
+            .find_all(&indole, 20)
+            .into_iter()
+            .map(|m| m[0])
+            .collect();
+        r5.sort_unstable();
+        assert_eq!(r5, vec![4, 5, 6, 7, 8]);
+
+        let mut r6: Vec<usize> = SmartsQuery::parse("[r6]")
+            .unwrap()
+            .find_all(&indole, 20)
+            .into_iter()
+            .map(|m| m[0])
+            .collect();
+        r6.sort_unstable();
+        assert_eq!(r6, vec![0, 1, 2, 3, 4, 5]);
+
+        // Composite 9-perimeter must NOT match r9
+        assert!(SmartsQuery::parse("[r9]")
+            .unwrap()
+            .find_first(&indole)
+            .is_none());
+
+        // Bicyclo[3.2.1]octane: bridgeheads 0 & 4, bridges 0-1-2-3-4 (6-ring with 0-7-4), 0-5-6-4 (5-ring with 0-7-4)
+        let bicyclo = mk_target(
+            &[
+                (6, false, 1, 2, 0), // 0 bridgehead (D3)
+                (6, false, 2, 1, 0), // 1
+                (6, false, 2, 1, 0), // 2
+                (6, false, 2, 1, 0), // 3
+                (6, false, 1, 2, 0), // 4 bridgehead (D3)
+                (6, false, 2, 1, 0), // 5
+                (6, false, 2, 1, 0), // 6
+                (6, false, 2, 2, 0), // 7 shared 1-atom bridge -> lies in both r5 and r6!
+            ],
+            &[
+                (0, 1, 1, false),
+                (1, 2, 1, false),
+                (2, 3, 1, false),
+                (3, 4, 1, false),
+                (0, 5, 1, false),
+                (5, 6, 1, false),
+                (6, 4, 1, false),
+                (0, 7, 1, false),
+                (7, 4, 1, false),
+            ],
+        );
+        assert!(SmartsQuery::parse("[r5]")
+            .unwrap()
+            .matches_at_root(&bicyclo, 7));
+        assert!(SmartsQuery::parse("[r6]")
+            .unwrap()
+            .matches_at_root(&bicyclo, 7));
+        assert!(SmartsQuery::parse("[r7]")
+            .unwrap()
+            .find_first(&bicyclo)
+            .is_none());
+
+        // Sulfone: C-S(=O)(=O)-C -> S has explicit degree D4, total valence v6; C has D1, X4, v4
+        let dmso2 = mk_target(
+            &[
+                (6, false, 3, 0, 0),  // 0 CH3 (D1, X4, v4)
+                (16, false, 0, 0, 0), // 1 S (D4, X4, v6)
+                (8, false, 0, 0, 0),  // 2 =O (D1, X1, v2)
+                (8, false, 0, 0, 0),  // 3 =O (D1, X1, v2)
+                (6, false, 3, 0, 0),  // 4 CH3 (D1, X4, v4)
+            ],
+            &[
+                (0, 1, 1, false),
+                (1, 2, 2, false),
+                (1, 3, 2, false),
+                (1, 4, 1, false),
+            ],
+        );
+        assert_eq!(
+            SmartsQuery::parse("[SD4v6]").unwrap().find_all(&dmso2, 10),
+            vec![vec![1]]
+        );
+        assert!(SmartsQuery::parse("[SD3v6]")
+            .unwrap()
+            .find_first(&dmso2)
+            .is_none());
+        assert_eq!(
+            SmartsQuery::parse("[CD1v4]").unwrap().find_all(&dmso2, 10),
+            vec![vec![0], vec![4]]
+        );
+        assert_eq!(
+            SmartsQuery::parse("[Ar6]")
+                .unwrap()
+                .find_all(&bicyclo, 10)
+                .len(),
+            6
+        );
+
+        // Two-letter elements He, Hg, Dy, Rh, Ar still parse cleanly and reject malformed brackets
+        assert!(SmartsQuery::parse("[He]").is_ok());
+        assert!(SmartsQuery::parse("[Hg]").is_ok());
+        assert!(SmartsQuery::parse("[Dy]").is_ok());
+        assert!(SmartsQuery::parse("[Rh]").is_ok());
+        assert!(SmartsQuery::parse("[Ar]").is_ok());
+        assert!(SmartsQuery::parse("[]").is_err());
+        assert!(SmartsQuery::parse("[!]").is_err());
+        assert!(SmartsQuery::parse("[$(CC]").is_err());
     }
 }

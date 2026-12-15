@@ -4358,3 +4358,417 @@ fn policy_bundle_fingerprints_and_di_overrides() {
     assert!(!is_h_first_standalone_element("C"));
     assert!(!is_h_first_standalone_element("N"));
 }
+
+#[test]
+fn stretched_edge_normalization_preserves_heavier_anchor_and_canonical_ring() {
+    use snapdraw_core::scene::{normalize_edge_by_weight, RingTemplateGeometry};
+
+    // 1. Benzene (6 atoms, heavier) attached to stretched ethyl chain (7-8, 54px bond 6-7, 27px bond 7-8)
+    let mut scene = SceneSnapshot::empty();
+    let bz = place_ring_blank(&mut scene, 200.0, 200.0, 6, true, DEFAULT_BOND_LENGTH).unwrap();
+    let anchor_id = bz[1];
+    let anchor_pos = scene
+        .atoms
+        .iter()
+        .find(|a| a.id == anchor_id)
+        .unwrap()
+        .pos();
+    let mol = scene.atoms[0].molecule_id.clone();
+
+    let a7 = scene.allocate_atom_id();
+    let a8 = scene.allocate_atom_id();
+    scene.atoms.push(AtomNode::carbon(
+        a7,
+        anchor_pos.x + 54.0,
+        anchor_pos.y,
+        mol.clone(),
+    ));
+    scene.atoms.push(AtomNode::carbon(
+        a8,
+        anchor_pos.x + 54.0 + 13.5,
+        anchor_pos.y + 23.3827,
+        mol,
+    ));
+    let stretched_bid = scene.allocate_bond_id();
+    scene
+        .bonds
+        .push(BondEdge::single(stretched_bid, anchor_id, a7));
+    let tail_bid = scene.allocate_bond_id();
+    scene.bonds.push(BondEdge::single(tail_bid, a7, a8));
+
+    // Boundary check: tolerance <= 2.0px is a strict no-op
+    let mut within_tol = scene.clone();
+    within_tol.atoms.iter_mut().find(|a| a.id == a7).unwrap().x = anchor_pos.x + 28.5;
+    assert_eq!(
+        normalize_edge_by_weight(&mut within_tol, stretched_bid, DEFAULT_BOND_LENGTH),
+        0
+    );
+
+    // Hovering Ring-6 on stretched bond 6-7 plans moved_atoms for {a7, a8} AND canonical 27px segments
+    let mid_x = anchor_pos.x + 27.0;
+    let plan = plan_hover(
+        &scene,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: true,
+        },
+        mid_x,
+        anchor_pos.y - 5.0,
+        DEFAULT_BOND_LENGTH,
+    );
+    assert_eq!(plan.mode, HoverMode::Fused);
+    assert_eq!(
+        plan.moved_atoms.len(),
+        2,
+        "lighter ethyl subgraph must shift"
+    );
+    for seg in &plan.segments {
+        let slen = (seg[2] - seg[0]).hypot(seg[3] - seg[1]);
+        assert!(
+            (slen - DEFAULT_BOND_LENGTH).abs() < 1e-4,
+            "ghost fused segment must use canonical 27px, got {slen}"
+        );
+    }
+
+    // Committing plan moves lighter subgraph rigidly and fuses a canonical 27px ring
+    let mut committed = scene.clone();
+    apply_hover_plan(
+        &mut committed,
+        &plan,
+        &DrawingTool::Ring {
+            sides: 6,
+            aromatic: true,
+        },
+    )
+    .unwrap();
+    let anchor_after = committed
+        .atoms
+        .iter()
+        .find(|a| a.id == anchor_id)
+        .unwrap()
+        .pos();
+    assert!((anchor_after.x - anchor_pos.x).abs() < 1e-9);
+    assert!((anchor_after.y - anchor_pos.y).abs() < 1e-9);
+    let a7_after = committed.atoms.iter().find(|a| a.id == a7).unwrap().pos();
+    let a8_after = committed.atoms.iter().find(|a| a.id == a8).unwrap().pos();
+    assert!(
+        ((a7_after.x - anchor_after.x).hypot(a7_after.y - anchor_after.y) - DEFAULT_BOND_LENGTH)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        ((a8_after.x - a7_after.x).hypot(a8_after.y - a7_after.y) - DEFAULT_BOND_LENGTH).abs()
+            < 1e-4,
+        "terminal bond inside lighter subgraph must stay 27px"
+    );
+
+    // 2. Direct place_ring_fused & template fusion on stretched 2-atom bond anchor bond.a and produce 27px bonds
+    let mut pair = SceneSnapshot::empty();
+    let pm = MoleculeId::new("mol-1");
+    let p1 = pair.allocate_atom_id();
+    let p2 = pair.allocate_atom_id();
+    pair.atoms
+        .push(AtomNode::carbon(p1, 100.0, 200.0, pm.clone()));
+    pair.atoms.push(AtomNode::carbon(p2, 154.0, 200.0, pm));
+    let pb = pair.allocate_bond_id();
+    pair.bonds.push(BondEdge::single(pb, p1, p2));
+
+    let pyr = RingTemplateGeometry {
+        name: "Pyridine",
+        atoms: &[
+            ("N", -0.866, 0.5),
+            ("C", -0.866, -0.5),
+            ("C", 0.0, -1.0),
+            ("C", 0.866, -0.5),
+            ("C", 0.866, 0.5),
+            ("C", 0.0, 1.0),
+        ],
+        bonds: &[
+            (0, 1, 2),
+            (1, 2, 1),
+            (2, 3, 2),
+            (3, 4, 1),
+            (4, 5, 2),
+            (5, 0, 1),
+        ],
+    };
+    let tpl_plan = plan_template_hover(&pair, &pyr, 127.0, 195.0, DEFAULT_BOND_LENGTH);
+    assert_eq!(tpl_plan.mode, HoverMode::Fused);
+    assert_eq!(tpl_plan.moved_atoms.len(), 1);
+    for seg in &tpl_plan.segments {
+        let slen = (seg[2] - seg[0]).hypot(seg[3] - seg[1]);
+        assert!(
+            (slen - DEFAULT_BOND_LENGTH).abs() < 0.2,
+            "template fused segment must normalize to 27px, got {slen}"
+        );
+    }
+
+    place_ring_fused(&mut pair, pb, 6, false, 127.0, 195.0, DEFAULT_BOND_LENGTH).unwrap();
+    let p1_pos = pair.atoms.iter().find(|a| a.id == p1).unwrap().pos();
+    let p2_pos = pair.atoms.iter().find(|a| a.id == p2).unwrap().pos();
+    assert!((p1_pos.x - 100.0).abs() < 1e-6 && (p2_pos.x - 127.0).abs() < 1e-6);
+}
+
+#[test]
+fn multi_molecule_per_centroid_transforms_and_one_anchor_bond_angle_flips() {
+    use snapdraw_core::scene::resolve_transform_plans;
+
+    // 1. Two disconnected whole molecules rotate & flip around their OWN centroids
+    let mut scene = SceneSnapshot::empty();
+    let m1 = place_ring_blank(&mut scene, 150.0, 200.0, 6, true, DEFAULT_BOND_LENGTH).unwrap();
+    let m2 = place_ring_blank(&mut scene, 450.0, 200.0, 5, false, DEFAULT_BOND_LENGTH).unwrap();
+    // Make m1 asymmetric + chiral-like wedge and m2 shifted vertically so centroids are distinct
+    for a in &mut scene.atoms {
+        if m2.contains(&a.id) {
+            a.y += 40.0;
+        }
+    }
+    let centroid_of = |sc: &SceneSnapshot, ids: &[AtomId]| {
+        let sx = sc
+            .atoms
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .map(|a| a.x)
+            .sum::<f64>();
+        let sy = sc
+            .atoms
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .map(|a| a.y)
+            .sum::<f64>();
+        Point::new(sx / ids.len() as f64, sy / ids.len() as f64)
+    };
+    let c1_before = centroid_of(&scene, &m1);
+    let c2_before = centroid_of(&scene, &m2);
+    let all: Vec<AtomId> = scene.atoms.iter().map(|a| a.id).collect();
+    let plans = resolve_transform_plans(&scene, &all, None);
+    assert_eq!(plans.len(), 2);
+
+    let a0_before = scene.atoms[0].pos();
+    assert!(rotate_atoms(&mut scene, &all, 90.0, None));
+    let c1_after = centroid_of(&scene, &m1);
+    let c2_after = centroid_of(&scene, &m2);
+    assert!((c1_after.x - c1_before.x).abs() < 1e-6 && (c1_after.y - c1_before.y).abs() < 1e-6);
+    assert!((c2_after.x - c2_before.x).abs() < 1e-6 && (c2_after.y - c2_before.y).abs() < 1e-6);
+    assert!(
+        (scene.atoms[0].x - a0_before.x).hypot(scene.atoms[0].y - a0_before.y) > 10.0,
+        "atoms inside each molecule must rotate around its own centroid"
+    );
+
+    // Custom pivot overrides per-centroid behavior and orbits both molecules together
+    let mut custom_sc = scene.clone();
+    assert!(rotate_atoms(
+        &mut custom_sc,
+        &all,
+        180.0,
+        Some(Point::new(300.0, 200.0))
+    ));
+    let c1_custom = centroid_of(&custom_sc, &m1);
+    assert!((c1_custom.x - 450.0).abs() < 1e-4);
+
+    // Flip H on both molecules keeps both centroids fixed
+    assert!(flip_atoms(&mut scene, &all, FlipAxis::Horizontal, None));
+    let c1_flip = centroid_of(&scene, &m1);
+    let c2_flip = centroid_of(&scene, &m2);
+    assert!((c1_flip.x - c1_before.x).abs() < 1e-6 && (c2_flip.x - c2_before.x).abs() < 1e-6);
+
+    // 2. Diagonal (30 deg) 1-anchor pendant flips along bond axis (Horizontal) vs perpendicular (Vertical)
+    let mut diag = SceneSnapshot::empty();
+    let dm = MoleculeId::new("mol-1");
+    let ring = place_ring_blank(&mut diag, 100.0, 100.0, 6, false, DEFAULT_BOND_LENGTH).unwrap();
+    let ipso = ring[0];
+    let ipso_pos = diag.atoms.iter().find(|a| a.id == ipso).unwrap().pos();
+    let theta = 30.0_f64.to_radians();
+    let ch2 = diag.allocate_atom_id();
+    let ch3 = diag.allocate_atom_id();
+    let ch2_init = Point::new(
+        ipso_pos.x + DEFAULT_BOND_LENGTH * theta.cos(),
+        ipso_pos.y + DEFAULT_BOND_LENGTH * theta.sin(),
+    );
+    // ch3 offset 60 deg away from bond axis (so NOT collinear)
+    let beta = (30.0 + 60.0_f64).to_radians();
+    let ch3_init = Point::new(
+        ch2_init.x + DEFAULT_BOND_LENGTH * beta.cos(),
+        ch2_init.y + DEFAULT_BOND_LENGTH * beta.sin(),
+    );
+    diag.atoms
+        .push(AtomNode::carbon(ch2, ch2_init.x, ch2_init.y, dm.clone()));
+    diag.atoms
+        .push(AtomNode::carbon(ch3, ch3_init.x, ch3_init.y, dm));
+    let b_att = diag.allocate_bond_id();
+    let b_ext = diag.allocate_bond_id();
+    diag.bonds.push(BondEdge::single(b_att, ipso, ch2));
+    diag.bonds.push(BondEdge::single(b_ext, ch2, ch3));
+
+    // Horizontal flip reflects across 30 deg bond axis: ch2 stays fixed, ch3 flips to opposite side of bond line
+    let cross_before = (ch2_init.x - ipso_pos.x) * (ch3_init.y - ipso_pos.y)
+        - (ch2_init.y - ipso_pos.y) * (ch3_init.x - ipso_pos.x);
+    assert!(flip_atoms(
+        &mut diag,
+        &[ch2, ch3],
+        FlipAxis::Horizontal,
+        None
+    ));
+    let ch2_h = diag.atoms.iter().find(|a| a.id == ch2).unwrap().pos();
+    let ch3_h = diag.atoms.iter().find(|a| a.id == ch3).unwrap().pos();
+    assert!((ch2_h.x - ch2_init.x).abs() < 1e-6 && (ch2_h.y - ch2_init.y).abs() < 1e-6);
+    let cross_after = (ch2_h.x - ipso_pos.x) * (ch3_h.y - ipso_pos.y)
+        - (ch2_h.y - ipso_pos.y) * (ch3_h.x - ipso_pos.x);
+    assert!((cross_after + cross_before).abs() < 1e-5);
+
+    // Vertical flip reflects across perpendicular through ipso: ch2 flips to opposite side of ipso
+    assert!(flip_atoms(&mut diag, &[ch2, ch3], FlipAxis::Vertical, None));
+    let ch2_v = diag.atoms.iter().find(|a| a.id == ch2).unwrap().pos();
+    assert!((ch2_v.x - (2.0 * ipso_pos.x - ch2_init.x)).abs() < 1e-6);
+    assert!((ch2_v.y - (2.0 * ipso_pos.y - ch2_init.y)).abs() < 1e-6);
+
+    // 3. Multi-chain selection (two chains on same ring) resolves 2 independent pivots
+    let ipso2 = ring[3];
+    let ipso2_pos = diag.atoms.iter().find(|a| a.id == ipso2).unwrap().pos();
+    let other_c = diag.allocate_atom_id();
+    diag.atoms.push(AtomNode::carbon(
+        other_c,
+        ipso2_pos.x - DEFAULT_BOND_LENGTH,
+        ipso2_pos.y,
+        diag.atoms[0].molecule_id.clone(),
+    ));
+    let ob = diag.allocate_bond_id();
+    diag.bonds.push(BondEdge::single(ob, ipso2, other_c));
+    let multi_plans = resolve_transform_plans(&diag, &[ch2, ch3, other_c], None);
+    assert_eq!(multi_plans.len(), 2);
+    assert!(rotate_atoms(&mut diag, &[ch2, ch3, other_c], 45.0, None));
+    let c2_rot = diag.atoms.iter().find(|a| a.id == ch2).unwrap().pos();
+    let oc_rot = diag.atoms.iter().find(|a| a.id == other_c).unwrap().pos();
+    assert!(
+        ((c2_rot.x - ipso_pos.x).hypot(c2_rot.y - ipso_pos.y) - DEFAULT_BOND_LENGTH).abs() < 1e-6
+    );
+    assert!(
+        ((oc_rot.x - ipso2_pos.x).hypot(oc_rot.y - ipso2_pos.y) - DEFAULT_BOND_LENGTH).abs() < 1e-6
+    );
+}
+
+#[test]
+fn narrow_end_only_wedge_stereo_and_l_alanine_smiles_cdxml_parity() {
+    let mol = MoleculeId::new("mol-1");
+    let mk_atom = |id: u64, x: f64, y: f64, el: &str| AtomNode {
+        id: AtomId(id),
+        x,
+        y,
+        element: el.to_owned(),
+        label: None,
+        charge: 0,
+        isotope: None,
+        molecule_id: mol.clone(),
+    };
+
+    // Two adjacent chiral-capable centers C1 (I, Br, C2, H) and C2 (F, Cl, C1, H) joined by Wedge (C1 -> C2)
+    let mut adj_chiral = SceneSnapshot {
+        atoms: vec![
+            mk_atom(1, 100.0, 100.0, "C"),  // C1
+            mk_atom(2, 127.0, 100.0, "C"),  // C2
+            mk_atom(3, 86.5, 76.6, "I"),    // on C1
+            mk_atom(4, 86.5, 123.4, "Br"),  // on C1
+            mk_atom(5, 140.5, 76.6, "F"),   // on C2
+            mk_atom(6, 140.5, 123.4, "Cl"), // on C2
+        ],
+        bonds: vec![
+            BondEdge::new(
+                BondId(1),
+                AtomId(1),
+                AtomId(2),
+                BondOrder::Single,
+                BondStereo::Wedge,
+                None,
+            ),
+            BondEdge::single(BondId(2), AtomId(1), AtomId(3)),
+            BondEdge::single(BondId(3), AtomId(1), AtomId(4)),
+            BondEdge::single(BondId(4), AtomId(2), AtomId(5)),
+            BondEdge::single(BondId(5), AtomId(2), AtomId(6)),
+        ],
+        ..SceneSnapshot::empty()
+    };
+
+    let anns1 = perceive_stereochemistry(&adj_chiral);
+    assert_eq!(
+        anns1.len(),
+        1,
+        "only narrow-end C1 may perceive stereo: {anns1:?}"
+    );
+    assert_eq!(anns1[0].atom_id, Some(AtomId(1)));
+    let c1_label_wedge = anns1[0].label.clone();
+
+    // Flipping bond direction (narrow end -> C2) moves stereo exclusively to C2
+    {
+        let b0 = &mut adj_chiral.bonds[0];
+        std::mem::swap(&mut b0.a, &mut b0.b);
+    }
+    let anns2 = perceive_stereochemistry(&adj_chiral);
+    assert_eq!(
+        anns2.len(),
+        1,
+        "only narrow-end C2 may perceive stereo: {anns2:?}"
+    );
+    assert_eq!(anns2[0].atom_id, Some(AtomId(2)));
+
+    // Restore narrow end to C1, add a dedicated Dash bond narrow at C2: wide-end C1->C2 must not affect C2
+    {
+        let b0 = &mut adj_chiral.bonds[0];
+        std::mem::swap(&mut b0.a, &mut b0.b);
+    }
+    adj_chiral.bonds[3].stereo = BondStereo::Dash; // a=C2, b=F (narrow at C2)
+    let both_before = perceive_stereochemistry(&adj_chiral);
+    assert_eq!(both_before.len(), 2);
+    let c2_before = both_before
+        .iter()
+        .find(|a| a.atom_id == Some(AtomId(2)))
+        .unwrap()
+        .label
+        .clone();
+    adj_chiral.bonds[0].stereo = BondStereo::Dash; // invert C1->C2 bond only
+    let both_after = perceive_stereochemistry(&adj_chiral);
+    let c1_after = both_after
+        .iter()
+        .find(|a| a.atom_id == Some(AtomId(1)))
+        .unwrap()
+        .label
+        .clone();
+    let c2_after = both_after
+        .iter()
+        .find(|a| a.atom_id == Some(AtomId(2)))
+        .unwrap()
+        .label
+        .clone();
+    assert_ne!(c1_after, c1_label_wedge);
+    assert_eq!(
+        c2_after, c2_before,
+        "wide-end wedge at C2 must contribute z=0"
+    );
+
+    // Verify L-alanine (S), D-alanine (R), and CDXML WedgeBegin/WedgeEnd narrow-end placement
+    let l_ala = parse_smiles("N[C@@H](C)C(=O)O").unwrap();
+    let d_ala = parse_smiles("N[C@H](C)C(=O)O").unwrap();
+    assert_eq!(perceive_stereochemistry(&l_ala)[0].label, "(S)");
+    assert_eq!(perceive_stereochemistry(&d_ala)[0].label, "(R)");
+
+    let cdxml_adj = r#"<CDXML><page id="1"><fragment id="2">
+        <n id="10" p="100 100"/>
+        <n id="11" p="127 100"/>
+        <n id="12" p="86.5 76.6" Element="53"/>
+        <n id="13" p="86.5 123.4" Element="35"/>
+        <n id="14" p="140.5 76.6" Element="9"/>
+        <n id="15" p="140.5 123.4" Element="17"/>
+        <b id="20" B="10" E="11" Order="1" Display="WedgeEnd"/>
+        <b id="21" B="10" E="12" Order="1"/>
+        <b id="22" B="10" E="13" Order="1"/>
+        <b id="23" B="11" E="14" Order="1"/>
+        <b id="24" B="11" E="15" Order="1"/>
+    </fragment></page></CDXML>"#;
+    let cdxml_scene = parse_cdxml(cdxml_adj).unwrap();
+    let cdxml_stereo = perceive_stereochemistry(&cdxml_scene);
+    assert_eq!(cdxml_stereo.len(), 1);
+    assert_eq!(
+        cdxml_stereo[0].atom_id,
+        Some(cdxml_scene.atoms[1].id),
+        "CDXML WedgeEnd from 10->11 sets narrow end at atom 11 only"
+    );
+}
