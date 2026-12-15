@@ -67,6 +67,7 @@ impl DrawerSession {
         self.hovered_text_id = None;
         self.hovered_arrow_id = None;
         self.hovered_rect_id = None;
+        self.hovered_shape_handle = None;
         self.sidebar_select_anchor = None;
         if self.has_any_selection() || self.custom_pivot.is_some() {
             self.selected_atom_ids.clear();

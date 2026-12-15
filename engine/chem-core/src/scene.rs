@@ -1361,33 +1361,44 @@ fn normalize_angle(mut angle: f64) -> f64 {
     angle
 }
 
-fn closer_angle(target: f64, a: f64, b: f64) -> f64 {
-    if normalize_angle(target - a).abs() < normalize_angle(target - b).abs() {
-        a
-    } else {
-        b
-    }
-}
-
 fn chain_start_angle(
     neighbors: &[Point],
     origin: Point,
     axis: f64,
     snapped_axis: f64,
+    eff_axis: f64,
     count: usize,
+    sticky_branch: Option<&mut Option<f64>>,
 ) -> f64 {
     match neighbors.len() {
         0 => {
             if count == 1 {
                 snapped_axis
             } else {
-                axis - PI / 6.0
+                eff_axis - PI / 6.0
             }
         }
         1 => {
+            const BRANCH_HYST: f64 = 0.17;
             let nb = neighbors[0];
             let nb_ang = (nb.y - origin.y).atan2(nb.x - origin.x);
-            closer_angle(axis, nb_ang + 2.0 * PI / 3.0, nb_ang - 2.0 * PI / 3.0)
+            let opt_plus = nb_ang + 2.0 * PI / 3.0;
+            let opt_minus = nb_ang - 2.0 * PI / 3.0;
+            let d_plus = normalize_angle(axis - opt_plus).abs();
+            let d_minus = normalize_angle(axis - opt_minus).abs();
+            let pick_plus = match sticky_branch.as_ref().and_then(|s| **s) {
+                Some(prev) if prev > 0.0 => d_minus + BRANCH_HYST >= d_plus,
+                Some(_) => d_plus + BRANCH_HYST < d_minus,
+                None => d_plus < d_minus,
+            };
+            if let Some(slot) = sticky_branch {
+                *slot = Some(if pick_plus { 1.0 } else { -1.0 });
+            }
+            if pick_plus {
+                opt_plus
+            } else {
+                opt_minus
+            }
         }
         _ => {
             let mut angles: Vec<f64> = neighbors
@@ -1415,14 +1426,27 @@ fn chain_start_angle(
                     } else {
                         axis
                     }
+                } else if normalize_angle(eff_axis - center).abs() <= size * 0.5 + 1e-6 {
+                    eff_axis
                 } else {
-                    axis
+                    center
                 }
             } else {
                 center
             }
         }
     }
+}
+
+/// Sticky bucket state carried across pointer moves during a drag-grow chain gesture
+/// to prevent length and orientation jitter near bucket boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChainDragSticky {
+    pub last_count: Option<usize>,
+    /// Last stabilized 30°-bucketed axis (radians) used for multi-bond chains (`count >= 2`).
+    pub last_axis: Option<f64>,
+    /// Last chosen 1-neighbor initial branch sign (`+1.0` for `+120°`, `-1.0` for `-120°`).
+    pub last_branch_sign: Option<f64>,
 }
 
 fn chain_crowding_score(
@@ -1496,6 +1520,40 @@ pub fn plan_drag_grow_bond_with_options(
     free_first_shell: bool,
     snap_first_shell: bool,
 ) -> HoverPlan {
+    plan_drag_grow_bond_stateful(
+        scene,
+        tool,
+        start_x,
+        start_y,
+        anchor_atom_id,
+        wx,
+        wy,
+        bond_length,
+        free_first_shell,
+        snap_first_shell,
+        None,
+    )
+}
+
+/// Plan a drag-grow chain with optional sticky bucket state across pointer moves.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_bond_stateful(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    free_first_shell: bool,
+    snap_first_shell: bool,
+    mut sticky: Option<&mut ChainDragSticky>,
+) -> HoverPlan {
+    const SECTOR: f64 = PI / 6.0;
+    const ANG_HYST: f64 = 0.105;
+
     let (order, stereo) = tool
         .bond_spec()
         .unwrap_or((BondOrder::Single, BondStereo::None));
@@ -1505,18 +1563,58 @@ pub fn plan_drag_grow_bond_with_options(
     let dy = wy - origin.y;
     let dist = dx.hypot(dy);
     let axis = dy.atan2(dx);
-    let snapped_axis = (axis / (PI / 6.0)).round() * (PI / 6.0);
-    let step_len = bond_length * (PI / 6.0).cos();
+    let snapped_axis = (axis / SECTOR).round() * SECTOR;
+    let step_len = bond_length * SECTOR.cos();
     let shell_cutoff = if free_first_shell {
         bond_length * 1.35
     } else {
         bond_length * 1.45
     };
-    let count = if dist <= shell_cutoff {
+    let hyst = 0.20 * step_len;
+    let raw_count = if dist <= shell_cutoff {
         1usize
     } else {
         ((dist / step_len).round() as usize).clamp(2, 24)
     };
+    let count = match sticky.as_ref().and_then(|s| s.last_count) {
+        Some(prev) => {
+            let lower = match prev {
+                1 => 0.0,
+                2 => shell_cutoff - hyst,
+                k => (k as f64 - 0.5) * step_len - hyst,
+            };
+            let upper = match prev {
+                1 => shell_cutoff + hyst,
+                24 => f64::INFINITY,
+                k => (k as f64 + 0.5) * step_len + hyst,
+            };
+            if dist >= lower && dist <= upper {
+                prev
+            } else {
+                raw_count
+            }
+        }
+        None => raw_count,
+    };
+
+    let eff_axis = if count >= 2 {
+        match sticky.as_ref().and_then(|s| s.last_axis) {
+            Some(prev_ax) if normalize_angle(axis - prev_ax).abs() < (PI / 12.0 + ANG_HYST) => {
+                prev_ax
+            }
+            _ => snapped_axis,
+        }
+    } else {
+        snapped_axis
+    };
+    if let Some(st) = sticky.as_deref_mut() {
+        st.last_count = Some(count);
+        if count >= 2 {
+            st.last_axis = Some(eff_axis);
+        } else {
+            st.last_axis = None;
+        }
+    }
 
     let mut new_atoms = Vec::new();
     let mut new_bonds = Vec::new();
@@ -1548,13 +1646,25 @@ pub fn plan_drag_grow_bond_with_options(
             .collect();
 
         let mut cur_angle = if free_first_shell && count == 1 {
+            if let Some(st) = sticky.as_deref_mut() {
+                st.last_branch_sign = None;
+            }
             if snap_first_shell {
                 snapped_axis
             } else {
                 axis
             }
         } else {
-            chain_start_angle(&neighbors, origin, axis, snapped_axis, count)
+            let sticky_branch = sticky.map(|s| &mut s.last_branch_sign);
+            chain_start_angle(
+                &neighbors,
+                origin,
+                axis,
+                snapped_axis,
+                eff_axis,
+                count,
+                sticky_branch,
+            )
         };
         for i in 0..count {
             if i > 0 {
@@ -1562,12 +1672,43 @@ pub fn plan_drag_grow_bond_with_options(
                 let opt_a = base + 2.0 * PI / 3.0;
                 let opt_b = base - 2.0 * PI / 3.0;
                 if i == count - 1 {
-                    let target_dir = if (wx - px).hypot(wy - py) > 1e-6 {
-                        (wy - py).atan2(wx - px)
+                    let da = normalize_angle(eff_axis - opt_a).abs();
+                    let db = normalize_angle(eff_axis - opt_b).abs();
+                    cur_angle = if (da - db).abs() < 1e-4 {
+                        let cand_a = Point::new(
+                            px + bond_length * opt_a.cos(),
+                            py + bond_length * opt_a.sin(),
+                        );
+                        let cand_b = Point::new(
+                            px + bond_length * opt_b.cos(),
+                            py + bond_length * opt_b.sin(),
+                        );
+                        let score_a = chain_crowding_score(
+                            scene,
+                            &new_atoms,
+                            cand_a,
+                            eff_axis,
+                            origin,
+                            bond_length,
+                        );
+                        let score_b = chain_crowding_score(
+                            scene,
+                            &new_atoms,
+                            cand_b,
+                            eff_axis,
+                            origin,
+                            bond_length,
+                        );
+                        if score_a <= score_b {
+                            opt_a
+                        } else {
+                            opt_b
+                        }
+                    } else if da < db {
+                        opt_a
                     } else {
-                        axis
+                        opt_b
                     };
-                    cur_angle = closer_angle(target_dir, opt_a, opt_b);
                 } else {
                     let cand_a = Point::new(
                         px + bond_length * opt_a.cos(),
@@ -1577,10 +1718,22 @@ pub fn plan_drag_grow_bond_with_options(
                         px + bond_length * opt_b.cos(),
                         py + bond_length * opt_b.sin(),
                     );
-                    let score_a =
-                        chain_crowding_score(scene, &new_atoms, cand_a, axis, origin, bond_length);
-                    let score_b =
-                        chain_crowding_score(scene, &new_atoms, cand_b, axis, origin, bond_length);
+                    let score_a = chain_crowding_score(
+                        scene,
+                        &new_atoms,
+                        cand_a,
+                        eff_axis,
+                        origin,
+                        bond_length,
+                    );
+                    let score_b = chain_crowding_score(
+                        scene,
+                        &new_atoms,
+                        cand_b,
+                        eff_axis,
+                        origin,
+                        bond_length,
+                    );
                     cur_angle = if score_a <= score_b { opt_a } else { opt_b };
                 }
             }
@@ -1609,7 +1762,7 @@ pub fn plan_drag_grow_bond_with_options(
                     snapped_axis
                 }
             } else {
-                axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
+                eff_axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
             };
             let nx = px + bond_length * ang.cos();
             let ny = py + bond_length * ang.sin();

@@ -26,7 +26,6 @@ pub struct LabelEditor {
     draft: String,
     open: bool,
     focus: usize,
-    navigated: bool,
 }
 
 #[wasm_bindgen]
@@ -54,7 +53,6 @@ impl LabelEditor {
         self.draft = value.to_owned();
         self.open = !value.is_empty();
         self.focus = 0;
-        self.navigated = false;
         self.rank();
     }
 
@@ -88,7 +86,7 @@ impl LabelEditor {
     pub fn key(&mut self, key: &str) -> LabelEffect {
         match key {
             "ArrowDown" | "ArrowUp" if !self.matches.is_empty() => {
-                self.navigated = true;
+                self.open = true;
                 self.focus = if key == "ArrowUp" {
                     self.focus.saturating_sub(1)
                 } else {
@@ -97,22 +95,23 @@ impl LabelEditor {
                 LabelEffect::Handled
             }
             "Enter" => {
-                if let Some(&id) = self.matches.get(self.focus) {
-                    let candidate = &self.candidates[id as usize];
-                    if self.navigated || candidate.lower == self.draft.to_lowercase() {
-                        return self.choose(self.focus);
-                    }
+                if self.showing() {
+                    return self.choose(self.focus);
                 }
                 self.submit()
             }
             "Tab" if self.showing() => {
-                let completed = self.candidates[self.matches[0] as usize].label.clone();
+                let id = self
+                    .matches
+                    .get(self.focus)
+                    .copied()
+                    .unwrap_or(self.matches[0]);
+                let completed = self.candidates[id as usize].label.clone();
                 self.reset(&completed);
                 LabelEffect::Handled
             }
             "Escape" if self.open => {
                 self.open = false;
-                self.navigated = false;
                 LabelEffect::Handled
             }
             "Escape" => LabelEffect::Close,
@@ -142,6 +141,9 @@ impl LabelEditor {
             } else {
                 0
             };
+            if score == 0 {
+                continue;
+            }
             if short && c.element {
                 score += 20;
             }
@@ -153,9 +155,7 @@ impl LabelEditor {
             {
                 score += 50;
             }
-            if score > 0 {
-                ranked.push((i as u32, score));
-            }
+            ranked.push((i as u32, score));
         }
         ranked.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
         self.matches
@@ -191,6 +191,7 @@ const CANONICAL: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snapdraw_core::{get_all_label_suggestions, SuggestionKind};
 
     fn editor() -> LabelEditor {
         let mut e = LabelEditor::new();
@@ -199,6 +200,7 @@ mod tests {
             ("O", true, false),
             ("OEt", false, true),
             ("OMe", false, true),
+            ("Boc", false, false),
             ("iPr", false, false),
         ] {
             e.register(label, element, composite);
@@ -206,30 +208,106 @@ mod tests {
         e
     }
 
+    fn full_catalog_editor() -> LabelEditor {
+        let mut e = LabelEditor::new();
+        for item in get_all_label_suggestions() {
+            e.register(
+                &item.label,
+                item.kind == SuggestionKind::Element,
+                item.kind == SuggestionKind::Composite,
+            );
+        }
+        e
+    }
+
     #[test]
-    fn explicit_selection_and_raw_input() {
+    fn enter_commits_top_or_focused_suggestion_and_escape_allows_raw() {
         let mut e = editor();
+        e.input("bo");
+        assert!(e.showing());
+        assert_eq!(e.focused(), 0);
+        assert_eq!(e.key("Enter"), LabelEffect::Commit);
+        assert_eq!(e.value(), "Boc");
+
+        e.input("om");
+        assert!(e.showing());
+        assert_eq!(e.key("Enter"), LabelEffect::Commit);
+        assert_eq!(e.value(), "OMe");
+
         e.input("O");
-        assert_eq!(e.suggestions(), [1, 2, 3, 0]);
+        assert_eq!(e.suggestions(), [1, 2, 3, 4]);
+        assert_eq!(e.key("Enter"), LabelEffect::Commit);
+        assert_eq!(e.value(), "O");
+
+        e.input("O");
         assert_eq!(e.key("ArrowDown"), LabelEffect::Handled);
         assert_eq!(e.key("Enter"), LabelEffect::Commit);
         assert_eq!(e.value(), "OEt");
-        e.reset("R_custom");
+
+        e.input("O");
+        e.hover(2);
         assert_eq!(e.key("Enter"), LabelEffect::Commit);
-        assert_eq!(e.value(), "R_custom");
+        assert_eq!(e.value(), "OMe");
+
+        e.input("om");
+        assert_eq!(e.key("Escape"), LabelEffect::Handled);
+        assert!(!e.showing());
+        assert_eq!(e.key("Enter"), LabelEffect::Commit);
+        assert_eq!(e.value(), "om");
+
+        for raw in ["Q", "X", "R_custom"] {
+            e.input(raw);
+            assert!(
+                e.suggestions().is_empty(),
+                "unmatched label '{raw}' must not match unrelated elements/composites"
+            );
+            assert!(!e.showing());
+            assert_eq!(e.key("Enter"), LabelEffect::Commit);
+            assert_eq!(e.value(), raw);
+        }
         e.input("tbu");
         assert_eq!(e.key("Enter"), LabelEffect::Commit);
         assert_eq!(e.value(), "tBu");
     }
 
     #[test]
+    fn full_catalog_enter_commits_top_suggestion_and_preserves_custom_inputs() {
+        let mut e = full_catalog_editor();
+        for (typed, expected) in [
+            ("bo", "Boc"),
+            ("om", "OMe"),
+            ("O", "O"),
+            ("N", "N"),
+            ("nb", "Nb"),
+            ("NB", "NBoc"),
+            ("nbo", "NBoc"),
+            ("cf", "Cf"),
+            ("cf3", "CF3"),
+            ("Q", "Q"),
+            ("R1", "R1"),
+        ] {
+            e.input(typed);
+            assert_eq!(e.key("Enter"), LabelEffect::Commit, "typed={typed}");
+            assert_eq!(e.value(), expected, "typed={typed}");
+        }
+
+        e.input("om");
+        assert!(e.showing());
+        assert_eq!(e.key("Escape"), LabelEffect::Handled);
+        assert!(!e.showing());
+        assert_eq!(e.key("Enter"), LabelEffect::Commit);
+        assert_eq!(e.value(), "om");
+    }
+
+    #[test]
     fn cancel_tab_hover_and_empty_submission() {
         let mut e = editor();
-        e.input("om");
+        e.input("O");
         e.hover(5);
         assert_eq!(e.focused(), 0);
+        assert_eq!(e.key("ArrowDown"), LabelEffect::Handled);
         assert_eq!(e.key("Tab"), LabelEffect::Handled);
-        assert_eq!(e.value(), "OMe");
+        assert_eq!(e.value(), "OEt");
         assert!(!e.showing());
         assert_eq!(e.key("Tab"), LabelEffect::Ignore);
         e.input("O");

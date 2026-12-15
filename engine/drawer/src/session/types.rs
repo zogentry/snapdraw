@@ -4,7 +4,7 @@ use snapdraw_core::model::{
     ArrowNode, AtomId, BondId, CoreError, MoleculeId, Point, SceneSnapshot, VisualRectNode,
 };
 use snapdraw_core::registries::{AgentBounds, AppMode, OverlayId};
-use snapdraw_core::scene::{ArrowEndpoint, HoverPlan, RectCorner};
+use snapdraw_core::scene::{ArrowEndpoint, ChainDragSticky, HoverPlan, RectCorner};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -299,6 +299,8 @@ pub struct DragGrowState {
     pub anchor_bond_id: Option<BondId>,
     pub moved: bool,
     pub preview: Option<HoverPlan>,
+    pub chain_sticky: ChainDragSticky,
+    pub last_ring_bucket: Option<usize>,
 }
 
 /// Snapshot of selected IDs saved before an in-place duplicate-drag for clean cancel rollback.
@@ -342,6 +344,9 @@ pub struct SelectionDragSession {
     pub origin_rects: HashMap<String, Point>,
     pub moved: bool,
     pub cancel_selection: Option<SavedSelection>,
+    /// World press position when starting drag on an already-selected target from a drawing tool,
+    /// allowing static clicks (< 4 px) to clear selection and perform the tool's single-click edit.
+    pub click_fallback: Option<Point>,
 }
 
 /// Active free-text annotation drag session under `tool == "text"`.
@@ -364,6 +369,13 @@ pub struct RotateSession {
     pub origin_rects: HashMap<String, Point>,
     pub center: Point,
     pub total_deg: f64,
+}
+
+/// Hovered resize/endpoint handle of a currently selected visual shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoveredShapeHandle {
+    RectCorner(RectCorner),
+    ArrowEndpoint(ArrowEndpoint),
 }
 
 /// Target handle captured at pointer-down for live corner/endpoint resizing.

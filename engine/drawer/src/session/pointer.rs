@@ -1,7 +1,7 @@
 use super::{
-    DragGrowKind, DragGrowState, DrawerSession, InteractionState, PendingDuplicateDragSession,
-    PendingDuplicateTarget, SavedSelection, SelectionDragSession, SelectionMode,
-    ShapeHandleDragSession, ShapeHandleTarget, TextDragSession,
+    DragGrowKind, DragGrowState, DrawerSession, HoveredShapeHandle, InteractionState,
+    PendingDuplicateDragSession, PendingDuplicateTarget, SavedSelection, SelectionDragSession,
+    SelectionMode, ShapeHandleDragSession, ShapeHandleTarget, TextDragSession,
 };
 use crate::render_cache::RenderCache;
 use snapdraw_core::model::{
@@ -11,10 +11,10 @@ use snapdraw_core::scene::{
     apply_hover_plan, apply_hover_plan_with_cycle, box_select, connected_components,
     dist_to_segment, hit_arrow_endpoint_within, hit_rect_corner_within, lasso_select,
     plan_bridge_edge_to_edge, plan_bridge_vertex_to_edge, plan_bridge_vertex_to_vertex,
-    plan_drag_grow_bond_with_options, plan_drag_grow_ring_with_snap, plan_hover_with_cycle_state,
+    plan_drag_grow_bond_stateful, plan_drag_grow_ring_with_snap, plan_hover_with_cycle_state,
     plan_template_drag_grow, plan_template_hover, reconcile_fragment_ownership, ArrowEndpoint,
-    DrawingTool, HoverKind, HoverMode, HoverPlan, RectCorner, RingTemplateGeometry,
-    HIT_ATOM_RADIUS, HIT_BOND_DISTANCE, HIT_HANDLE_DISTANCE,
+    ChainDragSticky, DrawingTool, HoverKind, HoverMode, HoverPlan, RectCorner,
+    RingTemplateGeometry, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE, HIT_HANDLE_DISTANCE,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
@@ -151,6 +151,39 @@ impl DrawerSession {
                 None,
             )
         };
+        if !matches!(self.active_tool.as_str(), "eraser" | "pan") {
+            if !self.shift_held
+                && !self.alt_held
+                && self.hit_selected_shape_handle(wx, wy).is_some()
+            {
+                return HoverPlan::empty();
+            }
+            let atom_selected = atom.is_some_and(|a| self.selected_atom_ids.contains(&a.id));
+            let bond_selected = bond.is_some_and(|b| {
+                self.selected_atom_ids.contains(&b.a) && self.selected_atom_ids.contains(&b.b)
+            });
+            if atom_selected || bond_selected {
+                return HoverPlan {
+                    kind: if atom.is_some() {
+                        HoverKind::Atom
+                    } else {
+                        HoverKind::None
+                    },
+                    mode: HoverMode::None,
+                    target_atom_id: atom.map(|a| a.id),
+                    target_bond_id: bond.map(|b| b.id),
+                    ..HoverPlan::empty()
+                };
+            }
+            if atom.is_none()
+                && bond.is_none()
+                && (self.hit_text(wx, wy).is_some()
+                    || self.hit_arrow_visible(wx, wy).is_some()
+                    || self.hit_rect_border_visible(wx, wy).is_some())
+            {
+                return HoverPlan::empty();
+            }
+        }
         if self.active_tool == "arrow" {
             if atom.is_some() || bond.is_some() {
                 return HoverPlan {
@@ -548,7 +581,7 @@ impl DrawerSession {
     }
 
     fn begin_selection_drag(&mut self, wx: f64, wy: f64) {
-        self.begin_selection_drag_with_cancel(wx, wy, None);
+        self.begin_selection_drag_with_fallback(wx, wy, None, None);
     }
 
     fn begin_selection_drag_with_cancel(
@@ -556,6 +589,16 @@ impl DrawerSession {
         wx: f64,
         wy: f64,
         cancel_selection: Option<SavedSelection>,
+    ) {
+        self.begin_selection_drag_with_fallback(wx, wy, cancel_selection, None);
+    }
+
+    fn begin_selection_drag_with_fallback(
+        &mut self,
+        wx: f64,
+        wy: f64,
+        cancel_selection: Option<SavedSelection>,
+        click_fallback: Option<Point>,
     ) {
         self.hover = HoverPlan::empty();
         let origin_atoms = self
@@ -600,6 +643,7 @@ impl DrawerSession {
             origin_rects,
             moved: false,
             cancel_selection,
+            click_fallback,
         });
     }
 
@@ -768,11 +812,13 @@ impl DrawerSession {
                 self.hovered_text_id = None;
                 self.hovered_arrow_id = None;
                 self.hovered_rect_id = None;
+                self.hovered_shape_handle = None;
                 self.last_pointer_world = None;
             }
             return;
         }
         self.shift_held = shift;
+        self.alt_held = alt;
         self.last_pointer_world = Some(Point::new(wx, wy));
         self.hovered_mol_id = None;
 
@@ -795,29 +841,62 @@ impl DrawerSession {
         }
     }
 
-    fn handle_pointer_move(&mut self, sx: f64, sy: f64, wx: f64, wy: f64, shift: bool) {
-        if self.step_active_interaction(sx, sy, wx, wy, shift) {
-            return;
+    fn hit_selected_shape_handle(&self, wx: f64, wy: f64) -> Option<HoveredShapeHandle> {
+        let tol = HIT_HANDLE_DISTANCE / self.camera.scale.max(0.25);
+        for rect in self.scene.rects.iter().rev() {
+            if self.selected_rect_ids.contains(&rect.id)
+                && !self.hidden_molecules.contains(&rect.id)
+            {
+                if let Some(corner) = hit_rect_corner_within(rect, wx, wy, tol) {
+                    return Some(HoveredShapeHandle::RectCorner(corner));
+                }
+            }
         }
+        for arr in self.scene.arrows.iter().rev() {
+            if self.selected_arrow_ids.contains(&arr.id) && !self.hidden_molecules.contains(&arr.id)
+            {
+                if let Some(endpoint) = hit_arrow_endpoint_within(arr, wx, wy, tol) {
+                    return Some(HoveredShapeHandle::ArrowEndpoint(endpoint));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn refresh_idle_hover_targets(&mut self, wx: f64, wy: f64) {
+        self.hovered_shape_handle = if !self.shift_held
+            && !self.alt_held
+            && !matches!(self.active_tool.as_str(), "eraser" | "pan")
+        {
+            self.hit_selected_shape_handle(wx, wy)
+        } else {
+            None
+        };
         self.hover = self.compute_hover_at(wx, wy);
         let no_mol_target =
             self.hover.target_atom_id.is_none() && self.hover.target_bond_id.is_none();
-        self.hovered_text_id = if no_mol_target {
+        self.hovered_text_id = if no_mol_target && self.hovered_shape_handle.is_none() {
             self.hit_text(wx, wy)
         } else {
             None
         };
-        self.hovered_arrow_id = if no_mol_target && self.hovered_text_id.is_none() {
+        self.hovered_arrow_id = if no_mol_target
+            && self.hovered_shape_handle.is_none()
+            && self.hovered_text_id.is_none()
+        {
             self.hit_arrow_visible(wx, wy)
         } else {
             None
         };
-        self.hovered_rect_id =
-            if no_mol_target && self.hovered_text_id.is_none() && self.hovered_arrow_id.is_none() {
-                self.hit_rect_border_visible(wx, wy)
-            } else {
-                None
-            };
+        self.hovered_rect_id = if no_mol_target
+            && self.hovered_shape_handle.is_none()
+            && self.hovered_text_id.is_none()
+            && self.hovered_arrow_id.is_none()
+        {
+            self.hit_rect_border_visible(wx, wy)
+        } else {
+            None
+        };
         if self.active_tool == "eraser"
             && (self.hovered_text_id.is_some()
                 || self.hovered_arrow_id.is_some()
@@ -825,6 +904,13 @@ impl DrawerSession {
         {
             self.hover.kind = HoverKind::Eraser;
         }
+    }
+
+    fn handle_pointer_move(&mut self, sx: f64, sy: f64, wx: f64, wy: f64, shift: bool) {
+        if self.step_active_interaction(sx, sy, wx, wy, shift) {
+            return;
+        }
+        self.refresh_idle_hover_targets(wx, wy);
     }
 
     fn step_active_interaction(&mut self, sx: f64, sy: f64, wx: f64, wy: f64, shift: bool) -> bool {
@@ -1033,7 +1119,7 @@ impl DrawerSession {
         match std::mem::take(&mut self.interaction) {
             InteractionState::Idle | InteractionState::Rotating(_) => {}
             InteractionState::Panning { .. } => {
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::PendingEmptyCanvasDrag { start } => {
                 if is_up {
@@ -1043,7 +1129,7 @@ impl DrawerSession {
                         self.commit_single_click(start.x, start.y);
                     }
                 }
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::PendingDuplicateDrag(pd) => {
                 if is_up && pd.ctrl_or_meta {
@@ -1074,12 +1160,12 @@ impl DrawerSession {
                         }
                     }
                 }
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::TextDrag(td) => {
                 self.finish_text_drag(td, is_up);
                 if !self.text_editor_open {
-                    self.hover = self.compute_hover_at(wx, wy);
+                    self.refresh_idle_hover_targets(wx, wy);
                 }
             }
             InteractionState::PendingTextCreate { at } => {
@@ -1089,11 +1175,11 @@ impl DrawerSession {
             }
             InteractionState::SelectionDrag(sd) => {
                 self.finish_selection_drag(sd, is_up);
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::ShapeHandleDrag(shd) => {
                 self.finish_shape_handle_drag(shd, is_up);
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::DragGrow(drag) => self.finish_drag_grow(drag, is_up, wx, wy),
             InteractionState::Marquee { rect } => {
@@ -1111,7 +1197,7 @@ impl DrawerSession {
                         shift,
                     );
                 }
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::Lasso { points } => {
                 if is_up {
@@ -1128,7 +1214,7 @@ impl DrawerSession {
                         shift,
                     );
                 }
-                self.hover = self.compute_hover_at(wx, wy);
+                self.refresh_idle_hover_targets(wx, wy);
             }
         }
     }
@@ -1163,6 +1249,10 @@ impl DrawerSession {
                 self.selected_rect_ids = saved.rect_ids.into_iter().collect();
                 self.custom_pivot = None;
                 self.selection_version = self.selection_version.wrapping_add(1);
+            }
+        } else if is_up {
+            if let Some(click_at) = sel_drag.click_fallback {
+                self.commit_single_click(click_at.x, click_at.y);
             }
         }
     }
@@ -1203,7 +1293,7 @@ impl DrawerSession {
                 self.commit_single_click(drag.start_x, drag.start_y);
             }
         }
-        self.hover = self.compute_hover_at(wx, wy);
+        self.refresh_idle_hover_targets(wx, wy);
     }
 
     fn handle_pointer_down(
@@ -1219,6 +1309,7 @@ impl DrawerSession {
             self.hovered_text_id = None;
             self.hovered_arrow_id = None;
             self.hovered_rect_id = None;
+            self.hovered_shape_handle = None;
             if self.space_held {
                 self.space_pan_used = true;
             }
@@ -1234,6 +1325,7 @@ impl DrawerSession {
         self.hovered_text_id = None;
         self.hovered_arrow_id = None;
         self.hovered_rect_id = None;
+        self.hovered_shape_handle = None;
         let (wx, wy) = (world.x, world.y);
         if !shift
             && !ctrl_or_meta
@@ -1286,7 +1378,7 @@ impl DrawerSession {
             return;
         }
         self.commit_single_click(wx, wy);
-        self.hover = self.compute_hover_at(wx, wy);
+        self.refresh_idle_hover_targets(wx, wy);
     }
 
     fn try_start_shape_handle_drag(&mut self, wx: f64, wy: f64) -> bool {
@@ -1340,9 +1432,11 @@ impl DrawerSession {
         alt: bool,
     ) -> bool {
         let is_select_tool = matches!(self.active_tool.as_str(), "select" | "lasso");
+        let is_eraser = self.active_tool == "eraser";
         let has_select_or_mod = is_select_tool || shift || ctrl_or_meta;
-        let allow_alt_dup = alt && self.active_tool != "eraser";
-        if !has_select_or_mod && !allow_alt_dup {
+        let allow_alt_dup = alt && !is_eraser;
+        let allow_unmod_drag = !is_eraser && !shift && !ctrl_or_meta && !alt;
+        if !has_select_or_mod && !allow_alt_dup && !allow_unmod_drag {
             return false;
         }
         if let Some(atom_id) = hit_visible_atom(
@@ -1367,11 +1461,15 @@ impl DrawerSession {
                     });
                 return true;
             }
-            if !has_select_or_mod {
-                return false;
+            if has_select_or_mod {
+                self.handle_select_atom_down(atom_id, wx, wy, shift, ctrl_or_meta);
+                return true;
             }
-            self.handle_select_atom_down(atom_id, wx, wy, shift, ctrl_or_meta);
-            return true;
+            if allow_unmod_drag && self.selected_atom_ids.contains(&atom_id) {
+                self.begin_selection_drag_with_fallback(wx, wy, None, Some(Point::new(wx, wy)));
+                return true;
+            }
+            return false;
         }
         if let Some(text_id) = self.hit_text(wx, wy) {
             if (ctrl_or_meta || allow_alt_dup) && self.selected_text_ids.contains(&text_id) {
@@ -1386,11 +1484,27 @@ impl DrawerSession {
                     });
                 return true;
             }
-            if !has_select_or_mod {
-                return false;
+            if has_select_or_mod {
+                self.handle_select_text_down(text_id, wx, wy, shift, ctrl_or_meta);
+                return true;
             }
-            self.handle_select_text_down(text_id, wx, wy, shift, ctrl_or_meta);
-            return true;
+            if allow_unmod_drag {
+                if self.active_tool == "text" {
+                    if self.selected_text_ids.contains(&text_id) {
+                        self.begin_selection_drag_with_fallback(
+                            wx,
+                            wy,
+                            None,
+                            Some(Point::new(wx, wy)),
+                        );
+                        return true;
+                    }
+                    return false;
+                }
+                self.handle_select_text_down(text_id, wx, wy, false, false);
+                return true;
+            }
+            return false;
         }
         if let Some(arrow_id) = self.hit_arrow_visible(wx, wy) {
             if (ctrl_or_meta || allow_alt_dup) && self.selected_arrow_ids.contains(&arrow_id) {
@@ -1405,11 +1519,15 @@ impl DrawerSession {
                     });
                 return true;
             }
-            if !has_select_or_mod {
-                return false;
+            if has_select_or_mod {
+                self.handle_select_shape_down(arrow_id, true, wx, wy, shift, ctrl_or_meta);
+                return true;
             }
-            self.handle_select_shape_down(arrow_id, true, wx, wy, shift, ctrl_or_meta);
-            return true;
+            if allow_unmod_drag {
+                self.handle_select_shape_down(arrow_id, true, wx, wy, false, false);
+                return true;
+            }
+            return false;
         }
         if let Some(rect_id) = self.hit_rect_border_visible(wx, wy) {
             if (ctrl_or_meta || allow_alt_dup) && self.selected_rect_ids.contains(&rect_id) {
@@ -1424,11 +1542,15 @@ impl DrawerSession {
                     });
                 return true;
             }
-            if !has_select_or_mod {
-                return false;
+            if has_select_or_mod {
+                self.handle_select_shape_down(rect_id, false, wx, wy, shift, ctrl_or_meta);
+                return true;
             }
-            self.handle_select_shape_down(rect_id, false, wx, wy, shift, ctrl_or_meta);
-            return true;
+            if allow_unmod_drag {
+                self.handle_select_shape_down(rect_id, false, wx, wy, false, false);
+                return true;
+            }
+            return false;
         }
         if let Some(bond) = hit_visible_bond(
             &self.scene,
@@ -1456,11 +1578,18 @@ impl DrawerSession {
                     });
                 return true;
             }
-            if !has_select_or_mod {
-                return false;
+            if has_select_or_mod {
+                self.handle_select_bond_down(bond.a, bond.b, wx, wy, shift, ctrl_or_meta);
+                return true;
             }
-            self.handle_select_bond_down(bond.a, bond.b, wx, wy, shift, ctrl_or_meta);
-            return true;
+            if allow_unmod_drag
+                && self.selected_atom_ids.contains(&bond.a)
+                && self.selected_atom_ids.contains(&bond.b)
+            {
+                self.begin_selection_drag_with_fallback(wx, wy, None, Some(Point::new(wx, wy)));
+                return true;
+            }
+            return false;
         }
         if is_select_tool || shift {
             self.hover = HoverPlan::empty();
@@ -1725,6 +1854,8 @@ impl DrawerSession {
             anchor_bond_id: bond_id,
             moved: false,
             preview: None,
+            chain_sticky: ChainDragSticky::default(),
+            last_ring_bucket: None,
         });
         true
     }
@@ -1836,23 +1967,47 @@ fn active_bond_tool_or_single(active_tool: &str) -> DrawingTool {
     }
 }
 
-fn dynamic_ring_spec_from_drag(dist: f64, bond_length_px: f64) -> (u8, bool) {
+fn dynamic_ring_spec_from_drag(
+    dist: f64,
+    bond_length_px: f64,
+    last_bucket: &mut Option<usize>,
+) -> (u8, bool) {
+    const RING_BOUNDS: [f64; 6] = [0.75, 1.18, 1.62, 2.20, 2.85, 3.55];
+    const RING_SPECS: [(u8, bool); 7] = [
+        (3, false),
+        (4, false),
+        (5, false),
+        (6, false),
+        (6, true),
+        (7, false),
+        (8, false),
+    ];
+    const RING_HYST: f64 = 0.10;
+
     let ratio = dist / bond_length_px.max(12.0);
-    if ratio < 0.75 {
-        (3, false)
-    } else if ratio < 1.15 {
-        (4, false)
-    } else if ratio < 1.55 {
-        (5, false)
-    } else if ratio < 2.25 {
-        (6, false)
-    } else if ratio < 2.95 {
-        (6, true)
-    } else if ratio < 3.65 {
-        (7, false)
-    } else {
-        (8, false)
-    }
+    let raw_idx = RING_BOUNDS.partition_point(|&b| ratio >= b);
+    let idx = match *last_bucket {
+        Some(prev) if prev < RING_SPECS.len() => {
+            let lower = if prev == 0 {
+                0.0
+            } else {
+                RING_BOUNDS[prev - 1] - RING_HYST
+            };
+            let upper = if prev >= RING_BOUNDS.len() {
+                f64::INFINITY
+            } else {
+                RING_BOUNDS[prev] + RING_HYST
+            };
+            if ratio >= lower && ratio <= upper {
+                prev
+            } else {
+                raw_idx
+            }
+        }
+        _ => raw_idx,
+    };
+    *last_bucket = Some(idx);
+    RING_SPECS[idx]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1913,7 +2068,11 @@ fn step_drag_grow(
                 plan
             } else {
                 let (eff_sides, eff_aromatic) = if dynamic_sides {
-                    let (s, arom) = dynamic_ring_spec_from_drag(dist, bond_length_px);
+                    let (s, arom) = dynamic_ring_spec_from_drag(
+                        dist,
+                        bond_length_px,
+                        &mut drag.last_ring_bucket,
+                    );
                     drag.kind = DragGrowKind::Ring {
                         sides: s,
                         aromatic: arom,
@@ -1978,7 +2137,7 @@ fn step_drag_grow(
                 None
             });
             bridge_plan.unwrap_or_else(|| {
-                plan_drag_grow_bond_with_options(
+                plan_drag_grow_bond_stateful(
                     scene,
                     &tool,
                     drag.start_x,
@@ -1989,6 +2148,7 @@ fn step_drag_grow(
                     bond_length_px,
                     true,
                     shift,
+                    Some(&mut drag.chain_sticky),
                 )
             })
         }
