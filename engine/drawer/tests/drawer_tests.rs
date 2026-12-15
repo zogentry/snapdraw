@@ -8346,3 +8346,442 @@ fn chem_parity_stretched_fusion_multi_centroid_transforms_and_smarts_brackets() 
         "only narrow-end stereocenter must emit @/@@ in SMILES: {adj_smi}"
     );
 }
+
+#[test]
+fn ux_alignment_guides_edge_auto_zoom_and_text_panel_pruned() {
+    use snapdraw_core::policy::{EditorPolicy, GesturePolicy};
+    use snapdraw_drawer::session::{AlignmentAxis, AlignmentEdge};
+
+    // 1. Pruned orphaned overlay.toggleTextPanel command is absent from manifest and rejected cleanly.
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+    assert!(
+        !sess
+            .drawer_manifest()
+            .commands
+            .iter()
+            .any(|c| c.id == "overlay.toggleTextPanel"),
+        "overlay.toggleTextPanel must be pruned from standalone manifest"
+    );
+    let pruned_res =
+        sess.execute_drawer_command("overlay.toggleTextPanel", &json!({ "open": true }));
+    assert!(
+        !pruned_res.ok,
+        "pruned overlay.toggleTextPanel must return ok=false"
+    );
+
+    // 2. 8px bbox alignment snapping + guides + clear on release/cancel + Shift axis-lock + hidden exclusion.
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 4, "x": 125.0, "y": 125.0 }))
+        .result
+        .unwrap();
+    sess.execute_drawer_command("draw.ring", &json!({ "sides": 4, "x": 325.0, "y": 125.0 }))
+        .result
+        .unwrap();
+    let mol1_ids: Vec<AtomId> = sess.scene.atoms[0..4].iter().map(|a| a.id).collect();
+    let mol2_id = sess.scene.atoms[4].molecule_id.0.clone();
+
+    let bbox_of = |atoms: &[AtomNode]| -> (f64, f64, f64, f64) {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for a in atoms {
+            min_x = min_x.min(a.x);
+            max_x = max_x.max(a.x);
+            min_y = min_y.min(a.y);
+            max_y = max_y.max(a.y);
+        }
+        (min_x, max_x, min_y, max_y)
+    };
+
+    let (m1_min_x, m1_max_x, m1_min_y, m1_max_y) = bbox_of(&sess.scene.atoms[0..4]);
+    let (m2_min_x, m2_max_x, m2_min_y, m2_max_y) = bbox_of(&sess.scene.atoms[4..8]);
+    let m2_cy = 0.5 * (m2_min_y + m2_max_y);
+    let m1_cy = 0.5 * (m1_min_y + m1_max_y);
+    assert!((m1_cy - m2_cy).abs() < 1e-6);
+
+    sess.set_tool("select").unwrap();
+    sess.select_atoms(&mol1_ids);
+    let start = sess.scene.atoms[0].pos();
+    // Drag right edge within 3px of mol2 left edge (m2_min_x) and Y within 4px of mol2 center
+    let dx_near_edge = (m2_min_x - m1_max_x) - 3.0;
+    let dy_near_center = 4.0;
+    sess.handle_pointer(
+        PointerKind::Down,
+        start.x,
+        start.y,
+        start.x,
+        start.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        0,
+        false,
+        false,
+    );
+    let guides = sess.interaction.alignment_guides();
+    assert_eq!(guides.len(), 2, "expected X + Y guides, got {guides:?}");
+    let gx = guides.iter().find(|g| g.axis == AlignmentAxis::X).unwrap();
+    let gy = guides.iter().find(|g| g.axis == AlignmentAxis::Y).unwrap();
+    assert!((gx.value - m2_min_x).abs() < 1e-6);
+    assert_eq!(gx.source_edge, AlignmentEdge::Max);
+    assert_eq!(gx.target_edge, AlignmentEdge::Min);
+    assert_eq!(gx.target_id, mol2_id);
+    assert!((gy.value - m2_cy).abs() < 1e-6);
+    assert_eq!(gy.source_edge, AlignmentEdge::Center);
+    assert_eq!(gy.target_edge, AlignmentEdge::Center);
+
+    let snap_during = sess.snapshot_json((0.0, 0.0));
+    assert_eq!(snap_during["alignmentGuides"].as_array().unwrap().len(), 2);
+
+    let (_, snapped_max_x, snapped_min_y, snapped_max_y) = bbox_of(&sess.scene.atoms[0..4]);
+    assert!(
+        (snapped_max_x - m2_min_x).abs() < 1e-6,
+        "right edge must snap flush to target left edge"
+    );
+    assert!(
+        (0.5 * (snapped_min_y + snapped_max_y) - m2_cy).abs() < 1e-6,
+        "center Y must snap to target center Y"
+    );
+
+    // Moving outside 8px threshold unsnaps cleanly and clears guides mid-drag
+    sess.handle_pointer(
+        PointerKind::Move,
+        start.x + dx_near_edge - 25.0,
+        start.y + 80.0,
+        start.x + dx_near_edge - 25.0,
+        start.y + 80.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.interaction.alignment_guides().is_empty());
+    let (_, unsnap_max_x, unsnap_min_y, unsnap_max_y) = bbox_of(&sess.scene.atoms[0..4]);
+    assert!((unsnap_max_x - (m1_max_x + dx_near_edge - 25.0)).abs() < 1e-6);
+    assert!((0.5 * (unsnap_min_y + unsnap_max_y) - (m1_cy + 80.0)).abs() < 1e-6);
+
+    // Cancel rolls back position and leaves zero alignment guides
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        start.x + dx_near_edge - 25.0,
+        start.y + 80.0,
+        start.x + dx_near_edge - 25.0,
+        start.y + 80.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.interaction.alignment_guides().is_empty());
+    assert!((sess.scene.atoms[0].x - start.x).abs() < 1e-6);
+    assert!((sess.scene.atoms[0].y - start.y).abs() < 1e-6);
+
+    // Drag back within 8px and release -> commits snapped position in 1 undoable edit & clears guides
+    sess.handle_pointer(
+        PointerKind::Down,
+        start.x,
+        start.y,
+        start.x,
+        start.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.alignment_guides().len(), 2);
+    sess.handle_pointer(
+        PointerKind::Up,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.interaction.alignment_guides().is_empty());
+    assert!((bbox_of(&sess.scene.atoms[0..4]).1 - m2_min_x).abs() < 1e-6);
+    assert!(sess.undo());
+    assert!((bbox_of(&sess.scene.atoms[0..4]).0 - m1_min_x).abs() < 1e-6);
+
+    // Shift axis-lock: small perpendicular Y offset within 8px must NOT break Shift horizontal lock
+    sess.select_atoms(&mol1_ids);
+    sess.handle_pointer(
+        PointerKind::Down,
+        start.x,
+        start.y,
+        start.x,
+        start.y,
+        0,
+        true,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        start.x + dx_near_edge,
+        start.y + 3.0,
+        start.x + dx_near_edge,
+        start.y + 3.0,
+        0,
+        true,
+        false,
+    );
+    assert!(
+        (sess.scene.atoms[0].y - start.y).abs() < 1e-6,
+        "Shift horizontal drag must remain locked in Y even when target is within 8px"
+    );
+    assert!(
+        sess.interaction
+            .alignment_guides()
+            .iter()
+            .all(|g| g.axis == AlignmentAxis::X),
+        "Shift horizontal drag must only emit X guide"
+    );
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        start.x + dx_near_edge,
+        start.y + 3.0,
+        start.x + dx_near_edge,
+        start.y + 3.0,
+        0,
+        true,
+        false,
+    );
+
+    // Hidden sibling is ignored by alignment snapping
+    sess.set_item_visible(&mol2_id, false);
+    sess.select_atoms(&mol1_ids);
+    sess.handle_pointer(
+        PointerKind::Down,
+        start.x,
+        start.y,
+        start.x,
+        start.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.interaction.alignment_guides().is_empty());
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        start.x + dx_near_edge,
+        start.y + dy_near_center,
+        0,
+        false,
+        false,
+    );
+    sess.set_item_visible(&mol2_id, true);
+
+    // 3. TextDrag snaps to sibling molecule center and clears on release
+    let tid = sess
+        .commit_new_text(100.0, 260.0, "DMSO", None, None, None)
+        .unwrap();
+    sess.set_tool("text").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        104.0,
+        264.0,
+        104.0,
+        264.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "text-drag");
+    let t_dx = (m2_max_x - 100.0) + 3.0;
+    sess.handle_pointer(
+        PointerKind::Move,
+        104.0 + t_dx,
+        264.0,
+        104.0 + t_dx,
+        264.0,
+        0,
+        false,
+        false,
+    );
+    assert!(
+        sess.interaction
+            .alignment_guides()
+            .iter()
+            .any(|g| g.axis == AlignmentAxis::X && (g.value - m2_max_x).abs() < 1e-6),
+        "TextDrag must align left edge to sibling molecule right edge"
+    );
+    let dragged_txt = sess.scene.texts.iter().find(|t| t.id == tid).unwrap();
+    assert!((dragged_txt.x - m2_max_x).abs() < 1e-6);
+    sess.handle_pointer(
+        PointerKind::Up,
+        104.0 + t_dx,
+        264.0,
+        104.0 + t_dx,
+        264.0,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.interaction.alignment_guides().is_empty());
+
+    // 4. Bounded drag-edge auto-zoom-out clamps cleanly at policy.gesture.zoom_min
+    sess.set_tool("select").unwrap();
+    sess.select_atoms(&mol1_ids);
+    let s0 = sess.scene.atoms[0].pos();
+    sess.handle_pointer(PointerKind::Down, s0.x, s0.y, s0.x, s0.y, 0, false, false);
+    // Inside interior (sx=200) -> no zoom out
+    sess.handle_pointer(
+        PointerKind::Move,
+        200.0,
+        200.0,
+        s0.x + 20.0,
+        s0.y,
+        0,
+        false,
+        false,
+    );
+    assert!((sess.camera.scale - 1.0).abs() < 1e-9);
+    // Near left edge (sx=10 < 50) -> bounded zoom out
+    sess.handle_pointer(
+        PointerKind::Move,
+        10.0,
+        200.0,
+        s0.x - 10.0,
+        s0.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.camera.scale < 1.0 && sess.camera.scale >= 0.97);
+    // Repeated negative overshoot under pointer capture clamps at zoom_min (0.25)
+    for _ in 0..200 {
+        sess.handle_pointer(
+            PointerKind::Move,
+            -40.0,
+            200.0,
+            s0.x - 15.0,
+            s0.y,
+            0,
+            false,
+            false,
+        );
+    }
+    assert!((sess.camera.scale - sess.policy.gesture.zoom_min).abs() < 1e-6);
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        -40.0,
+        200.0,
+        s0.x,
+        s0.y,
+        0,
+        false,
+        false,
+    );
+
+    // 5. EditorPolicy DI overrides alignment_snap_px = 0.0 and custom zoom_min = 0.6
+    let custom_sess_opts = DrawerOptions {
+        policy: EditorPolicy {
+            gesture: GesturePolicy {
+                alignment_snap_px: 0.0,
+                drag_edge_auto_zoom_margin_px: 20.0,
+                zoom_min: 0.6,
+                ..GesturePolicy::default()
+            },
+            ..EditorPolicy::default()
+        },
+        ..DrawerOptions::default()
+    };
+    let mut custom_sess = DrawerSession::new(custom_sess_opts);
+    custom_sess
+        .execute_drawer_command("draw.ring", &json!({ "sides": 4, "x": 125.0, "y": 125.0 }))
+        .result
+        .unwrap();
+    custom_sess
+        .execute_drawer_command("draw.ring", &json!({ "sides": 4, "x": 325.0, "y": 125.0 }))
+        .result
+        .unwrap();
+    let cm1: Vec<AtomId> = custom_sess.scene.atoms[0..4].iter().map(|a| a.id).collect();
+    custom_sess.set_tool("select").unwrap();
+    custom_sess.select_atoms(&cm1);
+    let cs0 = custom_sess.scene.atoms[0].pos();
+    custom_sess.handle_pointer(
+        PointerKind::Down,
+        cs0.x,
+        cs0.y,
+        cs0.x,
+        cs0.y,
+        0,
+        false,
+        false,
+    );
+    // alignment_snap_px = 0.0 disables snapping even at 2px offset
+    custom_sess.handle_pointer(
+        PointerKind::Move,
+        cs0.x + 12.0,
+        cs0.y + 2.0,
+        cs0.x + 12.0,
+        cs0.y + 2.0,
+        0,
+        false,
+        false,
+    );
+    assert!(custom_sess.interaction.alignment_guides().is_empty());
+    // sx = 30 is outside 20px margin -> scale remains 1.0
+    custom_sess.handle_pointer(
+        PointerKind::Move,
+        30.0,
+        200.0,
+        cs0.x + 12.0,
+        cs0.y + 2.0,
+        0,
+        false,
+        false,
+    );
+    assert!((custom_sess.camera.scale - 1.0).abs() < 1e-9);
+    // sx = 0 repeatedly clamps at custom zoom_min = 0.6
+    for _ in 0..100 {
+        custom_sess.handle_pointer(
+            PointerKind::Move,
+            0.0,
+            200.0,
+            cs0.x + 12.0,
+            cs0.y + 2.0,
+            0,
+            false,
+            false,
+        );
+    }
+    assert!((custom_sess.camera.scale - 0.6).abs() < 1e-6);
+    custom_sess.handle_pointer(
+        PointerKind::Cancel,
+        0.0,
+        200.0,
+        cs0.x,
+        cs0.y,
+        0,
+        false,
+        false,
+    );
+}

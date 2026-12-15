@@ -29,7 +29,6 @@ impl DrawerSession {
                 || alt
                 || self.help_open
                 || self.settings_open
-                || self.text_panel_open
                 || self.tour.active
                 || self.text_editor_open
                 || self.overlay_registry.is_open(OverlayId::ElementPicker)
@@ -332,7 +331,6 @@ impl DrawerSession {
     fn handle_escape_key(&mut self) -> bool {
         if self.help_open
             || self.settings_open
-            || self.text_panel_open
             || self.tour.active
             || self.overlay_registry.is_open(OverlayId::ContextMenu)
             || self.overlay_registry.is_open(OverlayId::ElementPicker)
@@ -340,7 +338,6 @@ impl DrawerSession {
         {
             self.help_open = false;
             self.settings_open = false;
-            self.text_panel_open = false;
             if self.tour.active {
                 self.tour.close(false);
             }
@@ -446,7 +443,6 @@ impl DrawerSession {
                 && self.interaction.is_idle()
                 && !self.help_open
                 && !self.settings_open
-                && !self.text_panel_open
                 && !self.tour.active
                 && !self.text_editor_open
                 && !self.overlay_registry.is_open(OverlayId::ElementPicker)

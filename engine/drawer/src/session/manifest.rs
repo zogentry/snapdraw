@@ -607,17 +607,6 @@ fn view_settings_tour_commands() -> Vec<CommandDescriptor> {
             )])),
         ),
         cmd(
-            "overlay.toggleTextPanel",
-            "Toggle Styled Text Panel",
-            "Open or close the floating styled text annotation panel.",
-            CommandCategory::Overlay,
-            None,
-            Some(BTreeMap::from([(
-                "open".to_owned(),
-                param(ParamType::Boolean, "Explicit open state", false, None),
-            )])),
-        ),
-        cmd(
             "atom.cycleCounterion",
             "Cycle Atom Counterion",
             "Cycle paired counterion (Cl-, Br-, I-, Li+, Na+, K+) and balance parent charge in one undoable edit.",
@@ -976,6 +965,10 @@ impl DrawerSession {
             obj.insert("selectedArrowIds".to_owned(), json!(sel_arrows));
             obj.insert("selectedRectIds".to_owned(), json!(sel_rects));
             obj.insert("hover".to_owned(), json!(self.hover_summary()));
+            obj.insert(
+                "alignmentGuides".to_owned(),
+                json!(self.interaction.alignment_guides()),
+            );
         }
         root
     }

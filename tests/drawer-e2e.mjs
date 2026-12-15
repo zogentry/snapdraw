@@ -3786,11 +3786,154 @@ try {
   assert.equal(smAliph.result.matchCount, 1);
   assert.equal(smAliph.result.atomIds.length, 6);
 
+  // 25. PR #30: 8px bbox alignment snapping & guides, bounded drag-edge auto-zoom-out, bottom-left LCMS protecting-group readout & pruned text panel
+  assert.equal(await page.locator('[data-testid="drawer-text-panel"]').count(), 0, 'orphaned drawer-text-panel must be pruned');
+  const prunedTextPanelCmd = await page.evaluate(() => window.snapdraw.execute('overlay.toggleTextPanel', { open: true }));
+  assert.equal(prunedTextPanelCmd.ok, false, 'pruned overlay.toggleTextPanel command must fail cleanly');
+
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('tool.select', { tool: 'select' });
+    window.snapdraw.execute('draw.ring', { sides: 4, x: 200, y: 240 });
+    window.snapdraw.execute('draw.ring', { sides: 4, x: 400, y: 240 });
+    const s = window.snapdraw.snapshot();
+    const m1 = s.molecules[0].atomIds;
+    window.snapdraw.execute('selection.set', { atomIds: m1 });
+  });
+  await page.waitForTimeout(60);
+
+  const alignSetup = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const m1Atoms = s.atoms.filter(a => s.molecules[0].atomIds.includes(a.id));
+    const m2Atoms = s.atoms.filter(a => s.molecules[1].atomIds.includes(a.id));
+    const m1MaxX = Math.max(...m1Atoms.map(a => a.screenX));
+    const m2MinX = Math.min(...m2Atoms.map(a => a.screenX));
+    const m2MinY = Math.min(...m2Atoms.map(a => a.screenY));
+    const m2MaxY = Math.max(...m2Atoms.map(a => a.screenY));
+    const grab = m1Atoms[0];
+    return {
+      grabX: grab.screenX,
+      grabY: grab.screenY,
+      dxToSnap: (m2MinX - m1MaxX) - 3,
+      dyToSnap: 4,
+      targetEdgeScreenX: m2MinX,
+      targetCyScreenY: 0.5 * (m2MinY + m2MaxY),
+    };
+  });
+
+  await page.mouse.move(alignSetup.grabX, alignSetup.grabY);
+  await page.mouse.down();
+  await page.mouse.move(
+    alignSetup.grabX + alignSetup.dxToSnap,
+    alignSetup.grabY + alignSetup.dyToSnap,
+    { steps: 5 },
+  );
+  await page.waitForTimeout(50);
+
+  const alignActive = await page.evaluate(info => {
+    const snap = window.snapdraw.snapshot();
+    const canvas = document.querySelector('canvas[data-rust-viewport="true"]');
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const cb = canvas.getBoundingClientRect();
+    // Sample vertical guide line above target molecule in open background
+    const px = Math.round((info.targetEdgeScreenX - cb.left) * dpr);
+    const py = Math.round((info.targetCyScreenY - cb.top - 90) * dpr);
+    let guideBlueCount = 0;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -6; dy <= 6; dy++) {
+        const d = ctx.getImageData(Math.max(0, px + dx), Math.max(0, py + dy), 1, 1).data;
+        if (d[2] > d[0] + 40 && d[3] > 20) guideBlueCount++;
+      }
+    }
+    const m1Atoms = snap.atoms.filter(a => snap.molecules[0].atomIds.includes(a.id));
+    const snappedMaxX = Math.max(...m1Atoms.map(a => a.screenX));
+    return {
+      guides: snap.alignmentGuides,
+      snappedMaxX,
+      guideBlueCount,
+    };
+  }, alignSetup);
+
+  assert.ok(alignActive.guides.length >= 2, `expected active X+Y guides during snap drag, got ${JSON.stringify(alignActive.guides)}`);
+  assert.ok(Math.abs(alignActive.snappedMaxX - alignSetup.targetEdgeScreenX) < 1.5, 'dragged molecule must snap within 8px to sibling edge');
+  assert.ok(alignActive.guideBlueCount > 0, `Canvas2D must render alignment guide pixels along x=${alignSetup.targetEdgeScreenX}`);
+
+  // Esc cancels drag, restores positions, and clears alignment guides
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(40);
+  const afterEscAlign = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterEscAlign.alignmentGuides.length, 0, 'Escape must clear alignmentGuides');
+
+  // Bounded drag-edge auto-zoom-out near left viewport edge
+  const edgeStart = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    window.snapdraw.execute('selection.set', { atomIds: s.molecules[0].atomIds });
+    const a0 = s.atoms[0];
+    return { x: a0.screenX, y: a0.screenY };
+  });
+  await page.mouse.move(edgeStart.x, edgeStart.y);
+  await page.mouse.down();
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.move(canvasBox.x + 24 - i * 3, edgeStart.y, { steps: 2 });
+  }
+  await page.waitForTimeout(50);
+  const afterEdgeZoom = await page.evaluate(() => ({
+    scale: window.snapdraw.snapshot().viewport.scale,
+    zoomText: document.querySelector('[data-testid="zoom-readout"]')?.textContent || '',
+  }));
+  await page.mouse.up();
+  assert.ok(afterEdgeZoom.scale < 1.0 && afterEdgeZoom.scale >= 0.25, `edge drag must zoom out cleanly within bounds, got ${afterEdgeZoom.scale}`);
+  assert.notEqual(afterEdgeZoom.zoomText, '100%', 'zoom readout must reflect bounded auto-zoom-out');
+
+  // Bottom-left LCMS protecting-group deprotection readout (N-Boc-glycine) across themes
+  await page.evaluate(() => {
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('io.importSmiles', { smiles: 'CC(C)(C)OC(=O)NCC(=O)O', replace: true });
+    window.snapdraw.execute('selection.set', { all: true });
+  });
+  const lcmsOverlay = page.getByTestId('lcms-mass-overlay');
+  await lcmsOverlay.waitFor({ state: 'visible', timeout: 5000 });
+  const lcmsInfo = await lcmsOverlay.evaluate(el => {
+    const chips = [...el.querySelectorAll('[data-testid="lcms-pg-chip"]')].map(c => c.textContent.trim());
+    const masses = [...el.querySelectorAll('[data-testid="lcms-mass-value"]')].map(m => Number(m.textContent.trim()));
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return { chips, masses, box: { x: r.x, y: r.y, w: r.width, h: r.height }, bg: cs.backgroundColor };
+  });
+  assert.deepEqual(lcmsInfo.chips, ['-Boc', '-tBu'], 'N-Boc-glycine must show -Boc and -tBu chips sorted ascending by fragment mass');
+  assert.equal(lcmsInfo.masses.length, 3);
+  assert.ok(lcmsInfo.masses[0] < lcmsInfo.masses[1] && lcmsInfo.masses[1] < lcmsInfo.masses[2], 'LCMS rows must be sorted ascending');
+  assert.ok(lcmsInfo.box.x < canvasBox.x + 260 && lcmsInfo.box.y + lcmsInfo.box.h > canvasBox.y + canvasBox.height - 200, 'LCMS readout must sit at bottom-left of stage');
+  assert.notEqual(lcmsInfo.bg, 'rgba(0, 0, 0, 0)', 'LCMS overlay must use visible semantic theme surface');
+
+  // Theme parity across dark, mocha, nord, and back to light
+  for (const tid of ['dark', 'mocha', 'nord', 'light']) {
+    const tRes = await page.evaluate(id => window.snapdraw.execute('theme.set', { id }), tid);
+    assert.equal(tRes.ok, true, `theme.set ${tid} must succeed`);
+    const themeCheck = await lcmsOverlay.evaluate(el => {
+      const chip = el.querySelector('[data-testid="lcms-pg-chip"]');
+      return {
+        bg: getComputedStyle(el).backgroundColor,
+        chipBg: chip ? getComputedStyle(chip).backgroundColor : '',
+        chipColor: chip ? getComputedStyle(chip).color : '',
+      };
+    });
+    assert.notEqual(themeCheck.bg, 'rgba(0, 0, 0, 0)');
+    assert.notEqual(themeCheck.chipBg, 'rgba(0, 0, 0, 0)');
+    assert.notEqual(themeCheck.chipColor, themeCheck.chipBg);
+  }
+
+  // Clearing selection hides bottom-left LCMS readout
+  await page.evaluate(() => window.snapdraw.execute('selection.set', { clear: true }));
+  await lcmsOverlay.waitFor({ state: 'hidden', timeout: 5000 });
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, chem-stereo-smarts-transforms parity, themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, chem-stereo-smarts-transforms parity, alignment-guides/edge-zoom/lcms/themes, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

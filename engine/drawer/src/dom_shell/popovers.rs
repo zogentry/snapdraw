@@ -951,7 +951,6 @@ impl DomShell {
         let _ = self.help_backdrop.style().set_property("display", "none");
         let _ = self.help_modal.style().set_property("display", "none");
         let _ = self.settings_panel.style().set_property("display", "none");
-        let _ = self.text_panel.style().set_property("display", "none");
         if let Ok(mut ov) = self.nav_overflow.try_borrow_mut() {
             ov.close_menu();
         }

@@ -13,13 +13,13 @@ mod smarts;
 mod types;
 
 pub use types::{
-    BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
-    DrawerOptions, HoverSummary, HoveredShapeHandle, InteractionState, OverlayRequest,
-    PendingDuplicateDragSession, PendingDuplicateTarget, PendingShiftDragSession,
-    PendingShiftTarget, PointerKind, RotateSession, SavedSelection, SelectionDragSession,
-    SelectionMode, ShapeFieldValue, ShapeHandleDragSession, ShapeHandleTarget, ShapeStylePatch,
-    ShapeTuningState, StoichiometricFragmentSummary, TextDragSession, TextStylePatch,
-    TextTuningState,
+    AlignmentAxis, AlignmentEdge, AlignmentGuide, BondStyleName, CameraState, CyclePreviewSummary,
+    DragGrowKind, DragGrowState, DrawerError, DrawerOptions, HoverSummary, HoveredShapeHandle,
+    InteractionState, OverlayRequest, PendingDuplicateDragSession, PendingDuplicateTarget,
+    PendingShiftDragSession, PendingShiftTarget, PointerKind, RotateSession, SavedSelection,
+    SelectionDragSession, SelectionMode, ShapeFieldValue, ShapeHandleDragSession,
+    ShapeHandleTarget, ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary,
+    TextDragSession, TextStylePatch, TextTuningState,
 };
 
 use crate::export::{
@@ -107,7 +107,6 @@ pub struct DrawerSession {
     pub style_revision: u64,
     pub policy: EditorPolicy,
     pub settings_open: bool,
-    pub text_panel_open: bool,
     pub help_query: String,
     pub tour: TourState,
     next_aux_seq: u64,
@@ -203,7 +202,6 @@ impl DrawerSession {
             style_revision: 1,
             policy: options.policy,
             settings_open: false,
-            text_panel_open: false,
             help_query: String::new(),
             tour: TourState::default(),
             next_aux_seq: 1,
@@ -1307,7 +1305,6 @@ impl DrawerSession {
         self.help_open = open;
         if open {
             self.settings_open = false;
-            self.text_panel_open = false;
         }
     }
 
@@ -1315,15 +1312,6 @@ impl DrawerSession {
         self.settings_open = open;
         if open {
             self.help_open = false;
-            self.text_panel_open = false;
-        }
-    }
-
-    pub fn set_text_panel_open(&mut self, open: bool) {
-        self.text_panel_open = open;
-        if open {
-            self.help_open = false;
-            self.settings_open = false;
         }
     }
 
@@ -1511,7 +1499,6 @@ impl DrawerSession {
             .set_open(OverlayId::RingTemplatePicker, false);
         self.help_open = false;
         self.settings_open = false;
-        self.text_panel_open = false;
         self.text_editor_open = false;
         self.active_editing_text_id = None;
         self.pending_overlay = OverlayRequest::CloseAll;

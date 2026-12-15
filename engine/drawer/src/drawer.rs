@@ -870,16 +870,6 @@ impl SnapChemDrawer {
     }
 
     #[must_use]
-    pub fn text_panel_open(&self) -> bool {
-        self.inner.session.borrow().text_panel_open
-    }
-
-    pub fn set_text_panel_open(&self, open: bool) {
-        self.inner.session.borrow_mut().set_text_panel_open(open);
-        self.flush_sync_and_notify(false);
-    }
-
-    #[must_use]
     pub fn tour_json(&self) -> Value {
         self.inner.session.borrow().tour.to_json()
     }
@@ -1264,8 +1254,6 @@ impl SnapChemDrawer {
         let d_sh_sty = self.clone();
         let d_txt_sty = self.clone();
         let d_sub_src = self.clone();
-        let d_txt_tgl = self.clone();
-        let d_ins_txt = self.clone();
         let d_hsrc = self.clone();
         let d_tour = self.clone();
 
@@ -1375,7 +1363,6 @@ impl SnapChemDrawer {
                         let sess = d_kd.inner.session.borrow();
                         sess.help_open
                             || sess.settings_open
-                            || sess.text_panel_open
                             || sess.tour.active
                             || sess.overlay_registry.is_open(OverlayId::ContextMenu)
                             || sess.overlay_registry.is_open(OverlayId::ElementPicker)
@@ -1966,13 +1953,6 @@ impl SnapChemDrawer {
                             "matches": [],
                         })
                     })
-            }),
-            on_toggle_text_panel: Rc::new(move |open_opt| {
-                let next = open_opt.unwrap_or_else(|| !d_txt_tgl.text_panel_open());
-                d_txt_tgl.set_text_panel_open(next);
-            }),
-            on_insert_styled_text: Rc::new(move |content| {
-                let _ = d_ins_txt.insert_styled_text(None, None, &content);
             }),
             on_help_search: Rc::new(move |query| {
                 d_hsrc.inner.session.borrow_mut().set_help_query(&query);

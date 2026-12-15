@@ -277,6 +277,9 @@ pub struct GesturePolicy {
     pub selection_drag_threshold_px: f64,
     pub handle_drag_threshold_px: f64,
     pub lasso_point_spacing_px: f64,
+    pub alignment_snap_px: f64,
+    pub drag_edge_auto_zoom_margin_px: f64,
+    pub drag_edge_auto_zoom_rate: f64,
     pub min_shape_size_px: f64,
     pub max_shape_size_px: f64,
     pub nudge_step_px: f64,
@@ -298,6 +301,9 @@ impl Default for GesturePolicy {
             selection_drag_threshold_px: 4.0,
             handle_drag_threshold_px: 2.0,
             lasso_point_spacing_px: 3.0,
+            alignment_snap_px: 8.0,
+            drag_edge_auto_zoom_margin_px: 50.0,
+            drag_edge_auto_zoom_rate: 0.97,
             min_shape_size_px: 16.0,
             max_shape_size_px: 4000.0,
             nudge_step_px: 10.0,
@@ -315,6 +321,48 @@ impl Default for GesturePolicy {
 }
 
 impl GesturePolicy {
+    /// Compute the bounded next zoom scale when dragging near a viewport edge,
+    /// clamped strictly to `[zoom_min, zoom_max]` so zoom never runs away.
+    #[must_use]
+    pub fn drag_edge_auto_zoom_next_scale(
+        &self,
+        sx: f64,
+        sy: f64,
+        width: f64,
+        height: f64,
+        current_scale: f64,
+    ) -> Option<f64> {
+        let margin = self.drag_edge_auto_zoom_margin_px;
+        let rate = self.drag_edge_auto_zoom_rate;
+        if !sx.is_finite()
+            || !sy.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || !current_scale.is_finite()
+            || !margin.is_finite()
+            || !rate.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || margin <= 0.0
+            || rate <= 0.0
+            || rate >= 1.0
+            || current_scale <= self.zoom_min
+        {
+            return None;
+        }
+        let min_dist = sx.min(width - sx).min(sy).min(height - sy);
+        if min_dist >= margin {
+            return None;
+        }
+        let proximity = (1.0 - min_dist / margin).clamp(0.0, 1.0);
+        if proximity <= 0.0 {
+            return None;
+        }
+        let multiplier = (1.0 - (1.0 - rate) * proximity).clamp(rate, 1.0);
+        let next = (current_scale * multiplier).clamp(self.zoom_min, self.zoom_max);
+        (next < current_scale - 1e-9).then_some(next)
+    }
+
     /// Deterministic 64-bit content fingerprint of all gesture policy fields.
     #[must_use]
     pub fn content_fingerprint(&self) -> u64 {
@@ -324,6 +372,9 @@ impl GesturePolicy {
         h.feed_f64(self.selection_drag_threshold_px);
         h.feed_f64(self.handle_drag_threshold_px);
         h.feed_f64(self.lasso_point_spacing_px);
+        h.feed_f64(self.alignment_snap_px);
+        h.feed_f64(self.drag_edge_auto_zoom_margin_px);
+        h.feed_f64(self.drag_edge_auto_zoom_rate);
         h.feed_f64(self.min_shape_size_px);
         h.feed_f64(self.max_shape_size_px);
         h.feed_f64(self.nudge_step_px);

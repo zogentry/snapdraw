@@ -356,6 +356,34 @@ pub struct PendingShiftDragSession {
     pub was_selected: bool,
 }
 
+/// Axis along which a drag alignment guide aligns objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AlignmentAxis {
+    X,
+    Y,
+}
+
+/// Bounding-box edge or center involved in a drag alignment guide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AlignmentEdge {
+    Min,
+    Center,
+    Max,
+}
+
+/// Active bounding-box alignment guide emitted during drag-move.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignmentGuide {
+    pub axis: AlignmentAxis,
+    pub value: f64,
+    pub source_edge: AlignmentEdge,
+    pub target_edge: AlignmentEdge,
+    pub target_id: String,
+}
+
 /// Active selected-items translation drag committed atomically on release.
 #[derive(Debug, Clone)]
 pub struct SelectionDragSession {
@@ -366,6 +394,7 @@ pub struct SelectionDragSession {
     pub origin_arrows: HashMap<String, (Point, Point)>,
     pub origin_rects: HashMap<String, Point>,
     pub moved: bool,
+    pub alignment_guides: Vec<AlignmentGuide>,
     pub cancel_selection: Option<SavedSelection>,
     /// World press position when starting drag on an already-selected target from a drawing tool,
     /// allowing static clicks (< 4 px) to clear selection and perform the tool's single-click edit.
@@ -380,6 +409,7 @@ pub struct TextDragSession {
     pub start_y: f64,
     pub origin: Point,
     pub moved: bool,
+    pub alignment_guides: Vec<AlignmentGuide>,
 }
 
 /// Active rotation-dial session committed atomically on completion.
@@ -589,6 +619,15 @@ impl InteractionState {
         match self {
             Self::ShapeHandleDrag(shd) => Some(shd),
             _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn alignment_guides(&self) -> &[AlignmentGuide] {
+        match self {
+            Self::SelectionDrag(sd) if sd.moved => sd.alignment_guides.as_slice(),
+            Self::TextDrag(td) if td.moved => td.alignment_guides.as_slice(),
+            _ => &[],
         }
     }
 

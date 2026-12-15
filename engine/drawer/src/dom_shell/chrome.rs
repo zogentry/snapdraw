@@ -1203,7 +1203,6 @@ pub(super) fn wire_window_keyboard(
     nav: &NavbarDom,
     settings_panel: &HtmlElement,
     help_modal: &HtmlElement,
-    text_panel: &HtmlElement,
     actions: &DomActions,
     listeners: &mut Vec<Listener>,
 ) -> Result<(), JsValue> {
@@ -1216,13 +1215,11 @@ pub(super) fn wire_window_keyboard(
         let on_set = Rc::clone(&actions.on_toggle_settings);
         let hmodal = help_modal.clone();
         let on_help = Rc::clone(&actions.on_toggle_help);
-        let tpanel = text_panel.clone();
-        let on_text = Rc::clone(&actions.on_toggle_text_panel);
         move |e: Event| {
             if let Some(ke) = e.dyn_ref::<KeyboardEvent>() {
                 if ke.key() == "Escape"
                     && dismiss_escape_popover(
-                        &cmenu, &cbtn, &dlg, &spanel, &on_set, &hmodal, &on_help, &tpanel, &on_text,
+                        &cmenu, &cbtn, &dlg, &spanel, &on_set, &hmodal, &on_help,
                     )
                 {
                     ke.prevent_default();
@@ -1254,8 +1251,6 @@ fn dismiss_escape_popover(
     on_set: &Rc<dyn Fn(Option<bool>)>,
     hmodal: &HtmlElement,
     on_help: &Rc<dyn Fn(Option<bool>)>,
-    tpanel: &HtmlElement,
-    on_text: &Rc<dyn Fn(Option<bool>)>,
 ) -> bool {
     if is_el_displayed(cmenu) {
         let _ = cmenu.style().set_property("display", "none");
@@ -1272,10 +1267,6 @@ fn dismiss_escape_popover(
     }
     if is_el_displayed(hmodal) {
         on_help(Some(false));
-        return true;
-    }
-    if is_el_displayed(tpanel) {
-        on_text(Some(false));
         return true;
     }
     false

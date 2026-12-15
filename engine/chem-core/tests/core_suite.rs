@@ -4357,6 +4357,55 @@ fn policy_bundle_fingerprints_and_di_overrides() {
     assert!(is_h_first_standalone_element("S"));
     assert!(!is_h_first_standalone_element("C"));
     assert!(!is_h_first_standalone_element("N"));
+
+    // GesturePolicy alignment_snap_px & drag-edge auto-zoom fingerprints + bounded edge math
+    let mut p_align = base.clone();
+    p_align.gesture.alignment_snap_px = 12.0;
+    assert_ne!(base.content_fingerprint(), p_align.content_fingerprint());
+
+    let mut p_margin = base.clone();
+    p_margin.gesture.drag_edge_auto_zoom_margin_px = 64.0;
+    assert_ne!(base.content_fingerprint(), p_margin.content_fingerprint());
+
+    let mut p_rate = base.clone();
+    p_rate.gesture.drag_edge_auto_zoom_rate = 0.94;
+    assert_ne!(base.content_fingerprint(), p_rate.content_fingerprint());
+
+    let gp = GesturePolicy::default();
+    assert_eq!(
+        gp.drag_edge_auto_zoom_next_scale(50.0, 260.0, 800.0, 520.0, 1.0),
+        None
+    );
+    assert_eq!(
+        gp.drag_edge_auto_zoom_next_scale(60.0, 260.0, 800.0, 520.0, 1.0),
+        None
+    );
+    let edge_next = gp
+        .drag_edge_auto_zoom_next_scale(10.0, 260.0, 800.0, 520.0, 1.0)
+        .expect("inside 50px edge margin must zoom out");
+    assert!((edge_next - 0.976).abs() < 1e-9);
+    // Negative overshoot under pointer capture stays bounded at drag_edge_auto_zoom_rate (0.97)
+    let overshoot_next = gp
+        .drag_edge_auto_zoom_next_scale(-30.0, 260.0, 800.0, 520.0, 1.0)
+        .expect("negative overshoot must stay bounded");
+    assert!((overshoot_next - 0.97).abs() < 1e-9);
+    // Clamped strictly to zoom_min
+    let clamp_next = gp
+        .drag_edge_auto_zoom_next_scale(0.0, 260.0, 800.0, 520.0, 0.252)
+        .expect("just above zoom_min clamps cleanly");
+    assert!((clamp_next - gp.zoom_min).abs() < 1e-9);
+    assert_eq!(
+        gp.drag_edge_auto_zoom_next_scale(0.0, 260.0, 800.0, 520.0, gp.zoom_min),
+        None
+    );
+    let disabled_edge = GesturePolicy {
+        drag_edge_auto_zoom_margin_px: 0.0,
+        ..GesturePolicy::default()
+    };
+    assert_eq!(
+        disabled_edge.drag_edge_auto_zoom_next_scale(0.0, 0.0, 800.0, 520.0, 1.0),
+        None
+    );
 }
 
 #[test]

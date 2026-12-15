@@ -1,12 +1,14 @@
 use super::{
-    DragGrowKind, DragGrowState, DrawerSession, HoveredShapeHandle, InteractionState,
-    PendingDuplicateDragSession, PendingDuplicateTarget, PendingShiftDragSession,
-    PendingShiftTarget, SavedSelection, SelectionDragSession, SelectionMode,
-    ShapeHandleDragSession, ShapeHandleTarget, TextDragSession,
+    AlignmentAxis, AlignmentEdge, AlignmentGuide, CameraState, DragGrowKind, DragGrowState,
+    DrawerSession, HoveredShapeHandle, InteractionState, PendingDuplicateDragSession,
+    PendingDuplicateTarget, PendingShiftDragSession, PendingShiftTarget, SavedSelection,
+    SelectionDragSession, SelectionMode, ShapeHandleDragSession, ShapeHandleTarget,
+    TextDragSession,
 };
-use crate::render_cache::RenderCache;
+use crate::render_cache::{estimate_text_box_size_styled, RenderCache};
 use snapdraw_core::model::{
     ArrowKind, AtomId, AtomNode, BondEdge, BondId, DoubleOrient, MoleculeId, Point, SceneSnapshot,
+    TextNode,
 };
 use snapdraw_core::policy::{ChainDragPolicy, DynamicRingPolicy, GesturePolicy, HitTestPolicy};
 use snapdraw_core::scene::{
@@ -18,7 +20,7 @@ use snapdraw_core::scene::{
     reconcile_fragment_ownership, ArrowEndpoint, ChainDragSticky, DrawingTool, HoverKind,
     HoverMode, HoverPlan, RectCorner, RingTemplateGeometry,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 
 pub(crate) fn hit_visible_atom_within<'a>(
@@ -639,6 +641,7 @@ impl DrawerSession {
             origin_arrows,
             origin_rects,
             moved: false,
+            alignment_guides: Vec::new(),
             cancel_selection,
             click_fallback,
         });
@@ -948,16 +951,20 @@ impl DrawerSession {
             self.selection_version = self.selection_version.wrapping_add(1);
             self.begin_selection_drag_with_cancel(pd.start_x, pd.start_y, Some(cancel_sel));
             if let InteractionState::SelectionDrag(sel_drag) = &mut self.interaction {
-                step_selection_drag(
+                if step_selection_drag(
                     sel_drag,
                     &mut self.scene,
                     &mut self.scene_revision,
                     &mut self.render_cache,
+                    &self.hidden_molecules,
+                    self.style.text_font_size_px,
                     wx,
                     wy,
                     shift || pd.shift,
                     &self.policy.gesture,
-                );
+                ) {
+                    apply_drag_edge_auto_zoom(&mut self.camera, &self.policy.gesture, sx, sy);
+                }
             }
             return true;
         }
@@ -997,16 +1004,20 @@ impl DrawerSession {
             }
             self.begin_selection_drag_with_cancel(ps.start_x, ps.start_y, cancel_sel);
             if let InteractionState::SelectionDrag(sel_drag) = &mut self.interaction {
-                step_selection_drag(
+                if step_selection_drag(
                     sel_drag,
                     &mut self.scene,
                     &mut self.scene_revision,
                     &mut self.render_cache,
+                    &self.hidden_molecules,
+                    self.style.text_font_size_px,
                     wx,
                     wy,
                     true,
                     &self.policy.gesture,
-                );
+                ) {
+                    apply_drag_edge_auto_zoom(&mut self.camera, &self.policy.gesture, sx, sy);
+                }
             }
             return true;
         }
@@ -1021,36 +1032,46 @@ impl DrawerSession {
         let ring_policy = &self.policy.dynamic_ring;
         let gesture_policy = &self.policy.gesture;
         let hidden_molecules = &self.hidden_molecules;
+        let text_font_size = self.style.text_font_size_px;
+        let camera = &mut self.camera;
         match &mut self.interaction {
             InteractionState::Panning { start_screen } => {
-                self.camera.pan_by(sx - start_screen.x, sy - start_screen.y);
+                camera.pan_by(sx - start_screen.x, sy - start_screen.y);
                 *start_screen = Point::new(sx, sy);
                 true
             }
             InteractionState::TextDrag(td) => {
-                step_text_drag(
+                if step_text_drag(
                     td,
                     &mut self.scene,
                     &mut self.scene_revision,
                     &mut self.render_cache,
+                    hidden_molecules,
+                    text_font_size,
                     wx,
                     wy,
                     shift,
                     gesture_policy,
-                );
+                ) {
+                    apply_drag_edge_auto_zoom(camera, gesture_policy, sx, sy);
+                }
                 true
             }
             InteractionState::SelectionDrag(sel_drag) => {
-                step_selection_drag(
+                if step_selection_drag(
                     sel_drag,
                     &mut self.scene,
                     &mut self.scene_revision,
                     &mut self.render_cache,
+                    hidden_molecules,
+                    text_font_size,
                     wx,
                     wy,
                     shift,
                     gesture_policy,
-                );
+                ) {
+                    apply_drag_edge_auto_zoom(camera, gesture_policy, sx, sy);
+                }
                 true
             }
             InteractionState::PendingEmptyCanvasDrag {
@@ -1913,6 +1934,7 @@ impl DrawerSession {
                     start_y: wy,
                     origin,
                     moved: false,
+                    alignment_guides: Vec::new(),
                 });
                 return true;
             }
@@ -2008,30 +2030,375 @@ fn constrain_axis_delta(dx: f64, dy: f64, shift: bool) -> (f64, f64) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DragObjectBounds {
+    id: String,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl DragObjectBounds {
+    fn center_x(&self) -> f64 {
+        0.5 * (self.min_x + self.max_x)
+    }
+
+    fn center_y(&self) -> f64 {
+        0.5 * (self.min_y + self.max_y)
+    }
+}
+
+fn text_dims(
+    render_cache: Option<&RenderCache>,
+    default_font_size: f64,
+    txt: &TextNode,
+) -> (f64, f64) {
+    render_cache
+        .and_then(|c| c.text_boxes.get(&txt.id))
+        .map(|tb| (tb.width, tb.height))
+        .unwrap_or_else(|| {
+            estimate_text_box_size_styled(
+                &txt.content,
+                txt.font_size.unwrap_or(default_font_size),
+                txt.bold,
+            )
+        })
+}
+
+fn compute_selection_drag_bounds(
+    sel_drag: &SelectionDragSession,
+    scene: &SceneSnapshot,
+    render_cache: Option<&RenderCache>,
+    default_font_size: f64,
+    dx: f64,
+    dy: f64,
+) -> Option<DragObjectBounds> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for orig in sel_drag.origin_atoms.values() {
+        let x = orig.x + dx;
+        let y = orig.y + dy;
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    for (tid, orig) in &sel_drag.origin_texts {
+        if let Some(txt) = scene.texts.iter().find(|t| &t.id == tid) {
+            let (w, h) = text_dims(render_cache, default_font_size, txt);
+            let x = orig.x + dx;
+            let y = orig.y + dy;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x + w);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y + h);
+        }
+    }
+    for (o1, o2) in sel_drag.origin_arrows.values() {
+        min_x = min_x.min(o1.x + dx).min(o2.x + dx);
+        max_x = max_x.max(o1.x + dx).max(o2.x + dx);
+        min_y = min_y.min(o1.y + dy).min(o2.y + dy);
+        max_y = max_y.max(o1.y + dy).max(o2.y + dy);
+    }
+    for (rid, orig) in &sel_drag.origin_rects {
+        if let Some(rect) = scene.rects.iter().find(|r| &r.id == rid) {
+            let x0 = orig.x + dx;
+            let y0 = orig.y + dy;
+            let x1 = x0 + rect.width;
+            let y1 = y0 + rect.height;
+            min_x = min_x.min(x0.min(x1));
+            max_x = max_x.max(x0.max(x1));
+            min_y = min_y.min(y0.min(y1));
+            max_y = max_y.max(y0.max(y1));
+        }
+    }
+    (min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()).then(|| {
+        DragObjectBounds {
+            id: String::new(),
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        }
+    })
+}
+
+fn collect_sibling_bounds(
+    scene: &SceneSnapshot,
+    hidden_molecules: &HashSet<String>,
+    dragged_atoms: &HashMap<AtomId, Point>,
+) -> Vec<DragObjectBounds> {
+    let excluded_mols: HashSet<&str> = scene
+        .atoms
+        .iter()
+        .filter(|a| dragged_atoms.contains_key(&a.id))
+        .map(|a| a.molecule_id.as_str())
+        .collect();
+
+    let mut mol_boxes: BTreeMap<&str, (f64, f64, f64, f64)> = BTreeMap::new();
+    for atom in &scene.atoms {
+        let mid = atom.molecule_id.as_str();
+        if hidden_molecules.contains(mid) || excluded_mols.contains(mid) {
+            continue;
+        }
+        mol_boxes
+            .entry(mid)
+            .and_modify(|b| {
+                b.0 = b.0.min(atom.x);
+                b.1 = b.1.max(atom.x);
+                b.2 = b.2.min(atom.y);
+                b.3 = b.3.max(atom.y);
+            })
+            .or_insert((atom.x, atom.x, atom.y, atom.y));
+    }
+
+    mol_boxes
+        .into_iter()
+        .map(|(mid, (min_x, max_x, min_y, max_y))| DragObjectBounds {
+            id: mid.to_owned(),
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        })
+        .collect()
+}
+
+fn snap_drag_delta(
+    dragged: &DragObjectBounds,
+    targets: &[DragObjectBounds],
+    threshold: f64,
+    allow_x: bool,
+    allow_y: bool,
+) -> (f64, f64, Vec<AlignmentGuide>) {
+    if !threshold.is_finite() || threshold <= 0.0 || targets.is_empty() {
+        return (0.0, 0.0, Vec::new());
+    }
+    let mut best_x: Option<(f64, f64, AlignmentGuide)> = None;
+    let mut best_y: Option<(f64, f64, AlignmentGuide)> = None;
+
+    for target in targets {
+        if allow_x {
+            let pairs = [
+                (
+                    dragged.center_x(),
+                    target.center_x(),
+                    AlignmentEdge::Center,
+                    AlignmentEdge::Center,
+                ),
+                (
+                    dragged.min_x,
+                    target.min_x,
+                    AlignmentEdge::Min,
+                    AlignmentEdge::Min,
+                ),
+                (
+                    dragged.max_x,
+                    target.max_x,
+                    AlignmentEdge::Max,
+                    AlignmentEdge::Max,
+                ),
+                (
+                    dragged.min_x,
+                    target.max_x,
+                    AlignmentEdge::Min,
+                    AlignmentEdge::Max,
+                ),
+                (
+                    dragged.max_x,
+                    target.min_x,
+                    AlignmentEdge::Max,
+                    AlignmentEdge::Min,
+                ),
+                (
+                    dragged.min_x,
+                    target.center_x(),
+                    AlignmentEdge::Min,
+                    AlignmentEdge::Center,
+                ),
+                (
+                    dragged.max_x,
+                    target.center_x(),
+                    AlignmentEdge::Max,
+                    AlignmentEdge::Center,
+                ),
+            ];
+            for (src_val, tgt_val, src_edge, tgt_edge) in pairs {
+                let dist = (src_val - tgt_val).abs();
+                if dist <= threshold && best_x.as_ref().is_none_or(|(bd, _, _)| dist < *bd - 1e-6) {
+                    best_x = Some((
+                        dist,
+                        tgt_val - src_val,
+                        AlignmentGuide {
+                            axis: AlignmentAxis::X,
+                            value: tgt_val,
+                            source_edge: src_edge,
+                            target_edge: tgt_edge,
+                            target_id: target.id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        if allow_y {
+            let pairs = [
+                (
+                    dragged.center_y(),
+                    target.center_y(),
+                    AlignmentEdge::Center,
+                    AlignmentEdge::Center,
+                ),
+                (
+                    dragged.min_y,
+                    target.min_y,
+                    AlignmentEdge::Min,
+                    AlignmentEdge::Min,
+                ),
+                (
+                    dragged.max_y,
+                    target.max_y,
+                    AlignmentEdge::Max,
+                    AlignmentEdge::Max,
+                ),
+                (
+                    dragged.min_y,
+                    target.max_y,
+                    AlignmentEdge::Min,
+                    AlignmentEdge::Max,
+                ),
+                (
+                    dragged.max_y,
+                    target.min_y,
+                    AlignmentEdge::Max,
+                    AlignmentEdge::Min,
+                ),
+                (
+                    dragged.min_y,
+                    target.center_y(),
+                    AlignmentEdge::Min,
+                    AlignmentEdge::Center,
+                ),
+                (
+                    dragged.max_y,
+                    target.center_y(),
+                    AlignmentEdge::Max,
+                    AlignmentEdge::Center,
+                ),
+            ];
+            for (src_val, tgt_val, src_edge, tgt_edge) in pairs {
+                let dist = (src_val - tgt_val).abs();
+                if dist <= threshold && best_y.as_ref().is_none_or(|(bd, _, _)| dist < *bd - 1e-6) {
+                    best_y = Some((
+                        dist,
+                        tgt_val - src_val,
+                        AlignmentGuide {
+                            axis: AlignmentAxis::Y,
+                            value: tgt_val,
+                            source_edge: src_edge,
+                            target_edge: tgt_edge,
+                            target_id: target.id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut guides = Vec::with_capacity(2);
+    let snap_dx = if let Some((_, off, g)) = best_x {
+        guides.push(g);
+        off
+    } else {
+        0.0
+    };
+    let snap_dy = if let Some((_, off, g)) = best_y {
+        guides.push(g);
+        off
+    } else {
+        0.0
+    };
+    (snap_dx, snap_dy, guides)
+}
+
+fn apply_drag_edge_auto_zoom(
+    camera: &mut CameraState,
+    gesture_policy: &GesturePolicy,
+    sx: f64,
+    sy: f64,
+) {
+    if let Some(next_scale) = gesture_policy.drag_edge_auto_zoom_next_scale(
+        sx,
+        sy,
+        camera.width,
+        camera.height,
+        camera.scale,
+    ) {
+        let factor = next_scale / camera.scale.max(1e-6);
+        camera.zoom_at(sx, sy, factor);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_text_drag(
     td: &mut TextDragSession,
     scene: &mut SceneSnapshot,
     scene_revision: &mut u64,
     render_cache: &mut Option<RenderCache>,
+    hidden_molecules: &HashSet<String>,
+    default_font_size: f64,
     wx: f64,
     wy: f64,
     shift: bool,
     gesture_policy: &GesturePolicy,
-) {
+) -> bool {
     let raw_dx = wx - td.start_x;
     let raw_dy = wy - td.start_y;
     if !td.moved && raw_dx.hypot(raw_dy) < gesture_policy.selection_drag_threshold_px {
-        return;
+        return false;
     }
     td.moved = true;
-    let (dx, dy) = constrain_axis_delta(raw_dx, raw_dy, shift);
+    let (constrained_dx, constrained_dy) = constrain_axis_delta(raw_dx, raw_dy, shift);
+    let allow_x = !shift || constrained_dx.abs() >= constrained_dy.abs();
+    let allow_y = !shift || constrained_dy.abs() > constrained_dx.abs();
+
+    let (snap_dx, snap_dy, guides) = scene
+        .texts
+        .iter()
+        .find(|t| t.id == td.text_id)
+        .map(|txt| {
+            let (w, h) = text_dims(render_cache.as_ref(), default_font_size, txt);
+            let dragged = DragObjectBounds {
+                id: txt.id.clone(),
+                min_x: td.origin.x + constrained_dx,
+                max_x: td.origin.x + constrained_dx + w,
+                min_y: td.origin.y + constrained_dy,
+                max_y: td.origin.y + constrained_dy + h,
+            };
+            let empty_atoms = HashMap::new();
+            let targets = collect_sibling_bounds(scene, hidden_molecules, &empty_atoms);
+            snap_drag_delta(
+                &dragged,
+                &targets,
+                gesture_policy.alignment_snap_px,
+                allow_x,
+                allow_y,
+            )
+        })
+        .unwrap_or((0.0, 0.0, Vec::new()));
+
+    let dx = constrained_dx + snap_dx;
+    let dy = constrained_dy + snap_dy;
+    td.alignment_guides = guides;
     if let Some(txt) = scene.texts.iter_mut().find(|t| t.id == td.text_id) {
         txt.x = td.origin.x + dx;
         txt.y = td.origin.y + dy;
     }
     *scene_revision = scene_revision.wrapping_add(1);
     *render_cache = None;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2040,18 +2407,46 @@ fn step_selection_drag(
     scene: &mut SceneSnapshot,
     scene_revision: &mut u64,
     render_cache: &mut Option<RenderCache>,
+    hidden_molecules: &HashSet<String>,
+    default_font_size: f64,
     wx: f64,
     wy: f64,
     shift: bool,
     gesture_policy: &GesturePolicy,
-) {
+) -> bool {
     let raw_dx = wx - sel_drag.start_x;
     let raw_dy = wy - sel_drag.start_y;
     if !sel_drag.moved && raw_dx.hypot(raw_dy) < gesture_policy.selection_drag_threshold_px {
-        return;
+        return false;
     }
     sel_drag.moved = true;
-    let (dx, dy) = constrain_axis_delta(raw_dx, raw_dy, shift);
+    let (constrained_dx, constrained_dy) = constrain_axis_delta(raw_dx, raw_dy, shift);
+    let allow_x = !shift || constrained_dx.abs() >= constrained_dy.abs();
+    let allow_y = !shift || constrained_dy.abs() > constrained_dx.abs();
+
+    let (snap_dx, snap_dy, guides) = compute_selection_drag_bounds(
+        sel_drag,
+        scene,
+        render_cache.as_ref(),
+        default_font_size,
+        constrained_dx,
+        constrained_dy,
+    )
+    .map(|dragged| {
+        let targets = collect_sibling_bounds(scene, hidden_molecules, &sel_drag.origin_atoms);
+        snap_drag_delta(
+            &dragged,
+            &targets,
+            gesture_policy.alignment_snap_px,
+            allow_x,
+            allow_y,
+        )
+    })
+    .unwrap_or((0.0, 0.0, Vec::new()));
+
+    let dx = constrained_dx + snap_dx;
+    let dy = constrained_dy + snap_dy;
+    sel_drag.alignment_guides = guides;
     for atom in &mut scene.atoms {
         if let Some(orig) = sel_drag.origin_atoms.get(&atom.id) {
             atom.x = orig.x + dx;
@@ -2080,6 +2475,7 @@ fn step_selection_drag(
     }
     *scene_revision = scene_revision.wrapping_add(1);
     *render_cache = None;
+    true
 }
 
 fn active_bond_tool_or_single(active_tool: &str) -> DrawingTool {
