@@ -1,6 +1,6 @@
 [package]
 name = "snapdraw-wasm"
-version = "1.12.0"
+version = "1.13.0"
 edition = "2021"
 publish = false
 description = "Standalone browser WASM entrypoint for SnapDraw chemical structure editor."

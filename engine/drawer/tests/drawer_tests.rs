@@ -2492,9 +2492,16 @@ fn selection_clears_on_ring_and_bond_single_clicks() {
     assert!(imp.ok);
     assert_eq!(drawer.selected_atom_ids().len(), 6);
 
-    // 1. Ring tool click on empty canvas clears selection & places new ring.
+    // 1. Ring tool click on empty canvas while selected suppresses hover and clears selection ONLY on 1st click;
+    //    2nd click places new ring.
     drawer.set_tool("ring-6").unwrap();
     assert_eq!(drawer.selected_atom_ids().len(), 6);
+    drawer.handle_pointer(PointerKind::Move, 60.0, 60.0, 60.0, 60.0, 0, false, false);
+    assert_eq!(drawer.hover_summary().mode, "none");
+    drawer.handle_pointer(PointerKind::Down, 60.0, 60.0, 60.0, 60.0, 0, false, false);
+    drawer.handle_pointer(PointerKind::Up, 60.0, 60.0, 60.0, 60.0, 0, false, false);
+    assert!(drawer.selected_atom_ids().is_empty());
+    assert_eq!(drawer.scene().atoms.len(), 6);
     drawer.handle_pointer(PointerKind::Down, 60.0, 60.0, 60.0, 60.0, 0, false, false);
     drawer.handle_pointer(PointerKind::Up, 60.0, 60.0, 60.0, 60.0, 0, false, false);
     assert_eq!(drawer.scene().atoms.len(), 12);
@@ -2571,9 +2578,16 @@ fn selection_clears_on_ring_and_bond_single_clicks() {
     let updated_bond = scene_after.bonds.iter().find(|b| b.id == bond.id).unwrap();
     assert_eq!(updated_bond.order.as_u8(), 2);
 
-    // 4. Bond tool click on empty canvas clears selection & places new bond.
+    // 4. Bond tool click on empty canvas while selected suppresses hover and clears selection ONLY on 1st click;
+    //    2nd click places new bond.
     assert!(drawer.handle_key_down("a", true, false, false));
     assert_eq!(drawer.selected_atom_ids().len(), 17);
+    drawer.handle_pointer(PointerKind::Move, 60.0, 360.0, 60.0, 360.0, 0, false, false);
+    assert_eq!(drawer.hover_summary().mode, "none");
+    drawer.handle_pointer(PointerKind::Down, 60.0, 360.0, 60.0, 360.0, 0, false, false);
+    drawer.handle_pointer(PointerKind::Up, 60.0, 360.0, 60.0, 360.0, 0, false, false);
+    assert!(drawer.selected_atom_ids().is_empty());
+    assert_eq!(drawer.scene().atoms.len(), 17);
     drawer.handle_pointer(PointerKind::Down, 60.0, 360.0, 60.0, 360.0, 0, false, false);
     drawer.handle_pointer(PointerKind::Up, 60.0, 360.0, 60.0, 360.0, 0, false, false);
     assert_eq!(drawer.scene().atoms.len(), 19);
@@ -2632,8 +2646,15 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     );
     assert!(sess.undo());
 
-    // Empty-canvas click with non-carbon element tool clears selection and places standalone N (NH3).
+    // Empty-canvas click with non-carbon element tool while selected suppresses hover and clears selection ONLY on 1st click;
+    // 2nd click places standalone N (NH3).
     sess.select_all();
+    sess.handle_pointer(PointerKind::Move, 20.0, 20.0, 20.0, 20.0, 0, false, false);
+    assert_eq!(sess.hover_summary().mode, "none");
+    sess.handle_pointer(PointerKind::Down, 20.0, 20.0, 20.0, 20.0, 0, false, false);
+    sess.handle_pointer(PointerKind::Up, 20.0, 20.0, 20.0, 20.0, 0, false, false);
+    assert!(sess.selected_atom_ids.is_empty());
+    assert_eq!(sess.scene.atoms.len(), 3);
     sess.handle_pointer(PointerKind::Down, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     sess.handle_pointer(PointerKind::Up, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     assert!(sess.selected_atom_ids.is_empty());
@@ -2642,21 +2663,29 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     assert!(sess.undo());
     assert_eq!(sess.scene.atoms.len(), 3);
 
-    // 2. Element hotkey on hovered atom clears selection; off-atom hotkey only switches tool & keeps selection.
+    // 2. Element hotkey on hovered atom clears selection; off-atom hotkey preserves selection & suppresses empty hover until cleared.
     sess.select_all();
     sess.handle_pointer(PointerKind::Move, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     sess.handle_key_down("o", false, false, false);
     assert_eq!(sess.active_tool, "atom-O");
     assert_eq!(
-        sess.hover_summary().preview_label.as_deref(),
-        Some("H2O"),
-        "switching to atom-O via hotkey while hovering empty canvas must immediately preview H2O"
+        sess.hover_summary().mode,
+        "none",
+        "empty canvas with active selection must suppress H2O placement preview until selection clears"
     );
     assert_eq!(
         sess.selected_atom_ids.len(),
         3,
         "switching tool via element hotkey on empty canvas must preserve selection"
     );
+    sess.clear_selection();
+    sess.handle_pointer(PointerKind::Move, 20.0, 20.0, 20.0, 20.0, 0, false, false);
+    assert_eq!(
+        sess.hover_summary().preview_label.as_deref(),
+        Some("H2O"),
+        "clearing selection while hovering empty canvas must restore H2O preview"
+    );
+    sess.select_all();
     let p1 = sess.scene.atoms[1].pos();
     sess.handle_pointer(PointerKind::Move, p1.x, p1.y, p1.x, p1.y, 0, false, false);
     sess.handle_key_down("s", false, false, false);
@@ -2680,7 +2709,8 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     sess.handle_pointer(PointerKind::Up, 20.0, 20.0, 20.0, 20.0, 0, false, false);
     assert!(sess.selected_atom_ids.is_empty());
 
-    // 4. Eraser click on unselected atom clears active selection of other items immediately on Down.
+    // 4. Eraser click on unselected atom clears active selection of other items immediately on Down;
+    //    empty-canvas eraser click with selection deletes selection.
     let p2 = sess.scene.atoms[2].pos();
     sess.select_atoms(&[a0_id]);
     sess.set_tool("eraser").unwrap();
@@ -2697,9 +2727,23 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     assert!(sess.scene.atoms.is_empty() && sess.scene.texts.is_empty());
     assert!(sess.undo());
 
-    // 5. Arrow tool clears selection even if the 1-reaction-arrow limit is already reached.
+    // 5. Arrow tool empty click while selected clears selection on 1st click, places arrow on 2nd click,
+    //    and clears selection even if the 1-reaction-arrow limit is already reached.
     sess.select_all();
     sess.set_tool("arrow").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        220.0,
+        240.0,
+        220.0,
+        240.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 220.0, 240.0, 220.0, 240.0, 0, false, false);
+    assert!(sess.selected_atom_ids.is_empty());
+    assert_eq!(sess.scene.arrows.len(), 0);
     sess.handle_pointer(
         PointerKind::Down,
         220.0,
@@ -2729,8 +2773,8 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     assert_eq!(sess.scene.arrows.len(), 1);
     assert!(sess.selected_atom_ids.is_empty());
 
-    // 6. Text tool clears selection on pointer-down (DOM text create, unselected text hit, & headless click),
-    // and allows dragging already-selected text before clearing/editing on static Up.
+    // 6. Text tool empty click while selected clears selection ONLY on 1st click and opens DOM editor on 2nd click;
+    //    unselected text hit clears selection immediately; selected text allows drag before editing on static Up.
     sess.select_all();
     sess.has_dom_text_editor = true;
     sess.set_tool("text").unwrap();
@@ -2746,9 +2790,25 @@ fn selection_clears_on_element_charge_eraser_arrow_text_and_hotkey_actions() {
     );
     assert!(
         sess.selected_atom_ids.is_empty() && sess.selected_text_ids.is_empty(),
-        "PendingTextCreate must clear selection on pointer-down"
+        "empty-canvas click in text tool must clear selection immediately on pointer-down"
     );
     sess.handle_pointer(PointerKind::Up, 380.0, 200.0, 380.0, 200.0, 0, false, false);
+    assert!(
+        !sess.text_editor_open,
+        "1st empty-canvas click with active selection must clear selection without opening text editor"
+    );
+    sess.handle_pointer(
+        PointerKind::Down,
+        380.0,
+        200.0,
+        380.0,
+        200.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 380.0, 200.0, 380.0, 200.0, 0, false, false);
+    assert!(sess.text_editor_open);
     sess.close_all_overlays();
 
     sess.select_atoms(&[a0_id]);
@@ -3544,7 +3604,20 @@ fn non_carbon_element_places_h_capped_atom_with_preview_and_undo_while_carbon_st
     );
 
     // 5. Hovering a bond midpoint with atom-O must not preview floating H2O on top of the bond.
+    //    (1st empty-canvas click clears marquee selection; 2nd places single bond.)
     sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        120.0,
+        320.0,
+        120.0,
+        320.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 120.0, 320.0, 120.0, 320.0, 0, false, false);
+    assert!(sess.selected_atom_ids.is_empty());
     sess.handle_pointer(
         PointerKind::Down,
         120.0,
@@ -7759,4 +7832,340 @@ fn drawer_policy_di_style_fingerprint_and_bounded_cache() {
         cache_sess.name_cache_len()
     );
     assert_eq!(cache_sess.name_cache_len(), 8);
+}
+
+#[test]
+fn canonical_target_area_gesture_matrix_regression() {
+    let mut sess = DrawerSession::new(DrawerOptions::default());
+
+    // Build two isolated ethanes + one text + one arrow + one rect
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 100.0, 100.0, 100.0, 100.0, 0, false, false);
+    sess.handle_pointer(
+        PointerKind::Down,
+        260.0,
+        100.0,
+        260.0,
+        100.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 260.0, 100.0, 260.0, 100.0, 0, false, false);
+    let tid = sess
+        .commit_new_text(100.0, 220.0, "cat.", None, None, None)
+        .unwrap();
+    let aid = sess.create_default_reaction_arrow(Some(220.0), Some(220.0));
+    let rid = sess.add_visual_rect(40.0, 260.0, 80.0, 40.0, false, None);
+    assert_eq!(sess.scene.atoms.len(), 4);
+
+    // 1. Gap 1: Text tool empty-canvas drag selects atoms via Marquee WITHOUT opening DOM text editor.
+    sess.has_dom_text_editor = true;
+    sess.set_tool("text").unwrap();
+    sess.handle_pointer(PointerKind::Down, 80.0, 80.0, 80.0, 80.0, 0, false, false);
+    assert_eq!(sess.interaction.kind_name(), "pending-empty-drag");
+    sess.handle_pointer(
+        PointerKind::Move,
+        140.0,
+        130.0,
+        140.0,
+        130.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "marquee");
+    sess.handle_pointer(PointerKind::Up, 140.0, 130.0, 140.0, 130.0, 0, false, false);
+    assert!(!sess.text_editor_open);
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+
+    // 2. Gap 2: Empty-canvas click while selected suppresses ghost hover & clears ONLY on 1st click;
+    //    2nd click draws; unselected atom click clears & extends in 1 click.
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Move,
+        400.0,
+        320.0,
+        400.0,
+        320.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "none");
+    sess.handle_pointer(
+        PointerKind::Down,
+        400.0,
+        320.0,
+        400.0,
+        320.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 400.0, 320.0, 400.0, 320.0, 0, false, false);
+    assert!(sess.selected_atom_ids.is_empty());
+    assert_eq!(sess.scene.atoms.len(), 4);
+    sess.handle_pointer(
+        PointerKind::Move,
+        400.0,
+        320.0,
+        400.0,
+        320.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "blank");
+    sess.handle_pointer(
+        PointerKind::Down,
+        400.0,
+        320.0,
+        400.0,
+        320.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 400.0, 320.0, 400.0, 320.0, 0, false, false);
+    assert_eq!(sess.scene.atoms.len(), 6);
+    assert!(sess.undo());
+
+    // Clicking an unselected atom while another molecule is selected clears & extends in 1 click.
+    sess.select_atoms(&[sess.scene.atoms[0].id]);
+    let unsel_tip = sess.scene.atoms[3].pos();
+    sess.handle_pointer(
+        PointerKind::Move,
+        unsel_tip.x,
+        unsel_tip.y,
+        unsel_tip.x,
+        unsel_tip.y,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.hover_summary().mode, "extend");
+    sess.handle_pointer(
+        PointerKind::Down,
+        unsel_tip.x,
+        unsel_tip.y,
+        unsel_tip.x,
+        unsel_tip.y,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        unsel_tip.x,
+        unsel_tip.y,
+        unsel_tip.x,
+        unsel_tip.y,
+        0,
+        false,
+        false,
+    );
+    assert!(sess.selected_atom_ids.is_empty());
+    assert_eq!(sess.scene.atoms.len(), 5);
+    assert!(sess.undo());
+
+    // 3. Gap 3: Cmd/Ctrl+drag on empty canvas adds enclosed atoms in both Box and Lasso modes.
+    let comp0: Vec<AtomId> = vec![sess.scene.atoms[0].id, sess.scene.atoms[1].id];
+    sess.select_atoms(&comp0);
+    let comp1_a0 = sess.scene.atoms[2].pos();
+    let comp1_a1 = sess.scene.atoms[3].pos();
+    let min_x = comp1_a0.x.min(comp1_a1.x) - 12.0;
+    let max_x = comp1_a0.x.max(comp1_a1.x) + 12.0;
+    let min_y = comp1_a0.y.min(comp1_a1.y) - 12.0;
+    let max_y = comp1_a0.y.max(comp1_a1.y) + 12.0;
+    sess.handle_pointer(
+        PointerKind::Down,
+        min_x,
+        min_y,
+        min_x,
+        min_y,
+        0,
+        false,
+        true,
+    );
+    assert_eq!(sess.interaction.kind_name(), "marquee");
+    sess.handle_pointer(
+        PointerKind::Move,
+        max_x,
+        max_y,
+        max_x,
+        max_y,
+        0,
+        false,
+        true,
+    );
+    sess.handle_pointer(PointerKind::Up, max_x, max_y, max_x, max_y, 0, false, true);
+    assert_eq!(sess.selected_atom_ids.len(), 4);
+    assert_eq!(sess.scene.atoms.len(), 4);
+
+    // 4. Gap 4: Cmd/Ctrl+drag on unselected atom adds it & immediately stretch-drags without dragging partner.
+    sess.select_atoms(&[sess.scene.atoms[0].id]);
+    let target3 = sess.scene.atoms[3].pos();
+    let partner2 = sess.scene.atoms[2].pos();
+    sess.handle_pointer(
+        PointerKind::Down,
+        target3.x,
+        target3.y,
+        target3.x,
+        target3.y,
+        0,
+        false,
+        true,
+    );
+    assert_eq!(sess.interaction.kind_name(), "selection-drag");
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    sess.handle_pointer(
+        PointerKind::Move,
+        target3.x,
+        target3.y + 30.0,
+        target3.x,
+        target3.y + 30.0,
+        0,
+        false,
+        true,
+    );
+    sess.handle_pointer(
+        PointerKind::Up,
+        target3.x,
+        target3.y + 30.0,
+        target3.x,
+        target3.y + 30.0,
+        0,
+        false,
+        true,
+    );
+    assert!((sess.scene.atoms[3].y - (target3.y + 30.0)).abs() < 1e-6);
+    assert!((sess.scene.atoms[2].y - partner2.y).abs() < 1e-6);
+    assert!(sess.undo());
+
+    // Static Cmd+Click on unselected atom adds without changing scene_revision or moving atoms.
+    sess.select_atoms(&[sess.scene.atoms[0].id]);
+    let before_rev = sess.scene_revision;
+    let p2 = sess.scene.atoms[2].pos();
+    sess.handle_pointer(PointerKind::Down, p2.x, p2.y, p2.x, p2.y, 0, false, true);
+    sess.handle_pointer(PointerKind::Up, p2.x, p2.y, p2.x, p2.y, 0, false, true);
+    assert!(sess.selected_atom_ids.contains(&sess.scene.atoms[2].id));
+    assert_eq!(sess.scene_revision, before_rev);
+    let _ = (&tid, &aid);
+
+    // 5. Gap 5: Thresholded PendingShiftDrag.
+    // 5a: Static Shift+Click toggles component selection; preserves sibling rect selection.
+    sess.clear_selection();
+    sess.selected_rect_ids.insert(rid.clone());
+    sess.selection_version = sess.selection_version.wrapping_add(1);
+    let a0_pos = sess.scene.atoms[0].pos();
+    sess.handle_pointer(
+        PointerKind::Down,
+        a0_pos.x,
+        a0_pos.y,
+        a0_pos.x,
+        a0_pos.y,
+        0,
+        true,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "pending-shift-drag");
+    assert_eq!(sess.canvas_cursor(), "grabbing");
+    sess.handle_pointer(
+        PointerKind::Up,
+        a0_pos.x + 2.0,
+        a0_pos.y,
+        a0_pos.x + 2.0,
+        a0_pos.y,
+        0,
+        true,
+        false,
+    );
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    assert!(sess.selected_rect_ids.contains(&rid));
+
+    // 5b: Shift+Drag on ALREADY-selected atom translates axis-locked WITHOUT deselecting it!
+    sess.handle_pointer(
+        PointerKind::Down,
+        a0_pos.x,
+        a0_pos.y,
+        a0_pos.x,
+        a0_pos.y,
+        0,
+        true,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "pending-shift-drag");
+    sess.handle_pointer(
+        PointerKind::Move,
+        a0_pos.x + 40.0,
+        a0_pos.y + 8.0,
+        a0_pos.x + 40.0,
+        a0_pos.y + 8.0,
+        0,
+        true,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "selection-drag");
+    sess.handle_pointer(
+        PointerKind::Up,
+        a0_pos.x + 40.0,
+        a0_pos.y + 8.0,
+        a0_pos.x + 40.0,
+        a0_pos.y + 8.0,
+        0,
+        true,
+        false,
+    );
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    assert!((sess.scene.atoms[0].x - (a0_pos.x + 40.0)).abs() < 1e-6);
+    assert!((sess.scene.atoms[0].y - a0_pos.y).abs() < 1e-6);
+
+    // 5c: Shift+Drag on UNSELECTED atom selects component + translates axis-locked, and Cancel rolls back both.
+    sess.clear_selection();
+    let u_pos = sess.scene.atoms[2].pos();
+    sess.handle_pointer(
+        PointerKind::Down,
+        u_pos.x,
+        u_pos.y,
+        u_pos.x,
+        u_pos.y,
+        0,
+        true,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        u_pos.x,
+        u_pos.y + 25.0,
+        u_pos.x,
+        u_pos.y + 25.0,
+        0,
+        true,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "selection-drag");
+    assert_eq!(sess.selected_atom_ids.len(), 2);
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        u_pos.x,
+        u_pos.y + 25.0,
+        u_pos.x,
+        u_pos.y + 25.0,
+        0,
+        true,
+        false,
+    );
+    assert!(sess.selected_atom_ids.is_empty());
+    assert!((sess.scene.atoms[2].y - u_pos.y).abs() < 1e-6);
 }

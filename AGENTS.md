@@ -36,8 +36,8 @@ Run the full check suite before pushing any change:
 ```bash
 cargo fmt --all -- --check
 npm run lint:rust       # native + wasm32 clippy (-D warnings)
-npm run test:rust       # 106 native Rust unit & integration tests
-npm run build           # ~977 KB single-file dist/index.html
+npm run test:rust       # 156 native Rust unit & integration tests
+npm run build           # ~1.1 MB single-file dist/index.html
 npm run test:e2e        # Playwright Chromium E2E + spatial atom-label suite
 ```
 

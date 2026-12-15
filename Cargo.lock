@@ -142,11 +142,11 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "snapdraw-bond-geometry"
-version = "1.12.0"
+version = "1.13.0"
 
 [[package]]
 name = "snapdraw-core"
-version = "1.12.0"
+version = "1.13.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "snapdraw-drawer"
-version = "1.12.0"
+version = "1.13.0"
 dependencies = [
  "js-sys",
  "serde",
@@ -168,11 +168,11 @@ dependencies = [
 
 [[package]]
 name = "snapdraw-rotation-gesture"
-version = "1.12.0"
+version = "1.13.0"
 
 [[package]]
 name = "snapdraw-ui-primitives"
-version = "1.12.0"
+version = "1.13.0"
 dependencies = [
  "js-sys",
  "serde",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "snapdraw-wasm"
-version = "1.12.0"
+version = "1.13.0"
 dependencies = [
  "js-sys",
  "serde",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "snapdraw-web-ui"
-version = "1.12.0"
+version = "1.13.0"
 dependencies = [
  "js-sys",
  "snapdraw-bond-geometry",
