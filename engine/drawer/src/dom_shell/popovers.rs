@@ -13,6 +13,7 @@ use js_sys::{Array, Function, Object, Reflect};
 use snapdraw_core::abbreviations::{get_all_label_suggestions, LabelSuggestion, SuggestionKind};
 use snapdraw_core::elements::{cpk_color, element_by_symbol, ELEMENTS};
 use snapdraw_core::model::{scene_to_v3_json, AtomId, AtomNode, BondId, BondOrder, BondStereo};
+use snapdraw_core::policy::LabelRankingPolicy;
 use snapdraw_ui_primitives::ui::components::{
     context_autocomplete_row_classes, CONTEXT_AUTOCOMPLETE_MENU_CLASS, CONTEXT_LABEL_INPUT_CLASS,
 };
@@ -198,6 +199,7 @@ impl ContextMenuOverlay {
                     slot: &slot,
                     atom: &atom,
                     is_dark,
+                    label_ranking_policy: p.session.policy.label_ranking.clone(),
                     on_label_commit: Rc::clone(&p.on_label_commit),
                     on_close: Rc::clone(&p.on_close),
                 },
@@ -409,6 +411,7 @@ struct AtomLabelEditorArgs<'a> {
     slot: &'a Element,
     atom: &'a AtomNode,
     is_dark: bool,
+    label_ranking_policy: LabelRankingPolicy,
     on_label_commit: Rc<dyn Fn(AtomId, String)>,
     on_close: Rc<dyn Fn()>,
 }
@@ -429,7 +432,9 @@ fn attach_atom_label_editor(
     listeners: &mut Vec<Listener>,
 ) -> Result<(), JsValue> {
     let catalog = Rc::new(get_all_label_suggestions());
-    let editor = Rc::new(RefCell::new(LabelEditor::new()));
+    let editor = Rc::new(RefCell::new(LabelEditor::with_policy(
+        args.label_ranking_policy,
+    )));
     {
         let mut ed = editor.borrow_mut();
         for item in catalog.iter() {

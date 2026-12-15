@@ -9,6 +9,7 @@ use crate::layout::{layout_2d_graph, CANONICAL_BOND_LENGTH};
 use crate::model::{
     AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, MoleculeId, SceneSnapshot,
 };
+use crate::policy::LabelRankingPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -634,45 +635,55 @@ pub fn get_all_label_suggestions() -> Vec<LabelSuggestion> {
     suggestions
 }
 
-/// Filter and rank label suggestions matching `query`, preserving catalog order on ties
-/// (matching `web-ui/src/label_editor.rs`).
+/// Canonical case forms for case-insensitive label submission normalization.
+pub const CANONICAL_LABEL_CASING: &[&str] = &[
+    "Me", "Et", "nPr", "iPr", "nBu", "iBu", "sBu", "tBu", "nPent", "nHex", "nHept", "nOct",
+    "iPent", "cPr", "cBu", "cPent", "cHex", "Cy", "Ph", "Bn", "Tol", "OMe", "OEt", "OiPr", "OtBu",
+    "OAc", "OPh", "OBn", "OMs", "OTs", "OTf", "OTBS", "OTIPS", "OTES", "OTMS", "OTHP", "OPMB",
+    "OMOM", "NMe2", "NEt2", "NHMe", "NHEt", "NHiPr", "NHPh", "NHBn", "NHAc", "NHBoc", "NHCbz",
+    "NHFmoc", "NHTs", "NHMs", "NBoc", "NCbz", "SMe", "SEt", "SPh", "SBn", "SAc", "TMS", "TES",
+    "TBS", "TBDPS", "TIPS", "Boc", "Cbz", "Fmoc", "Alloc", "Troc", "Ac", "Bz", "CHO", "COOMe",
+    "COOEt", "COOtBu", "COOH", "CONH2", "CONMe2", "Ms", "Ts", "Tf", "Ns", "SO2Me", "SO2NH2", "CF3",
+    "OCF3", "SCF3", "CHF2", "OCHF2", "NO2", "CN", "N3", "OH", "NH2", "SH",
+];
+
+/// Return the canonical label capitalization for `raw` if it matches [`CANONICAL_LABEL_CASING`].
 #[must_use]
-pub fn filter_label_suggestions(query: &str, limit: usize) -> Vec<LabelSuggestion> {
+pub fn canonicalize_label_case(raw: &str) -> Option<&'static str> {
+    CANONICAL_LABEL_CASING
+        .iter()
+        .copied()
+        .find(|s| s.eq_ignore_ascii_case(raw))
+}
+
+/// Filter and rank label suggestions matching `query`, preserving catalog order on ties
+/// using the injected [`LabelRankingPolicy`].
+#[must_use]
+pub fn filter_label_suggestions_with_policy(
+    query: &str,
+    limit: usize,
+    policy: &LabelRankingPolicy,
+) -> Vec<LabelSuggestion> {
     let trimmed = query.trim();
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
     let query_lower = trimmed.to_lowercase();
-    let short = trimmed.encode_utf16().count() == 1;
     let all = get_all_label_suggestions();
     let mut ranked: Vec<(usize, i32)> = Vec::new();
 
     for (idx, item) in all.iter().enumerate() {
         let lower = item.label.to_lowercase();
-        let mut score = if item.label.starts_with(trimmed) {
-            100
-        } else if lower.starts_with(&query_lower) {
-            50
-        } else if lower.contains(&query_lower) {
-            10
-        } else {
-            0
-        };
-        if score == 0 {
-            continue;
+        if let Some(score) = policy.score_candidate(
+            trimmed,
+            &query_lower,
+            &item.label,
+            &lower,
+            item.kind == SuggestionKind::Element,
+            item.kind == SuggestionKind::Composite,
+        ) {
+            ranked.push((idx, score));
         }
-        if short && item.kind == SuggestionKind::Element {
-            score += 20;
-        }
-        if item.kind == SuggestionKind::Composite {
-            score += 5;
-        }
-        if lower == query_lower
-            && item.label.encode_utf16().count() == trimmed.encode_utf16().count()
-        {
-            score += 50;
-        }
-        ranked.push((idx, score));
     }
 
     ranked.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
@@ -681,6 +692,13 @@ pub fn filter_label_suggestions(query: &str, limit: usize) -> Vec<LabelSuggestio
         .take(limit)
         .map(|(idx, _)| all[idx].clone())
         .collect()
+}
+
+/// Filter and rank label suggestions matching `query`, preserving catalog order on ties
+/// using the default [`LabelRankingPolicy`].
+#[must_use]
+pub fn filter_label_suggestions(query: &str, limit: usize) -> Vec<LabelSuggestion> {
+    filter_label_suggestions_with_policy(query, limit, &LabelRankingPolicy::default())
 }
 
 fn strip_leading_isotope(text: &str) -> (Option<u32>, &str) {

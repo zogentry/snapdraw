@@ -7609,3 +7609,154 @@ fn drag_selected_from_drawing_tools_and_full_cursor_matrix() {
         false,
     );
 }
+
+#[test]
+fn drawer_policy_di_style_fingerprint_and_bounded_cache() {
+    use snapdraw_core::policy::{EditorPolicy, GesturePolicy, HitTestPolicy};
+
+    // 1. Constructor DI flows into HitTestPolicy and GesturePolicy behavior
+    let custom_policy = EditorPolicy {
+        hit_test: HitTestPolicy {
+            atom_radius_px: 3.0,
+            ..HitTestPolicy::default()
+        },
+        gesture: GesturePolicy {
+            drag_activation_px: 15.0,
+            nudge_step_px: 25.0,
+            zoom_step_in: 1.5,
+            ..GesturePolicy::default()
+        },
+        ..EditorPolicy::default()
+    };
+    let mut sess = DrawerSession::new(DrawerOptions {
+        policy: custom_policy,
+        ..DrawerOptions::default()
+    });
+    sess.set_tool("single").unwrap();
+    sess.handle_pointer(
+        PointerKind::Down,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(PointerKind::Up, 100.0, 100.0, 100.0, 100.0, 0, false, false);
+    let a0 = sess.scene.atoms[0].pos();
+    // 5px offset exceeds tight 3.0px atom_radius_px
+    let hover = sess.compute_hover_at(a0.x + 5.0, a0.y);
+    assert_eq!(hover.target_atom_id, None);
+    // 10px empty-canvas drag stays pending because drag_activation_px = 15.0; 16px enters marquee
+    sess.handle_pointer(
+        PointerKind::Down,
+        300.0,
+        300.0,
+        300.0,
+        300.0,
+        0,
+        false,
+        false,
+    );
+    sess.handle_pointer(
+        PointerKind::Move,
+        310.0,
+        300.0,
+        310.0,
+        300.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "pending-empty-drag");
+    sess.handle_pointer(
+        PointerKind::Move,
+        316.0,
+        300.0,
+        316.0,
+        300.0,
+        0,
+        false,
+        false,
+    );
+    assert_eq!(sess.interaction.kind_name(), "marquee");
+    sess.handle_pointer(
+        PointerKind::Cancel,
+        316.0,
+        300.0,
+        316.0,
+        300.0,
+        0,
+        false,
+        false,
+    );
+    // Nudge uses injected 25.0px step, zoom_in uses injected 1.5x factor
+    let before_x = sess.scene.atoms[0].x;
+    sess.select_atoms(&[sess.scene.atoms[0].id]);
+    assert!(sess.handle_key_down("ArrowRight", false, false, false));
+    assert!((sess.scene.atoms[0].x - (before_x + 25.0)).abs() < 1e-6);
+    let scale_before = sess.camera.scale;
+    sess.zoom_in();
+    assert!((sess.camera.scale - scale_before * 1.5).abs() < 1e-6);
+
+    // 2. Direct mutation of EditorStyleSettings invalidates RenderCache via style_fingerprint
+    let mut style_sess = DrawerSession::new(DrawerOptions::default());
+    style_sess.set_tool("single").unwrap();
+    style_sess.handle_pointer(
+        PointerKind::Down,
+        120.0,
+        120.0,
+        120.0,
+        120.0,
+        0,
+        false,
+        false,
+    );
+    style_sess.handle_pointer(PointerKind::Up, 120.0, 120.0, 120.0, 120.0, 0, false, false);
+    let aid = style_sess.scene.atoms[0].id;
+    let _ = style_sess.apply_atom_element(aid, "O");
+    let measure_box = |_text: &str, _font: &str, _sz: i32, _bold: bool| [0.0, 0.0, 14.0, 14.0];
+    let measure_text =
+        |t: &str, fs: f64, _f: &str, _b: bool, _i: bool| (t.len() as f64 * fs * 0.5, fs);
+    let fp1 = style_sess
+        .ensure_render_cache_with_styled_text(measure_box, measure_text)
+        .style_fingerprint;
+    let rev_before = style_sess.style_revision;
+    style_sess.style.atom_font_size_px = 21.0;
+    assert_eq!(style_sess.style_revision, rev_before);
+    let fp2 = style_sess
+        .ensure_render_cache_with_styled_text(measure_box, measure_text)
+        .style_fingerprint;
+    assert_ne!(fp1, fp2);
+
+    // 3. name_cache_by_molblock stays bounded at <= 512 entries across 520 distinct components
+    let mut cache_sess = DrawerSession::new(DrawerOptions::default());
+    cache_sess.scene = SceneSnapshot::empty();
+    for i in 0..520_u64 {
+        let mol = MoleculeId::new(format!("mol-c-{i}"));
+        let a1 = AtomId(i * 2 + 1);
+        let a2 = AtomId(i * 2 + 2);
+        let x0 = (i as f64) * 50.0;
+        cache_sess
+            .scene
+            .atoms
+            .push(AtomNode::carbon(a1, x0, 100.0, mol.clone()));
+        cache_sess
+            .scene
+            .atoms
+            .push(AtomNode::carbon(a2, x0 + 27.0, 100.0, mol));
+        cache_sess
+            .scene
+            .bonds
+            .push(BondEdge::single(BondId(i + 1), a1, a2));
+    }
+    cache_sess.refresh_compound_names();
+    assert_eq!(cache_sess.molecule_names.len(), 520);
+    assert!(
+        cache_sess.name_cache_len() <= 512,
+        "expected name_cache_len <= 512, got {}",
+        cache_sess.name_cache_len()
+    );
+    assert_eq!(cache_sess.name_cache_len(), 8);
+}

@@ -4230,3 +4230,131 @@ fn chain_drag_sticky_buckets_hysteresis_and_terminal_stability() {
         "decisive downward drag +25 deg must switch to downward branch"
     );
 }
+
+#[test]
+fn policy_bundle_fingerprints_and_di_overrides() {
+    let base = EditorPolicy::default();
+    assert_eq!(
+        base.content_fingerprint(),
+        EditorPolicy::default().content_fingerprint()
+    );
+
+    let mut p_hit = base.clone();
+    p_hit.hit_test.atom_radius_px += 1.0;
+    assert_ne!(base.content_fingerprint(), p_hit.content_fingerprint());
+
+    let mut p_chain = base.clone();
+    p_chain.chain_drag.max_bonds = 10;
+    assert_ne!(base.content_fingerprint(), p_chain.content_fingerprint());
+
+    let mut p_ring = base.clone();
+    p_ring.dynamic_ring.ratio_hysteresis = 0.01;
+    assert_ne!(base.content_fingerprint(), p_ring.content_fingerprint());
+
+    let mut p_gest = base.clone();
+    p_gest.gesture.drag_activation_px = 12.0;
+    assert_ne!(base.content_fingerprint(), p_gest.content_fingerprint());
+
+    let mut p_lbl = base.clone();
+    p_lbl.label_ranking.max_suggestions = 3;
+    assert_ne!(base.content_fingerprint(), p_lbl.content_fingerprint());
+
+    // HitTestPolicy tight radius excludes an atom 6 px away when atom_radius_px = 4.0
+    let mut scene = SceneSnapshot::empty();
+    let mol = MoleculeId::new("m1");
+    scene
+        .atoms
+        .push(AtomNode::carbon(AtomId(1), 100.0, 100.0, mol.clone()));
+    let tight = HitTestPolicy {
+        atom_radius_px: 4.0,
+        ..HitTestPolicy::default()
+    };
+    let hover_miss = plan_hover_with_policy(
+        &scene,
+        &DrawingTool::SingleBond,
+        106.0,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+        &tight,
+    );
+    assert_eq!(hover_miss.target_atom_id, None);
+    let wide = HitTestPolicy {
+        atom_radius_px: 12.0,
+        ..HitTestPolicy::default()
+    };
+    let hover_hit = plan_hover_with_policy(
+        &scene,
+        &DrawingTool::SingleBond,
+        106.0,
+        100.0,
+        DEFAULT_BOND_LENGTH,
+        None,
+        &wide,
+    );
+    assert_eq!(hover_hit.target_atom_id, Some(AtomId(1)));
+
+    // ChainDragPolicy max_bonds caps long drag-grow chains
+    let mut chain_policy = ChainDragPolicy {
+        max_bonds: 3,
+        ..ChainDragPolicy::default()
+    };
+    chain_policy.sector_rad = std::f64::consts::PI / 6.0;
+    let chain_plan = plan_drag_grow_bond_with_policy(
+        &SceneSnapshot::empty(),
+        &DrawingTool::SingleBond,
+        0.0,
+        0.0,
+        None,
+        600.0,
+        0.0,
+        DEFAULT_BOND_LENGTH,
+        true,
+        false,
+        None,
+        &chain_policy,
+        &HitTestPolicy::default(),
+    );
+    assert_eq!(chain_plan.segments.len(), 3);
+
+    // DynamicRingPolicy custom bounds + hysteresis override
+    let ring_policy = DynamicRingPolicy {
+        ratio_bounds: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
+        specs: [
+            (3, false),
+            (4, false),
+            (5, false),
+            (6, false),
+            (6, true),
+            (7, false),
+            (8, false),
+        ],
+        ratio_hysteresis: 0.25,
+        min_bond_length_px: 12.0,
+    };
+    let mut bucket = None;
+    assert_eq!(ring_policy.resolve(20.0, 30.0, &mut bucket), (4, false));
+    assert_eq!(bucket, Some(1));
+    // With hysteresis 0.25, ratio 1.15 <= 1.0 + 0.25 stays in bucket 1
+    assert_eq!(ring_policy.resolve(34.5, 30.0, &mut bucket), (4, false));
+
+    // LabelRankingPolicy + canonicalize_label_case + standalone H-first check
+    let custom_rank = LabelRankingPolicy {
+        max_suggestions: 2,
+        prefix_exact_case: 10,
+        short_element_bonus: 0,
+        exact_length_match_bonus: 0,
+        composite_bonus: 200,
+        ..LabelRankingPolicy::default()
+    };
+    let filtered =
+        filter_label_suggestions_with_policy("O", custom_rank.max_suggestions, &custom_rank);
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered[0].kind, SuggestionKind::Composite);
+    assert_eq!(canonicalize_label_case("ome"), Some("OMe"));
+    assert_eq!(canonicalize_label_case("unknown"), None);
+    assert!(is_h_first_standalone_element("O"));
+    assert!(is_h_first_standalone_element("S"));
+    assert!(!is_h_first_standalone_element("C"));
+    assert!(!is_h_first_standalone_element("N"));
+}

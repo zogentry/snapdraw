@@ -37,6 +37,7 @@ use snapdraw_core::model::{
     ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, DoubleOrient, MoleculeId,
     Point, SceneSnapshot, VisualRectNode,
 };
+use snapdraw_core::policy::EditorPolicy;
 use snapdraw_core::registries::{
     AgentBounds, AgentEvent, AppMode, KeymapRegistry, OverlayId, OverlayRegistry, PanelRegistry,
     ThemeRegistry,
@@ -44,8 +45,7 @@ use snapdraw_core::registries::{
 use snapdraw_core::scene::{
     compute_component_properties, connected_components, dist_to_segment,
     reconcile_fragment_ownership, validate_scene_valences, DrawingTool, HoverKind, HoverMode,
-    HoverPlan, RectCorner, RingTemplateGeometry, UndoHistory, HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS,
-    HIT_BOND_DISTANCE, HIT_RECT_BORDER_DISTANCE,
+    HoverPlan, RectCorner, RingTemplateGeometry, UndoHistory,
 };
 use snapdraw_web_ui::chem_naming::{analyze_molecule, MoleculeAnalysis};
 use snapdraw_web_ui::ring_templates::RING_TEMPLATES;
@@ -104,6 +104,7 @@ pub struct DrawerSession {
     pub help_open: bool,
     pub style: EditorStyleSettings,
     pub style_revision: u64,
+    pub policy: EditorPolicy,
     pub settings_open: bool,
     pub text_panel_open: bool,
     pub help_query: String,
@@ -199,6 +200,7 @@ impl DrawerSession {
             help_open: false,
             style: EditorStyleSettings::default(),
             style_revision: 1,
+            policy: options.policy,
             settings_open: false,
             text_panel_open: false,
             help_query: String::new(),
@@ -253,10 +255,11 @@ impl DrawerSession {
         measure_text: impl FnMut(&str, f64, &str, bool, bool) -> (f64, f64),
     ) -> &RenderCache {
         let target_rev = self.cache_revision_key();
+        let style_fp = self.style.content_fingerprint();
         let stale = self
             .render_cache
             .as_ref()
-            .is_none_or(|c| c.revision != target_rev);
+            .is_none_or(|c| c.revision != target_rev || c.style_fingerprint != style_fp);
         if stale {
             self.render_cache = Some(build_render_cache_with_style_and_styled_text(
                 &self.scene,
@@ -350,10 +353,14 @@ impl DrawerSession {
             let analysis = if let Some(cached) = self.name_cache_by_molblock.get(&mol_block) {
                 cached.clone()
             } else {
+                const MAX_NAME_CACHE_ENTRIES: usize = 512;
                 let (atom_inputs, bond_inputs) =
                     component_to_atom_bond_inputs(&exp_atoms, &exp_bonds);
                 let res = analyze_molecule(atom_inputs, bond_inputs);
                 if !res.name.is_empty() {
+                    if self.name_cache_by_molblock.len() >= MAX_NAME_CACHE_ENTRIES {
+                        self.name_cache_by_molblock.clear();
+                    }
                     self.name_cache_by_molblock.insert(mol_block, res.clone());
                 }
                 res
@@ -362,6 +369,12 @@ impl DrawerSession {
         }
 
         self.molecule_names = next_names;
+    }
+
+    /// Number of cached component-analysis entries currently retained in `name_cache_by_molblock`.
+    #[must_use]
+    pub fn name_cache_len(&self) -> usize {
+        self.name_cache_by_molblock.len()
     }
 
     /// True when at least one atom, text annotation, arrow, or rectangle is selected.
@@ -373,11 +386,49 @@ impl DrawerSession {
             || !self.selected_rect_ids.is_empty()
     }
 
-    /// Hit-test visible (non-hidden) arrows within `HIT_ARROW_DISTANCE`.
+    /// Hit-test visible (non-hidden) atoms using [`HitTestPolicy::atom_radius_px`].
+    #[must_use]
+    pub(crate) fn hit_visible_atom_at(
+        &self,
+        wx: f64,
+        wy: f64,
+        exclude_atom_ids: &[AtomId],
+    ) -> Option<&AtomNode> {
+        pointer::hit_visible_atom_within(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            self.policy.hit_test.atom_radius_px,
+            exclude_atom_ids,
+        )
+    }
+
+    /// Hit-test visible (non-hidden) bonds using [`HitTestPolicy::bond_distance_px`].
+    #[must_use]
+    pub(crate) fn hit_visible_bond_at(
+        &self,
+        wx: f64,
+        wy: f64,
+        exclude_bond_id: Option<BondId>,
+        exclude_incident_atom_id: Option<AtomId>,
+    ) -> Option<&BondEdge> {
+        pointer::hit_visible_bond_within(
+            &self.scene,
+            &self.hidden_molecules,
+            wx,
+            wy,
+            self.policy.hit_test.bond_distance_px,
+            exclude_bond_id,
+            exclude_incident_atom_id,
+        )
+    }
+
+    /// Hit-test visible (non-hidden) arrows within `policy.hit_test.arrow_distance_px`.
     #[must_use]
     pub fn hit_arrow_visible(&self, wx: f64, wy: f64) -> Option<String> {
         let mut best: Option<&ArrowNode> = None;
-        let mut best_dist = HIT_ARROW_DISTANCE;
+        let mut best_dist = self.policy.hit_test.arrow_distance_px;
         for arrow in self.scene.arrows.iter().rev() {
             if self.hidden_molecules.contains(&arrow.id) {
                 continue;
@@ -391,11 +442,11 @@ impl DrawerSession {
         best.map(|a| a.id.clone())
     }
 
-    /// Hit-test visible (non-hidden) visual rectangle borders (excluding interiors) within `HIT_RECT_BORDER_DISTANCE`.
+    /// Hit-test visible (non-hidden) visual rectangle borders (excluding interiors) within `policy.hit_test.rect_border_distance_px`.
     #[must_use]
     pub fn hit_rect_border_visible(&self, wx: f64, wy: f64) -> Option<String> {
         let mut best: Option<&VisualRectNode> = None;
-        let mut best_dist = HIT_RECT_BORDER_DISTANCE;
+        let mut best_dist = self.policy.hit_test.rect_border_distance_px;
         for rect in self.scene.rects.iter().rev() {
             if self.hidden_molecules.contains(&rect.id) {
                 continue;
@@ -841,27 +892,34 @@ impl DrawerSession {
     }
 
     pub fn zoom_in(&mut self) {
-        let next = (self.camera.scale * 1.25).clamp(0.25, 4.0);
+        let g = &self.policy.gesture;
+        let next = (self.camera.scale * g.zoom_step_in).clamp(g.zoom_min, g.zoom_max);
         let adj = next / self.camera.scale.max(1e-6);
         self.camera
             .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, adj);
     }
 
     pub fn zoom_out(&mut self) {
-        let next = (self.camera.scale * 0.8).clamp(0.25, 4.0);
+        let g = &self.policy.gesture;
+        let next = (self.camera.scale * g.zoom_step_out).clamp(g.zoom_min, g.zoom_max);
         let adj = next / self.camera.scale.max(1e-6);
         self.camera
             .zoom_at(self.camera.width * 0.5, self.camera.height * 0.5, adj);
     }
 
     /// Handle canvas wheel input:
-    /// - `ctrl_or_meta == true`: zoom around screen point `(sx, sy)` clamped `[0.25, 4.0]`
+    /// - `ctrl_or_meta == true`: zoom around screen point `(sx, sy)` clamped `[zoom_min, zoom_max]`
     /// - `ctrl_or_meta == false`: pan via `camera.pan_by(-dx, -dy)`
     pub fn handle_wheel(&mut self, sx: f64, sy: f64, dx: f64, dy: f64, ctrl_or_meta: bool) {
         if ctrl_or_meta {
             if dy.is_finite() && dy.abs() > 1e-9 {
-                let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
-                let next = (self.camera.scale * factor).clamp(0.25, 4.0);
+                let g = &self.policy.gesture;
+                let factor = if dy < 0.0 {
+                    g.wheel_zoom_factor
+                } else {
+                    1.0 / g.wheel_zoom_factor
+                };
+                let next = (self.camera.scale * factor).clamp(g.zoom_min, g.zoom_max);
                 let adj = next / self.camera.scale.max(1e-6);
                 self.camera.zoom_at(sx, sy, adj);
             }
@@ -980,17 +1038,8 @@ impl DrawerSession {
                 })
             })
             .or_else(|| {
-                self.last_pointer_world.and_then(|p| {
-                    pointer::hit_visible_atom(
-                        &self.scene,
-                        &self.hidden_molecules,
-                        p.x,
-                        p.y,
-                        HIT_ATOM_RADIUS,
-                        &[],
-                    )
-                    .map(|a| a.id)
-                })
+                self.last_pointer_world
+                    .and_then(|p| self.hit_visible_atom_at(p.x, p.y, &[]).map(|a| a.id))
             })
     }
 
@@ -1004,18 +1053,8 @@ impl DrawerSession {
             .target_bond_id
             .filter(|bid| self.scene.bonds.iter().any(|b| b.id == *bid))
             .or_else(|| {
-                self.last_pointer_world.and_then(|p| {
-                    pointer::hit_visible_bond(
-                        &self.scene,
-                        &self.hidden_molecules,
-                        p.x,
-                        p.y,
-                        HIT_BOND_DISTANCE,
-                        None,
-                        None,
-                    )
-                    .map(|b| b.id)
-                })
+                self.last_pointer_world
+                    .and_then(|p| self.hit_visible_bond_at(p.x, p.y, None, None).map(|b| b.id))
             })
     }
 

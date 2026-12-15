@@ -3,6 +3,7 @@ use snapdraw_core::experiment::{ExperimentMoleculeSync, GramsPerMol};
 use snapdraw_core::model::{
     ArrowNode, AtomId, BondId, CoreError, MoleculeId, Point, SceneSnapshot, VisualRectNode,
 };
+use snapdraw_core::policy::EditorPolicy;
 use snapdraw_core::registries::{AgentBounds, AppMode, OverlayId};
 use snapdraw_core::scene::{ArrowEndpoint, ChainDragSticky, HoverPlan, RectCorner};
 use std::collections::HashMap;
@@ -133,6 +134,7 @@ pub struct DrawerOptions {
     pub enabled_overlays: Option<Vec<OverlayId>>,
     pub initial_width: f64,
     pub initial_height: f64,
+    pub policy: EditorPolicy,
 }
 
 impl Default for DrawerOptions {
@@ -147,6 +149,7 @@ impl Default for DrawerOptions {
             enabled_overlays: None,
             initial_width: 800.0,
             initial_height: 520.0,
+            policy: EditorPolicy::default(),
         }
     }
 }

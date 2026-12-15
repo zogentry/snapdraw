@@ -4,7 +4,7 @@ use snapdraw_core::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
 use snapdraw_core::model::{ArrowKind, ArrowNode, AtomNode, Point, TextNode, VisualRectNode};
-use snapdraw_core::scene::{HoverPlan, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE};
+use snapdraw_core::scene::HoverPlan;
 
 pub(super) struct VisualRectSpec {
     pub x: f64,
@@ -509,15 +509,8 @@ impl DrawerSession {
     /// Handle canvas double-click (`true` if a connected component was selected or an existing
     /// text annotation opened inline editing).
     pub fn handle_double_click(&mut self, wx: f64, wy: f64) -> bool {
-        if let Some(atom) = super::pointer::hit_visible_atom(
-            &self.scene,
-            &self.hidden_molecules,
-            wx,
-            wy,
-            HIT_ATOM_RADIUS,
-            &[],
-        ) {
-            let comp = self.connected_component_of(atom.id);
+        if let Some(atom_id) = self.hit_visible_atom_at(wx, wy, &[]).map(|a| a.id) {
+            let comp = self.connected_component_of(atom_id);
             self.select_atoms(&comp);
             self.hovered_mol_id = None;
             self.hovered_text_id = None;
@@ -528,16 +521,8 @@ impl DrawerSession {
         if let Some(tid) = self.hit_text(wx, wy) {
             return self.open_text_editor_for(&tid);
         }
-        if let Some(bond) = super::pointer::hit_visible_bond(
-            &self.scene,
-            &self.hidden_molecules,
-            wx,
-            wy,
-            HIT_BOND_DISTANCE,
-            None,
-            None,
-        ) {
-            let comp = self.connected_component_of(bond.a);
+        if let Some(bond_a) = self.hit_visible_bond_at(wx, wy, None, None).map(|b| b.a) {
+            let comp = self.connected_component_of(bond_a);
             self.select_atoms(&comp);
             self.hovered_mol_id = None;
             self.hovered_text_id = None;
@@ -849,18 +834,20 @@ impl DrawerSession {
             .stroke_width
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.5, 12.0));
+        let min_sz = self.policy.gesture.min_shape_size_px;
+        let max_sz = self.policy.gesture.max_shape_size_px;
         let clean_w = patch
             .width
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(16.0, 4000.0));
+            .map(|v| v.clamp(min_sz, max_sz));
         let clean_h = patch
             .height
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(16.0, 4000.0));
+            .map(|v| v.clamp(min_sz, max_sz));
         let clean_len = patch
             .arrow_length
             .filter(|v| v.is_finite())
-            .map(|v| v.clamp(16.0, 4000.0));
+            .map(|v| v.clamp(min_sz, max_sz));
 
         let mut draft = self.scene.clone();
         let mut changed = false;
