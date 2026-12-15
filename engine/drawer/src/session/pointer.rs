@@ -1,7 +1,8 @@
 use super::{
     DragGrowKind, DragGrowState, DrawerSession, HoveredShapeHandle, InteractionState,
-    PendingDuplicateDragSession, PendingDuplicateTarget, SavedSelection, SelectionDragSession,
-    SelectionMode, ShapeHandleDragSession, ShapeHandleTarget, TextDragSession,
+    PendingDuplicateDragSession, PendingDuplicateTarget, PendingShiftDragSession,
+    PendingShiftTarget, SavedSelection, SelectionDragSession, SelectionMode,
+    ShapeHandleDragSession, ShapeHandleTarget, TextDragSession,
 };
 use crate::render_cache::RenderCache;
 use snapdraw_core::model::{
@@ -152,6 +153,16 @@ impl DrawerSession {
             {
                 return HoverPlan::empty();
             }
+        }
+        if atom.is_none()
+            && bond.is_none()
+            && self.has_any_selection()
+            && !matches!(
+                self.active_tool.as_str(),
+                "eraser" | "pan" | "select" | "lasso"
+            )
+        {
+            return HoverPlan::empty();
         }
         if self.active_tool == "arrow" {
             if atom.is_some() || bond.is_some() {
@@ -460,8 +471,9 @@ impl DrawerSession {
         let raw = match &self.interaction {
             InteractionState::Marquee {
                 rect: [x1, y1, x2, y2],
+                ..
             } => box_select(&self.scene, *x1, *y1, *x2, *y2),
-            InteractionState::Lasso { points } => Self::lasso_poly_points(points)
+            InteractionState::Lasso { points, .. } => Self::lasso_poly_points(points)
                 .map_or_else(Vec::new, |poly| lasso_select(&self.scene, &poly)),
             _ => Vec::new(),
         };
@@ -471,8 +483,8 @@ impl DrawerSession {
     #[must_use]
     pub fn texts_inside_drag_selection(&self) -> Vec<String> {
         match &self.interaction {
-            InteractionState::Marquee { rect } => self.texts_in_rect(*rect),
-            InteractionState::Lasso { points } => self.texts_in_lasso(points),
+            InteractionState::Marquee { rect, .. } => self.texts_in_rect(*rect),
+            InteractionState::Lasso { points, .. } => self.texts_in_lasso(points),
             _ => Vec::new(),
         }
     }
@@ -480,8 +492,8 @@ impl DrawerSession {
     #[must_use]
     pub fn arrows_inside_drag_selection(&self) -> Vec<String> {
         match &self.interaction {
-            InteractionState::Marquee { rect } => self.arrows_in_rect(*rect),
-            InteractionState::Lasso { points } => self.arrows_in_lasso(points),
+            InteractionState::Marquee { rect, .. } => self.arrows_in_rect(*rect),
+            InteractionState::Lasso { points, .. } => self.arrows_in_lasso(points),
             _ => Vec::new(),
         }
     }
@@ -489,8 +501,8 @@ impl DrawerSession {
     #[must_use]
     pub fn rects_inside_drag_selection(&self) -> Vec<String> {
         match &self.interaction {
-            InteractionState::Marquee { rect } => self.rects_in_rect(*rect),
-            InteractionState::Lasso { points } => self.rects_in_lasso(points),
+            InteractionState::Marquee { rect, .. } => self.rects_in_rect(*rect),
+            InteractionState::Lasso { points, .. } => self.rects_in_lasso(points),
             _ => Vec::new(),
         }
     }
@@ -813,7 +825,7 @@ impl DrawerSession {
         match kind {
             super::PointerKind::Move => self.handle_pointer_move(sx, sy, wx, wy, shift),
             super::PointerKind::Up | super::PointerKind::Cancel => {
-                self.handle_pointer_release(kind, wx, wy, shift);
+                self.handle_pointer_release(kind, wx, wy, shift, ctrl_or_meta);
             }
             super::PointerKind::Down => {
                 self.handle_pointer_down(
@@ -949,6 +961,55 @@ impl DrawerSession {
             }
             return true;
         }
+        if let InteractionState::PendingShiftDrag(ps) = &self.interaction {
+            if (wx - ps.start_x).hypot(wy - ps.start_y) < self.policy.gesture.drag_activation_px {
+                return true;
+            }
+            let ps = ps.clone();
+            let cancel_sel = if !ps.was_selected {
+                Some(SavedSelection {
+                    atom_ids: self.selected_atom_ids.iter().copied().collect(),
+                    text_ids: self.selected_text_ids.iter().cloned().collect(),
+                    arrow_ids: self.selected_arrow_ids.iter().cloned().collect(),
+                    rect_ids: self.selected_rect_ids.iter().cloned().collect(),
+                })
+            } else {
+                None
+            };
+            if !ps.was_selected {
+                match &ps.target {
+                    PendingShiftTarget::Atom(aid) => {
+                        self.handle_modifier_atom_click(*aid, true, false);
+                    }
+                    PendingShiftTarget::Bond(a, _) => {
+                        self.handle_modifier_atom_click(*a, true, false);
+                    }
+                    PendingShiftTarget::Text(tid) => {
+                        self.handle_modifier_text_click(tid, true, false);
+                    }
+                    PendingShiftTarget::Arrow(aid) => {
+                        self.handle_modifier_shape_click(aid, true, true, false);
+                    }
+                    PendingShiftTarget::Rect(rid) => {
+                        self.handle_modifier_shape_click(rid, false, true, false);
+                    }
+                }
+            }
+            self.begin_selection_drag_with_cancel(ps.start_x, ps.start_y, cancel_sel);
+            if let InteractionState::SelectionDrag(sel_drag) = &mut self.interaction {
+                step_selection_drag(
+                    sel_drag,
+                    &mut self.scene,
+                    &mut self.scene_revision,
+                    &mut self.render_cache,
+                    wx,
+                    wy,
+                    true,
+                    &self.policy.gesture,
+                );
+            }
+            return true;
+        }
         let tpl_geom = self.template_geometry();
         let drag_activation_px = self.policy.gesture.drag_activation_px;
         let lasso_spacing_px = self.policy.gesture.lasso_point_spacing_px;
@@ -992,28 +1053,33 @@ impl DrawerSession {
                 );
                 true
             }
-            InteractionState::PendingEmptyCanvasDrag { start } => {
+            InteractionState::PendingEmptyCanvasDrag {
+                start, additive, ..
+            } => {
                 let origin = *start;
+                let additive = *additive;
                 if (wx - origin.x).hypot(wy - origin.y) >= drag_activation_px {
                     self.hover = HoverPlan::empty();
                     self.interaction = if uses_lasso {
                         InteractionState::Lasso {
                             points: vec![origin.x, origin.y, wx, wy],
+                            additive,
                         }
                     } else {
                         InteractionState::Marquee {
                             rect: [origin.x, origin.y, wx, wy],
+                            additive,
                         }
                     };
                 }
                 true
             }
-            InteractionState::Marquee { rect } => {
+            InteractionState::Marquee { rect, .. } => {
                 rect[2] = wx;
                 rect[3] = wy;
                 true
             }
-            InteractionState::Lasso { points } => {
+            InteractionState::Lasso { points, .. } => {
                 let n = points.len();
                 if n >= 2 && (wx - points[n - 2]).hypot(wy - points[n - 1]) >= lasso_spacing_px {
                     points.push(wx);
@@ -1075,7 +1141,7 @@ impl DrawerSession {
             }
             InteractionState::Idle
             | InteractionState::PendingDuplicateDrag(_)
-            | InteractionState::PendingTextCreate { .. }
+            | InteractionState::PendingShiftDrag(_)
             | InteractionState::Rotating(_) => false,
         }
     }
@@ -1121,7 +1187,14 @@ impl DrawerSession {
         }
     }
 
-    fn handle_pointer_release(&mut self, kind: super::PointerKind, wx: f64, wy: f64, shift: bool) {
+    fn handle_pointer_release(
+        &mut self,
+        kind: super::PointerKind,
+        wx: f64,
+        wy: f64,
+        shift: bool,
+        ctrl_or_meta: bool,
+    ) {
         if matches!(
             self.interaction,
             InteractionState::Idle | InteractionState::Rotating(_)
@@ -1134,15 +1207,21 @@ impl DrawerSession {
             InteractionState::Panning { .. } => {
                 self.refresh_idle_hover_targets(wx, wy);
             }
-            InteractionState::PendingEmptyCanvasDrag { start } => {
+            InteractionState::PendingEmptyCanvasDrag {
+                start,
+                had_selection_on_down,
+                additive,
+            } => {
                 if is_up {
-                    if self.active_tool == "eraser" && self.has_any_selection() {
+                    if self.active_tool == "eraser" && had_selection_on_down {
                         self.delete_selected_atoms();
-                    } else {
+                    } else if !had_selection_on_down && !additive {
                         self.commit_single_click(start.x, start.y);
                     }
                 }
-                self.refresh_idle_hover_targets(wx, wy);
+                if !self.text_editor_open {
+                    self.refresh_idle_hover_targets(wx, wy);
+                }
             }
             InteractionState::PendingDuplicateDrag(pd) => {
                 if is_up && pd.ctrl_or_meta {
@@ -1175,15 +1254,32 @@ impl DrawerSession {
                 }
                 self.refresh_idle_hover_targets(wx, wy);
             }
+            InteractionState::PendingShiftDrag(ps) => {
+                if is_up {
+                    match ps.target {
+                        PendingShiftTarget::Atom(aid) => {
+                            self.handle_modifier_atom_click(aid, true, false);
+                        }
+                        PendingShiftTarget::Bond(a, _) => {
+                            self.handle_modifier_atom_click(a, true, false);
+                        }
+                        PendingShiftTarget::Text(tid) => {
+                            self.handle_modifier_text_click(&tid, true, false);
+                        }
+                        PendingShiftTarget::Arrow(aid) => {
+                            self.handle_modifier_shape_click(&aid, true, true, false);
+                        }
+                        PendingShiftTarget::Rect(rid) => {
+                            self.handle_modifier_shape_click(&rid, false, true, false);
+                        }
+                    }
+                }
+                self.refresh_idle_hover_targets(wx, wy);
+            }
             InteractionState::TextDrag(td) => {
                 self.finish_text_drag(td, is_up);
                 if !self.text_editor_open {
                     self.refresh_idle_hover_targets(wx, wy);
-                }
-            }
-            InteractionState::PendingTextCreate { at } => {
-                if is_up {
-                    self.open_text_editor_at(at.x, at.y);
                 }
             }
             InteractionState::SelectionDrag(sd) => {
@@ -1195,7 +1291,7 @@ impl DrawerSession {
                 self.refresh_idle_hover_targets(wx, wy);
             }
             InteractionState::DragGrow(drag) => self.finish_drag_grow(drag, is_up, wx, wy),
-            InteractionState::Marquee { rect } => {
+            InteractionState::Marquee { rect, additive } => {
                 if is_up {
                     let enclosed_atoms =
                         box_select(&self.scene, rect[0], rect[1], rect[2], rect[3]);
@@ -1207,12 +1303,12 @@ impl DrawerSession {
                         enclosed_texts,
                         enclosed_arrows,
                         enclosed_rects,
-                        shift,
+                        additive || shift || ctrl_or_meta,
                     );
                 }
                 self.refresh_idle_hover_targets(wx, wy);
             }
-            InteractionState::Lasso { points } => {
+            InteractionState::Lasso { points, additive } => {
                 if is_up {
                     let enclosed_atoms = Self::lasso_poly_points(&points)
                         .map_or_else(Vec::new, |poly| lasso_select(&self.scene, &poly));
@@ -1224,7 +1320,7 @@ impl DrawerSession {
                         enclosed_texts,
                         enclosed_arrows,
                         enclosed_rects,
-                        shift,
+                        additive || shift || ctrl_or_meta,
                     );
                 }
                 self.refresh_idle_hover_targets(wx, wy);
@@ -1367,9 +1463,15 @@ impl DrawerSession {
             && self.hit_text(wx, wy).is_none()
             && !eraser_hits_shape
         {
+            let had_selection_on_down = self.has_any_selection();
+            if had_selection_on_down && self.active_tool != "eraser" {
+                self.clear_selection();
+            }
             self.hover = HoverPlan::empty();
             self.interaction = InteractionState::PendingEmptyCanvasDrag {
                 start: Point::new(wx, wy),
+                had_selection_on_down,
+                additive: false,
             };
             return;
         }
@@ -1451,6 +1553,17 @@ impl DrawerSession {
                     });
                 return true;
             }
+            if shift && !ctrl_or_meta && !alt {
+                let was_selected = self.selected_atom_ids.contains(&atom_id);
+                self.hover = HoverPlan::empty();
+                self.interaction = InteractionState::PendingShiftDrag(PendingShiftDragSession {
+                    start_x: wx,
+                    start_y: wy,
+                    target: PendingShiftTarget::Atom(atom_id),
+                    was_selected,
+                });
+                return true;
+            }
             if has_select_or_mod {
                 self.handle_select_atom_down(atom_id, wx, wy, shift, ctrl_or_meta);
                 return true;
@@ -1472,6 +1585,17 @@ impl DrawerSession {
                         ctrl_or_meta,
                         shift,
                     });
+                return true;
+            }
+            if shift && !ctrl_or_meta && !alt {
+                let was_selected = self.selected_text_ids.contains(&text_id);
+                self.hover = HoverPlan::empty();
+                self.interaction = InteractionState::PendingShiftDrag(PendingShiftDragSession {
+                    start_x: wx,
+                    start_y: wy,
+                    target: PendingShiftTarget::Text(text_id),
+                    was_selected,
+                });
                 return true;
             }
             if has_select_or_mod {
@@ -1509,6 +1633,17 @@ impl DrawerSession {
                     });
                 return true;
             }
+            if shift && !ctrl_or_meta && !alt {
+                let was_selected = self.selected_arrow_ids.contains(&arrow_id);
+                self.hover = HoverPlan::empty();
+                self.interaction = InteractionState::PendingShiftDrag(PendingShiftDragSession {
+                    start_x: wx,
+                    start_y: wy,
+                    target: PendingShiftTarget::Arrow(arrow_id),
+                    was_selected,
+                });
+                return true;
+            }
             if has_select_or_mod {
                 self.handle_select_shape_down(arrow_id, true, wx, wy, shift, ctrl_or_meta);
                 return true;
@@ -1530,6 +1665,17 @@ impl DrawerSession {
                         ctrl_or_meta,
                         shift,
                     });
+                return true;
+            }
+            if shift && !ctrl_or_meta && !alt {
+                let was_selected = self.selected_rect_ids.contains(&rect_id);
+                self.hover = HoverPlan::empty();
+                self.interaction = InteractionState::PendingShiftDrag(PendingShiftDragSession {
+                    start_x: wx,
+                    start_y: wy,
+                    target: PendingShiftTarget::Rect(rect_id),
+                    was_selected,
+                });
                 return true;
             }
             if has_select_or_mod {
@@ -1558,6 +1704,18 @@ impl DrawerSession {
                     });
                 return true;
             }
+            if shift && !ctrl_or_meta && !alt {
+                let was_selected = self.selected_atom_ids.contains(&bond.a)
+                    && self.selected_atom_ids.contains(&bond.b);
+                self.hover = HoverPlan::empty();
+                self.interaction = InteractionState::PendingShiftDrag(PendingShiftDragSession {
+                    start_x: wx,
+                    start_y: wy,
+                    target: PendingShiftTarget::Bond(bond.a, bond.b),
+                    was_selected,
+                });
+                return true;
+            }
             if has_select_or_mod {
                 self.handle_select_bond_down(bond.a, bond.b, wx, wy, shift, ctrl_or_meta);
                 return true;
@@ -1571,15 +1729,18 @@ impl DrawerSession {
             }
             return false;
         }
-        if is_select_tool || shift {
+        if is_select_tool || shift || ctrl_or_meta {
+            let additive = shift || ctrl_or_meta;
             self.hover = HoverPlan::empty();
             self.interaction = if self.uses_lasso_selection() {
                 InteractionState::Lasso {
                     points: vec![wx, wy],
+                    additive,
                 }
             } else {
                 InteractionState::Marquee {
                     rect: [wx, wy, wx, wy],
+                    additive,
                 }
             };
             return true;
@@ -1597,7 +1758,7 @@ impl DrawerSession {
     ) {
         if shift || ctrl_or_meta {
             self.handle_modifier_atom_click(atom_id, shift, ctrl_or_meta);
-            if shift && self.selected_atom_ids.contains(&atom_id) {
+            if self.selected_atom_ids.contains(&atom_id) {
                 self.begin_selection_drag(wx, wy);
             }
             return;
@@ -1624,17 +1785,23 @@ impl DrawerSession {
         ctrl_or_meta: bool,
     ) {
         if ctrl_or_meta {
-            if self.selected_atom_ids.contains(&a) && self.selected_atom_ids.contains(&b) {
-                self.selected_atom_ids.remove(&a);
-                self.selected_atom_ids.remove(&b);
-            } else {
-                self.selected_atom_ids.insert(a);
-                self.selected_atom_ids.insert(b);
-            }
+            let added =
+                if self.selected_atom_ids.contains(&a) && self.selected_atom_ids.contains(&b) {
+                    self.selected_atom_ids.remove(&a);
+                    self.selected_atom_ids.remove(&b);
+                    false
+                } else {
+                    self.selected_atom_ids.insert(a);
+                    self.selected_atom_ids.insert(b);
+                    true
+                };
             if self.selected_atom_ids.is_empty() && self.selected_text_ids.is_empty() {
                 self.custom_pivot = None;
             }
             self.selection_version = self.selection_version.wrapping_add(1);
+            if added {
+                self.begin_selection_drag(wx, wy);
+            }
             return;
         }
         if shift {
@@ -1667,7 +1834,7 @@ impl DrawerSession {
     ) {
         if shift || ctrl_or_meta {
             self.handle_modifier_text_click(&text_id, shift, ctrl_or_meta);
-            if shift && self.selected_text_ids.contains(&text_id) {
+            if self.selected_text_ids.contains(&text_id) {
                 self.begin_selection_drag(wx, wy);
             }
             return;
@@ -1700,7 +1867,7 @@ impl DrawerSession {
             } else {
                 self.selected_rect_ids.contains(&shape_id)
             };
-            if shift && now_selected {
+            if now_selected {
                 self.begin_selection_drag(wx, wy);
             }
             return;
@@ -1749,14 +1916,6 @@ impl DrawerSession {
                 });
                 return true;
             }
-        }
-        if self.has_dom_text_editor {
-            self.clear_selection();
-            self.hover = HoverPlan::empty();
-            self.interaction = InteractionState::PendingTextCreate {
-                at: Point::new(wx, wy),
-            };
-            return true;
         }
         false
     }

@@ -13,7 +13,7 @@ use crate::session::{
     StoichiometricFragmentSummary,
 };
 #[cfg(target_arch = "wasm32")]
-use crate::session::{InteractionState, OverlayRequest, SelectionMode};
+use crate::session::{OverlayRequest, SelectionMode};
 use serde_json::{json, Value};
 use snapdraw_core::codec::{ChemicalCodec, ChemicalFormat, CodecDescriptor, EncodeOptions};
 use snapdraw_core::experiment::ExperimentMoleculeSync;
@@ -1307,9 +1307,6 @@ impl SnapChemDrawer {
                     let mut sess = d_tcan.inner.session.borrow_mut();
                     sess.text_editor_open = false;
                     sess.active_editing_text_id = None;
-                    if matches!(sess.interaction, InteractionState::PendingTextCreate { .. }) {
-                        sess.interaction = InteractionState::Idle;
-                    }
                 }
                 if let Some(dom) = d_tcan.inner.dom.borrow_mut().as_mut() {
                     dom.close_text_editor();

@@ -336,6 +336,26 @@ pub struct PendingDuplicateDragSession {
     pub shift: bool,
 }
 
+/// Target under the pointer when pressing down with `Shift` on an atom/bond/text/arrow/rect.
+#[derive(Debug, Clone)]
+pub enum PendingShiftTarget {
+    Atom(AtomId),
+    Bond(AtomId, AtomId),
+    Text(String),
+    Arrow(String),
+    Rect(String),
+}
+
+/// Deferred Shift-click vs. Shift-drag session waiting for the movement threshold so
+/// static `Shift+Click` toggles on release while `Shift+Drag` translates axis-locked.
+#[derive(Debug, Clone)]
+pub struct PendingShiftDragSession {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub target: PendingShiftTarget,
+    pub was_selected: bool,
+}
+
 /// Active selected-items translation drag committed atomically on release.
 #[derive(Debug, Clone)]
 pub struct SelectionDragSession {
@@ -501,20 +521,22 @@ pub enum InteractionState {
     },
     PendingEmptyCanvasDrag {
         start: Point,
+        had_selection_on_down: bool,
+        additive: bool,
     },
     Marquee {
         rect: [f64; 4],
+        additive: bool,
     },
     Lasso {
         points: Vec<f64>,
+        additive: bool,
     },
     DragGrow(DragGrowState),
     PendingDuplicateDrag(PendingDuplicateDragSession),
+    PendingShiftDrag(PendingShiftDragSession),
     SelectionDrag(SelectionDragSession),
     TextDrag(TextDragSession),
-    PendingTextCreate {
-        at: Point,
-    },
     Rotating(RotateSession),
     ShapeHandleDrag(ShapeHandleDragSession),
 }
@@ -533,7 +555,7 @@ impl InteractionState {
     #[must_use]
     pub const fn marquee_rect(&self) -> Option<[f64; 4]> {
         match self {
-            Self::Marquee { rect } => Some(*rect),
+            Self::Marquee { rect, .. } => Some(*rect),
             _ => None,
         }
     }
@@ -541,7 +563,7 @@ impl InteractionState {
     #[must_use]
     pub fn lasso_points(&self) -> Option<&[f64]> {
         match self {
-            Self::Lasso { points } => Some(points.as_slice()),
+            Self::Lasso { points, .. } => Some(points.as_slice()),
             _ => None,
         }
     }
@@ -580,9 +602,9 @@ impl InteractionState {
             Self::Lasso { .. } => "lasso",
             Self::DragGrow(_) => "drag-grow",
             Self::PendingDuplicateDrag(_) => "pending-duplicate-drag",
+            Self::PendingShiftDrag(_) => "pending-shift-drag",
             Self::SelectionDrag(_) => "selection-drag",
             Self::TextDrag(_) => "text-drag",
-            Self::PendingTextCreate { .. } => "pending-text-create",
             Self::Rotating(_) => "rotating",
             Self::ShapeHandleDrag(_) => "shape-handle-drag",
         }

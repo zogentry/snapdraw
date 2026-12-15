@@ -145,11 +145,18 @@ try {
   assert.ok((await countUnderglowPixels()) > 50, 'underglow must stay visible after selected-item drag');
   await page.keyboard.press(`${mod}+z`);
 
-  // Place a second ring at top-left, re-select ONLY caffeine via sidebar row, and verify pressing an UNSELECTED atom clears selection on pointer-down
+  // Place a second ring at top-left (1st click on empty canvas clears selection ONLY with suppressed hover, 2nd click places ring),
+  // re-select ONLY caffeine via sidebar row, and verify pressing an UNSELECTED atom clears selection on pointer-down
   await page.locator('[data-tool="ring-6"]').click();
+  await page.mouse.move(stageBox.x + 90, stageBox.y + 90);
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).mode, 'none');
+  await page.mouse.click(stageBox.x + 90, stageBox.y + 90);
+  const afterClearRingClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterClearRingClick.selectedAtomIds.length, 0, '1st empty-canvas ring click while selected must clear selection');
+  assert.equal(afterClearRingClick.atoms.length, 14, '1st empty-canvas click must clear selection ONLY without placing a ring');
   await page.mouse.click(stageBox.x + 90, stageBox.y + 90);
   const afterRingPlace = await page.evaluate(() => window.snapdraw.snapshot());
-  assert.equal(afterRingPlace.selectedAtomIds.length, 0, 'ring click on empty canvas must clear selection');
+  assert.equal(afterRingPlace.selectedAtomIds.length, 0, '2nd ring click places ring with cleared selection');
   assert.equal(afterRingPlace.atoms.length, 20, 'caffeine + cyclohexane = 20 atoms');
 
   await page.locator('[data-testid^="canvas-item-row-"]').first().click();
@@ -3501,6 +3508,96 @@ try {
   assert.equal((await page.evaluate(() => window.snapdraw.hover())).segmentCount, 3);
   await page.mouse.up();
   assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 5);
+
+  // 23. Canonical Target Area x Gesture Matrix parity (PR #28)
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.chain', { length: 1, x: 180, y: 200, angleDeg: 0 });
+    window.snapdraw.execute('draw.chain', { length: 1, x: 320, y: 200, angleDeg: 0 });
+  });
+
+  // 23a. Text tool empty-canvas drag selects atoms via Marquee WITHOUT opening DOM text editor
+  await page.locator('[data-tool="text"]').click();
+  await page.mouse.move(canvasBox.x + 150, canvasBox.y + 170);
+  await page.mouse.down();
+  await page.mouse.move(canvasBox.x + 240, canvasBox.y + 230, { steps: 5 });
+  await page.mouse.up();
+  assert.equal(
+    await page.getByTestId('text-annotation-input').count(),
+    0,
+    'dragging on empty canvas in text tool must NOT open DOM text editor',
+  );
+  const afterTextMarquee = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterTextMarquee.selectedAtomIds.length, 2, 'dragging on empty canvas in text tool must box-select first ethane');
+
+  // 23b. Empty-canvas click with active selection in drawing tool clears selection ONLY and suppresses hover
+  await page.locator('[data-tool="single"]').click();
+  await page.mouse.move(canvasBox.x + 120, canvasBox.y + 340);
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).mode, 'none');
+  await page.mouse.click(canvasBox.x + 120, canvasBox.y + 340);
+  const afterFirstClearClick = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterFirstClearClick.selectedAtomIds.length, 0, '1st empty click clears selection ONLY');
+  assert.equal(afterFirstClearClick.atoms.length, 4, '1st empty click must not draw a new bond');
+  await page.mouse.move(canvasBox.x + 120, canvasBox.y + 340);
+  assert.equal((await page.evaluate(() => window.snapdraw.hover())).mode, 'blank');
+  await page.mouse.click(canvasBox.x + 120, canvasBox.y + 340);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).atoms.length, 6, '2nd empty click draws ethane');
+  await page.keyboard.press(`${mod}+z`);
+
+  // 23c. Cmd/Ctrl+drag on empty canvas adds second ethane via additive Marquee without drawing
+  const selAtoms23 = (await page.evaluate(() => window.snapdraw.snapshot())).atoms;
+  await page.keyboard.down('Shift');
+  await page.mouse.click(selAtoms23[0].screenX, selAtoms23[0].screenY);
+  await page.keyboard.up('Shift');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 2);
+  await page.keyboard.down(mod);
+  await page.mouse.move(canvasBox.x + 290, canvasBox.y + 170);
+  await page.mouse.down();
+  await page.mouse.move(canvasBox.x + 380, canvasBox.y + 230, { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.up(mod);
+  const afterCmdMarquee = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterCmdMarquee.selectedAtomIds.length, 4, 'Cmd/Ctrl+drag on empty canvas must add second ethane to selection');
+  assert.equal(afterCmdMarquee.atoms.length, 4, 'Cmd/Ctrl+drag on empty canvas must not add atoms');
+
+  // 23d. Cmd/Ctrl+drag on unselected atom adds it and immediately stretch-drags without dragging siblings
+  await page.evaluate(() => window.snapdraw.execute('selection.set', { clear: true }));
+  const atoms23d = (await page.evaluate(() => window.snapdraw.snapshot())).atoms;
+  await page.keyboard.down(mod);
+  await page.mouse.click(atoms23d[0].screenX, atoms23d[0].screenY);
+  const unselA3 = atoms23d[3];
+  await page.mouse.move(unselA3.screenX, unselA3.screenY);
+  await page.mouse.down();
+  await page.mouse.move(unselA3.screenX, unselA3.screenY + 30, { steps: 4 });
+  await page.mouse.up();
+  await page.keyboard.up(mod);
+  const afterCmdDrag = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterCmdDrag.selectedAtomIds.length, 2, 'Cmd/Ctrl+drag unselected atom keeps prior selection + adds dragged atom');
+  assert.ok(afterCmdDrag.atoms[3].y > atoms23d[3].y + 20, 'Cmd/Ctrl+drag on unselected atom must translate it immediately');
+  assert.ok(Math.abs(afterCmdDrag.atoms[2].y - atoms23d[2].y) < 1e-3, 'unselected partner of stretched bond stays anchored');
+  await page.keyboard.press(`${mod}+z`);
+
+  // 23e. Thresholded PendingShiftDrag: Shift+drag selected component moves axis-locked WITHOUT deselecting;
+  //      static Shift+click toggles component off
+  await page.evaluate(() => window.snapdraw.execute('selection.set', { clear: true }));
+  const atoms23e = (await page.evaluate(() => window.snapdraw.snapshot())).atoms;
+  await page.keyboard.down('Shift');
+  await page.mouse.click(atoms23e[0].screenX, atoms23e[0].screenY);
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 2, 'static Shift+click selects component');
+  await page.mouse.move(atoms23e[0].screenX, atoms23e[0].screenY);
+  await page.mouse.down();
+  await page.mouse.move(atoms23e[0].screenX + 40, atoms23e[0].screenY + 8, { steps: 4 });
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  const afterShiftDrag = await page.evaluate(() => window.snapdraw.snapshot());
+  assert.equal(afterShiftDrag.selectedAtomIds.length, 2, 'Shift+drag on already-selected atom must preserve selection');
+  assert.ok(afterShiftDrag.atoms[0].x > atoms23e[0].x + 25, 'Shift+drag translates along horizontal axis');
+  assert.ok(Math.abs(afterShiftDrag.atoms[0].y - atoms23e[0].y) < 1e-3, 'Shift+drag must axis-lock small perpendicular delta');
+  await page.keyboard.down('Shift');
+  await page.mouse.click(afterShiftDrag.atoms[0].screenX, afterShiftDrag.atoms[0].screenY);
+  await page.keyboard.up('Shift');
+  assert.equal((await page.evaluate(() => window.snapdraw.snapshot())).selectedAtomIds.length, 0, 'static Shift+click toggles selected component off');
 
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);

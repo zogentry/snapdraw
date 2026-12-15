@@ -15,10 +15,11 @@ mod types;
 pub use types::{
     BondStyleName, CameraState, CyclePreviewSummary, DragGrowKind, DragGrowState, DrawerError,
     DrawerOptions, HoverSummary, HoveredShapeHandle, InteractionState, OverlayRequest,
-    PendingDuplicateDragSession, PendingDuplicateTarget, PointerKind, RotateSession,
-    SavedSelection, SelectionDragSession, SelectionMode, ShapeFieldValue, ShapeHandleDragSession,
-    ShapeHandleTarget, ShapeStylePatch, ShapeTuningState, StoichiometricFragmentSummary,
-    TextDragSession, TextStylePatch, TextTuningState,
+    PendingDuplicateDragSession, PendingDuplicateTarget, PendingShiftDragSession,
+    PendingShiftTarget, PointerKind, RotateSession, SavedSelection, SelectionDragSession,
+    SelectionMode, ShapeFieldValue, ShapeHandleDragSession, ShapeHandleTarget, ShapeStylePatch,
+    ShapeTuningState, StoichiometricFragmentSummary, TextDragSession, TextStylePatch,
+    TextTuningState,
 };
 
 use crate::export::{
@@ -601,9 +602,9 @@ impl DrawerSession {
             InteractionState::Panning { .. }
             | InteractionState::PendingEmptyCanvasDrag { .. }
             | InteractionState::PendingDuplicateDrag(_)
+            | InteractionState::PendingShiftDrag(_)
             | InteractionState::Marquee { .. }
-            | InteractionState::Lasso { .. }
-            | InteractionState::PendingTextCreate { .. } => true,
+            | InteractionState::Lasso { .. } => true,
             InteractionState::DragGrow(_) => {
                 self.hover = if let Some(p) = self.last_pointer_world {
                     self.compute_hover_at(p.x, p.y)
@@ -947,6 +948,7 @@ impl DrawerSession {
     pub fn canvas_cursor(&self) -> &'static str {
         match &self.interaction {
             InteractionState::Panning { .. }
+            | InteractionState::PendingShiftDrag(_)
             | InteractionState::SelectionDrag(_)
             | InteractionState::TextDrag(_) => return "grabbing",
             InteractionState::ShapeHandleDrag(shd) => {
@@ -1512,9 +1514,6 @@ impl DrawerSession {
         self.text_panel_open = false;
         self.text_editor_open = false;
         self.active_editing_text_id = None;
-        if matches!(self.interaction, InteractionState::PendingTextCreate { .. }) {
-            self.interaction = InteractionState::Idle;
-        }
         self.pending_overlay = OverlayRequest::CloseAll;
     }
 }
