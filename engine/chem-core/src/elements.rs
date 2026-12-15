@@ -1043,3 +1043,10 @@ pub fn should_use_cpk<'a>(elements: impl IntoIterator<Item = &'a str>) -> bool {
         .into_iter()
         .any(|el| matches!(el, "N" | "O" | "S" | "P" | "F" | "Cl" | "Br" | "I"))
 }
+
+/// Whether a standalone (0-neighbor) hydride of `element` is conventionally written
+/// H-first (`H2O`, `H2S`, `HF`, `HCl`, `HBr`, `HI`, `H2Se`, `H2Te`).
+#[must_use]
+pub fn is_h_first_standalone_element(element: &str) -> bool {
+    matches!(element, "O" | "S" | "Se" | "Te" | "F" | "Cl" | "Br" | "I")
+}

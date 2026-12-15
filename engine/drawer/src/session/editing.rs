@@ -211,7 +211,7 @@ impl DrawerSession {
             })
             .or_else(|| {
                 self.last_pointer_world
-                    .and_then(|p| self.hit_visible_atom_id(p.x, p.y))
+                    .and_then(|p| self.hit_visible_atom_at(p.x, p.y, &[]).map(|a| a.id))
             });
         if let Some(aid) = hovered_atom {
             self.commit_mutation(|draft| delete_atoms(draft, &[aid]));
@@ -225,7 +225,7 @@ impl DrawerSession {
             .filter(|bid| self.visible_bond_at_id(*bid).is_some())
             .or_else(|| {
                 self.last_pointer_world
-                    .and_then(|p| self.hit_visible_bond_id(p.x, p.y))
+                    .and_then(|p| self.hit_visible_bond_at(p.x, p.y, None, None).map(|b| b.id))
             });
         if let Some(bid) = hovered_bond {
             self.commit_mutation(|draft| {
@@ -630,9 +630,10 @@ impl DrawerSession {
             arrow_ids: self.selected_arrow_ids.iter().cloned().collect(),
             rect_ids: self.selected_rect_ids.iter().cloned().collect(),
         };
+        let offset = self.policy.gesture.duplicate_offset_px;
         let mut aux_seq = self.next_aux_seq;
         let (new_ids, new_texts, new_arrows, new_rects) = self.commit_mutation(|draft| {
-            Self::duplicate_selection_into_scene(draft, &sel, 24.0, 24.0, &mut aux_seq)
+            Self::duplicate_selection_into_scene(draft, &sel, offset, offset, &mut aux_seq)
         });
         self.next_aux_seq = aux_seq;
         self.selected_atom_ids = new_ids.iter().copied().collect();
@@ -1058,8 +1059,9 @@ impl DrawerSession {
         let spec = next_counterion(prev_key.as_deref(), mode);
         let next_parent_charge = parent_charge_for_counterion(spec.key);
         let ext_angle = optimal_extension_angle(&self.scene, atom_id);
-        let counterion_x = parent.x + 24.0 * ext_angle.cos();
-        let counterion_y = parent.y + 24.0 * ext_angle.sin();
+        let counterion_dist = self.policy.gesture.counterion_offset_px;
+        let counterion_x = parent.x + counterion_dist * ext_angle.cos();
+        let counterion_y = parent.y + counterion_dist * ext_angle.sin();
 
         let (counterion_atom_id, parent_charge) = self.commit_mutation(|draft| {
             if let Some(p) = draft.atoms.iter_mut().find(|a| a.id == atom_id) {
@@ -1450,7 +1452,7 @@ impl DrawerSession {
         let avail_h = (h - pad_top - pad_bottom).max(60.0);
         let content_w = (max_x - min_x).max(1.0);
         let content_h = (max_y - min_y).max(1.0);
-        let upper = max_scale.clamp(0.25, 4.0);
+        let upper = max_scale.clamp(self.policy.gesture.zoom_min, self.policy.gesture.zoom_max);
         let scale = (avail_w / content_w)
             .min(avail_h / content_h)
             .clamp(0.1, upper);

@@ -12,6 +12,7 @@ use crate::model::{
     ArrowNode, AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, CoreError, DoubleOrient,
     MoleculeId, Point, SceneSnapshot, VisualRectNode,
 };
+use crate::policy::{ChainDragPolicy, HitTestPolicy};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -850,11 +851,16 @@ fn planned_order_sum_for(bonds: &[PlannedBond], ep: PlannedEndpoint) -> i32 {
         .sum()
 }
 
-fn snap_and_remap_hover_plan(scene: &SceneSnapshot, plan: &mut HoverPlan, bond_length: f64) {
+fn snap_and_remap_hover_plan_with_policy(
+    scene: &SceneSnapshot,
+    plan: &mut HoverPlan,
+    bond_length: f64,
+    hit_policy: &HitTestPolicy,
+) {
     if plan.new_atoms.is_empty() || plan.new_bonds.is_empty() {
         return;
     }
-    let merger_dist = PROXIMITY_MERGE_FACTOR * bond_length.max(12.0);
+    let merger_dist = hit_policy.proximity_merge_factor * bond_length.max(12.0);
     let mut used_existing: HashSet<AtomId> = HashSet::new();
     if let Some(tid) = plan.target_atom_id {
         used_existing.insert(tid);
@@ -1086,6 +1092,18 @@ fn fused_target_cursor(
     wx: f64,
     wy: f64,
 ) -> (f64, f64) {
+    fused_target_cursor_with_policy(scene, bond, a1, a2, wx, wy, &HitTestPolicy::default())
+}
+
+fn fused_target_cursor_with_policy(
+    scene: &SceneSnapshot,
+    bond: &BondEdge,
+    a1: Point,
+    a2: Point,
+    wx: f64,
+    wy: f64,
+    hit_policy: &HitTestPolicy,
+) -> (f64, f64) {
     let mid_x = 0.5 * (a1.x + a2.x);
     let mid_y = 0.5 * (a1.y + a2.y);
     let (has_pos, has_neg) = edge_ring_side_occupancy(scene, bond.a, bond.b);
@@ -1100,7 +1118,7 @@ fn fused_target_cursor(
         };
         return (mid_x + nx * 10.0, mid_y + ny * 10.0);
     }
-    if dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y) > 2.5 {
+    if dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y) > hit_policy.bond_center_deadzone_px {
         return (wx, wy);
     }
     if let Some(ring_cen) = shortest_cycle_centroid(scene, bond.a, bond.b) {
@@ -1146,11 +1164,34 @@ pub fn plan_hover_with_cycle_state(
     bond_length: f64,
     cycle_start: Option<DoubleOrient>,
 ) -> HoverPlan {
-    let atom = hit_atom(scene, wx, wy);
+    plan_hover_with_policy(
+        scene,
+        tool,
+        wx,
+        wy,
+        bond_length,
+        cycle_start,
+        &HitTestPolicy::default(),
+    )
+}
+
+/// Plan the hover preview (and exact click result) honoring an injected [`HitTestPolicy`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_hover_with_policy(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    cycle_start: Option<DoubleOrient>,
+    hit_policy: &HitTestPolicy,
+) -> HoverPlan {
+    let atom = hit_atom_within(scene, wx, wy, hit_policy.atom_radius_px);
     let bond = if atom.is_some() {
         None
     } else {
-        hit_bond(scene, wx, wy)
+        hit_bond_within(scene, wx, wy, hit_policy.bond_distance_px)
     };
 
     if let DrawingTool::Ring { sides, aromatic } = *tool {
@@ -1175,13 +1216,21 @@ pub fn plan_hover_with_cycle_state(
                 fused: false,
                 shared_or_adjacent_multiple: false,
             });
-            snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+            snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
             return plan;
         }
         if let Some(b) = bond {
             let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
             if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
-                let (cx, cy) = fused_target_cursor(scene, b, a1.pos(), a2.pos(), wx, wy);
+                let (cx, cy) = fused_target_cursor_with_policy(
+                    scene,
+                    b,
+                    a1.pos(),
+                    a2.pos(),
+                    wx,
+                    wy,
+                    hit_policy,
+                );
                 let pts =
                     fused_polygon_points(a1.pos(), a2.pos(), sides_usize, cx, cy, bond_length);
                 let mut all_pts = Vec::with_capacity(sides_usize);
@@ -1206,7 +1255,7 @@ pub fn plan_hover_with_cycle_state(
                     fused: true,
                     shared_or_adjacent_multiple: mult,
                 });
-                snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+                snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
                 return plan;
             }
         }
@@ -1250,7 +1299,7 @@ pub fn plan_hover_with_cycle_state(
                 set_element: None,
                 cycle_preview: None,
             };
-            snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+            snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
             return plan;
         }
         if let Some(b) = bond {
@@ -1361,6 +1410,7 @@ fn normalize_angle(mut angle: f64) -> f64 {
     angle
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chain_start_angle(
     neighbors: &[Point],
     origin: Point,
@@ -1369,17 +1419,18 @@ fn chain_start_angle(
     eff_axis: f64,
     count: usize,
     sticky_branch: Option<&mut Option<f64>>,
+    policy: &ChainDragPolicy,
 ) -> f64 {
     match neighbors.len() {
         0 => {
             if count == 1 {
                 snapped_axis
             } else {
-                eff_axis - PI / 6.0
+                eff_axis - policy.sector_rad
             }
         }
         1 => {
-            const BRANCH_HYST: f64 = 0.17;
+            let branch_hyst = policy.branch_hysteresis_rad;
             let nb = neighbors[0];
             let nb_ang = (nb.y - origin.y).atan2(nb.x - origin.x);
             let opt_plus = nb_ang + 2.0 * PI / 3.0;
@@ -1387,8 +1438,8 @@ fn chain_start_angle(
             let d_plus = normalize_angle(axis - opt_plus).abs();
             let d_minus = normalize_angle(axis - opt_minus).abs();
             let pick_plus = match sticky_branch.as_ref().and_then(|s| **s) {
-                Some(prev) if prev > 0.0 => d_minus + BRANCH_HYST >= d_plus,
-                Some(_) => d_plus + BRANCH_HYST < d_minus,
+                Some(prev) if prev > 0.0 => d_minus + branch_hyst >= d_plus,
+                Some(_) => d_plus + branch_hyst < d_minus,
                 None => d_plus < d_minus,
             };
             if let Some(slot) = sticky_branch {
@@ -1456,10 +1507,11 @@ fn chain_crowding_score(
     axis: f64,
     origin: Point,
     bond_length: f64,
+    policy: &ChainDragPolicy,
 ) -> f64 {
     let eff_len = bond_length.max(12.0);
-    let cutoff = 0.1 * eff_len;
-    let search_radius = 3.0 * eff_len;
+    let cutoff = policy.crowding_cutoff_factor * eff_len;
+    let search_radius = policy.crowding_search_factor * eff_len;
     let mut crowding = 0.0;
     for p in scene
         .atoms
@@ -1475,7 +1527,7 @@ fn chain_crowding_score(
     }
     let point_angle = (cand.y - origin.y).atan2(cand.x - origin.x);
     let angle_diff = normalize_angle(axis - point_angle).abs();
-    crowding + angle_diff * 0.3
+    crowding + angle_diff * policy.crowding_angle_weight
 }
 
 /// Plan a drag-grow zig-zag alkyl chain (1..=24 bonds) from `anchor_atom_id` or blank `(start_x, start_y)`.
@@ -1549,10 +1601,45 @@ pub fn plan_drag_grow_bond_stateful(
     bond_length: f64,
     free_first_shell: bool,
     snap_first_shell: bool,
-    mut sticky: Option<&mut ChainDragSticky>,
+    sticky: Option<&mut ChainDragSticky>,
 ) -> HoverPlan {
-    const SECTOR: f64 = PI / 6.0;
-    const ANG_HYST: f64 = 0.105;
+    plan_drag_grow_bond_with_policy(
+        scene,
+        tool,
+        start_x,
+        start_y,
+        anchor_atom_id,
+        wx,
+        wy,
+        bond_length,
+        free_first_shell,
+        snap_first_shell,
+        sticky,
+        &ChainDragPolicy::default(),
+        &HitTestPolicy::default(),
+    )
+}
+
+/// Plan a drag-grow chain with injected [`ChainDragPolicy`] and [`HitTestPolicy`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_bond_with_policy(
+    scene: &SceneSnapshot,
+    tool: &DrawingTool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    free_first_shell: bool,
+    snap_first_shell: bool,
+    mut sticky: Option<&mut ChainDragSticky>,
+    policy: &ChainDragPolicy,
+    hit_policy: &HitTestPolicy,
+) -> HoverPlan {
+    let sector = policy.sector_rad.max(1e-4);
+    let max_bonds = policy.max_bonds.max(2);
 
     let (order, stereo) = tool
         .bond_spec()
@@ -1563,18 +1650,18 @@ pub fn plan_drag_grow_bond_stateful(
     let dy = wy - origin.y;
     let dist = dx.hypot(dy);
     let axis = dy.atan2(dx);
-    let snapped_axis = (axis / SECTOR).round() * SECTOR;
-    let step_len = bond_length * SECTOR.cos();
+    let snapped_axis = (axis / sector).round() * sector;
+    let step_len = bond_length * sector.cos();
     let shell_cutoff = if free_first_shell {
-        bond_length * 1.35
+        bond_length * policy.free_first_shell_factor
     } else {
-        bond_length * 1.45
+        bond_length * policy.snapped_first_shell_factor
     };
-    let hyst = 0.20 * step_len;
+    let hyst = policy.distance_hysteresis_fraction * step_len;
     let raw_count = if dist <= shell_cutoff {
         1usize
     } else {
-        ((dist / step_len).round() as usize).clamp(2, 24)
+        ((dist / step_len).round() as usize).clamp(2, max_bonds)
     };
     let count = match sticky.as_ref().and_then(|s| s.last_count) {
         Some(prev) => {
@@ -1585,7 +1672,7 @@ pub fn plan_drag_grow_bond_stateful(
             };
             let upper = match prev {
                 1 => shell_cutoff + hyst,
-                24 => f64::INFINITY,
+                k if k >= max_bonds => f64::INFINITY,
                 k => (k as f64 + 0.5) * step_len + hyst,
             };
             if dist >= lower && dist <= upper {
@@ -1599,7 +1686,10 @@ pub fn plan_drag_grow_bond_stateful(
 
     let eff_axis = if count >= 2 {
         match sticky.as_ref().and_then(|s| s.last_axis) {
-            Some(prev_ax) if normalize_angle(axis - prev_ax).abs() < (PI / 12.0 + ANG_HYST) => {
+            Some(prev_ax)
+                if normalize_angle(axis - prev_ax).abs()
+                    < (sector * 0.5 + policy.angle_hysteresis_rad) =>
+            {
                 prev_ax
             }
             _ => snapped_axis,
@@ -1664,6 +1754,7 @@ pub fn plan_drag_grow_bond_stateful(
                 eff_axis,
                 count,
                 sticky_branch,
+                policy,
             )
         };
         for i in 0..count {
@@ -1690,6 +1781,7 @@ pub fn plan_drag_grow_bond_stateful(
                             eff_axis,
                             origin,
                             bond_length,
+                            policy,
                         );
                         let score_b = chain_crowding_score(
                             scene,
@@ -1698,6 +1790,7 @@ pub fn plan_drag_grow_bond_stateful(
                             eff_axis,
                             origin,
                             bond_length,
+                            policy,
                         );
                         if score_a <= score_b {
                             opt_a
@@ -1725,6 +1818,7 @@ pub fn plan_drag_grow_bond_stateful(
                         eff_axis,
                         origin,
                         bond_length,
+                        policy,
                     );
                     let score_b = chain_crowding_score(
                         scene,
@@ -1733,6 +1827,7 @@ pub fn plan_drag_grow_bond_stateful(
                         eff_axis,
                         origin,
                         bond_length,
+                        policy,
                     );
                     cur_angle = if score_a <= score_b { opt_a } else { opt_b };
                 }
@@ -1762,7 +1857,7 @@ pub fn plan_drag_grow_bond_stateful(
                     snapped_axis
                 }
             } else {
-                eff_axis + if i % 2 == 0 { -PI / 6.0 } else { PI / 6.0 }
+                eff_axis + if i % 2 == 0 { -sector } else { sector }
             };
             let nx = px + bond_length * ang.cos();
             let ny = py + bond_length * ang.sin();
@@ -1799,7 +1894,7 @@ pub fn plan_drag_grow_bond_stateful(
         cycle_preview: None,
     };
     if anchor.is_some() || count > 1 {
-        snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+        snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
     }
     plan
 }
@@ -2031,6 +2126,39 @@ pub fn plan_drag_grow_ring_with_snap(
     bond_length: f64,
     snap: bool,
 ) -> HoverPlan {
+    plan_drag_grow_ring_with_policy(
+        scene,
+        sides,
+        aromatic,
+        start_x,
+        start_y,
+        anchor_atom_id,
+        anchor_bond_id,
+        wx,
+        wy,
+        bond_length,
+        snap,
+        &HitTestPolicy::default(),
+    )
+}
+
+/// Plan a drag-grow ring rotation / side flip honoring an injected [`HitTestPolicy`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_drag_grow_ring_with_policy(
+    scene: &SceneSnapshot,
+    sides: u8,
+    aromatic: bool,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    anchor_bond_id: Option<BondId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    snap: bool,
+    hit_policy: &HitTestPolicy,
+) -> HoverPlan {
     let sides_usize = usize::from(sides.clamp(3, 8));
     let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
 
@@ -2060,7 +2188,7 @@ pub fn plan_drag_grow_ring_with_snap(
                 fused: false,
                 shared_or_adjacent_multiple: false,
             });
-            snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+            snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
             return plan;
         }
     }
@@ -2068,7 +2196,15 @@ pub fn plan_drag_grow_ring_with_snap(
     if let Some(bid) = anchor_bond_id {
         if let Some(bond) = scene.bonds.iter().find(|b| b.id == bid) {
             if let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) {
-                let (cx, cy) = fused_target_cursor(scene, bond, a1.pos(), a2.pos(), wx, wy);
+                let (cx, cy) = fused_target_cursor_with_policy(
+                    scene,
+                    bond,
+                    a1.pos(),
+                    a2.pos(),
+                    wx,
+                    wy,
+                    hit_policy,
+                );
                 let pts =
                     fused_polygon_points(a1.pos(), a2.pos(), sides_usize, cx, cy, bond_length);
                 let mut all_pts = Vec::with_capacity(sides_usize);
@@ -2093,7 +2229,7 @@ pub fn plan_drag_grow_ring_with_snap(
                     fused: true,
                     shared_or_adjacent_multiple: mult,
                 });
-                snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+                snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
                 return plan;
             }
         }
@@ -2239,6 +2375,7 @@ fn plan_template_blank_with_angle(
     cy: f64,
     angle: f64,
     bond_length: f64,
+    hit_policy: &HitTestPolicy,
 ) -> HoverPlan {
     if tpl.atoms.is_empty() {
         return HoverPlan::empty();
@@ -2281,7 +2418,7 @@ fn plan_template_blank_with_angle(
         new_bonds,
         ..HoverPlan::empty()
     };
-    snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+    snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
     plan
 }
 
@@ -2291,6 +2428,7 @@ fn plan_template_spiro(
     anchor: &AtomNode,
     target_dir: f64,
     bond_length: f64,
+    hit_policy: &HitTestPolicy,
 ) -> HoverPlan {
     if tpl.atoms.is_empty() {
         return HoverPlan::empty();
@@ -2347,10 +2485,11 @@ fn plan_template_spiro(
         new_bonds,
         ..HoverPlan::empty()
     };
-    snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+    snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
     plan
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_template_fused(
     scene: &SceneSnapshot,
     tpl: &RingTemplateGeometry<'_>,
@@ -2359,9 +2498,18 @@ fn plan_template_fused(
     a2: &AtomNode,
     cursor: Point,
     bond_length: f64,
+    hit_policy: &HitTestPolicy,
 ) -> HoverPlan {
     let Some((shared_bond_idx, u_idx, v_idx)) = template_fuse_edge(tpl) else {
-        return plan_template_blank_with_angle(scene, tpl, cursor.x, cursor.y, 0.0, bond_length);
+        return plan_template_blank_with_angle(
+            scene,
+            tpl,
+            cursor.x,
+            cursor.y,
+            0.0,
+            bond_length,
+            hit_policy,
+        );
     };
     let pu = Point::new(tpl.atoms[u_idx].1, tpl.atoms[u_idx].2);
     let pv = Point::new(tpl.atoms[v_idx].1, tpl.atoms[v_idx].2);
@@ -2399,7 +2547,15 @@ fn plan_template_fused(
     let (pts_a, cen_a) = transform(false);
     let (pts_b, cen_b) = transform(true);
     let mid = Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y));
-    let (tx, ty) = fused_target_cursor(scene, bond, a1.pos(), a2.pos(), cursor.x, cursor.y);
+    let (tx, ty) = fused_target_cursor_with_policy(
+        scene,
+        bond,
+        a1.pos(),
+        a2.pos(),
+        cursor.x,
+        cursor.y,
+        hit_policy,
+    );
     let dot_a = (cen_a.x - mid.x) * (tx - mid.x) + (cen_a.y - mid.y) * (ty - mid.y);
     let dot_b = (cen_b.x - mid.x) * (tx - mid.x) + (cen_b.y - mid.y) * (ty - mid.y);
     let choose_swap = dot_b > dot_a;
@@ -2469,7 +2625,7 @@ fn plan_template_fused(
         new_bonds,
         ..HoverPlan::empty()
     };
-    snap_and_remap_hover_plan(scene, &mut plan, bond_length);
+    snap_and_remap_hover_plan_with_policy(scene, &mut plan, bond_length, hit_policy);
     plan
 }
 
@@ -2482,17 +2638,39 @@ pub fn plan_template_hover(
     wy: f64,
     bond_length: f64,
 ) -> HoverPlan {
-    if let Some(a) = hit_atom(scene, wx, wy) {
+    plan_template_hover_with_policy(scene, tpl, wx, wy, bond_length, &HitTestPolicy::default())
+}
+
+/// Plan the hover preview (Blank / Spiro / Fused) for a ring template honoring [`HitTestPolicy`].
+#[must_use]
+pub fn plan_template_hover_with_policy(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    hit_policy: &HitTestPolicy,
+) -> HoverPlan {
+    if let Some(a) = hit_atom_within(scene, wx, wy, hit_policy.atom_radius_px) {
         let dir = optimal_extension_angle(scene, a.id);
-        return plan_template_spiro(scene, tpl, a, dir, bond_length);
+        return plan_template_spiro(scene, tpl, a, dir, bond_length, hit_policy);
     }
-    if let Some(b) = hit_bond(scene, wx, wy) {
+    if let Some(b) = hit_bond_within(scene, wx, wy, hit_policy.bond_distance_px) {
         let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
         if let (Some(&a1), Some(&a2)) = (by_id.get(&b.a), by_id.get(&b.b)) {
-            return plan_template_fused(scene, tpl, b, a1, a2, Point::new(wx, wy), bond_length);
+            return plan_template_fused(
+                scene,
+                tpl,
+                b,
+                a1,
+                a2,
+                Point::new(wx, wy),
+                bond_length,
+                hit_policy,
+            );
         }
     }
-    plan_template_blank_with_angle(scene, tpl, wx, wy, 0.0, bond_length)
+    plan_template_blank_with_angle(scene, tpl, wx, wy, 0.0, bond_length, hit_policy)
 }
 
 /// Plan drag-grow rotation / side flip for a ring template from an anchor atom, bond, or blank center.
@@ -2510,6 +2688,37 @@ pub fn plan_template_drag_grow(
     bond_length: f64,
     snap: bool,
 ) -> HoverPlan {
+    plan_template_drag_grow_with_policy(
+        scene,
+        tpl,
+        start_x,
+        start_y,
+        anchor_atom_id,
+        anchor_bond_id,
+        wx,
+        wy,
+        bond_length,
+        snap,
+        &HitTestPolicy::default(),
+    )
+}
+
+/// Plan drag-grow rotation / side flip for a ring template honoring [`HitTestPolicy`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_template_drag_grow_with_policy(
+    scene: &SceneSnapshot,
+    tpl: &RingTemplateGeometry<'_>,
+    start_x: f64,
+    start_y: f64,
+    anchor_atom_id: Option<AtomId>,
+    anchor_bond_id: Option<BondId>,
+    wx: f64,
+    wy: f64,
+    bond_length: f64,
+    snap: bool,
+    hit_policy: &HitTestPolicy,
+) -> HoverPlan {
     let by_id: HashMap<AtomId, &AtomNode> = scene.atoms.iter().map(|a| (a.id, a)).collect();
     if let Some(aid) = anchor_atom_id {
         if let Some(&anchor) = by_id.get(&aid) {
@@ -2519,7 +2728,7 @@ pub fn plan_template_drag_grow(
             } else {
                 raw_ang
             };
-            return plan_template_spiro(scene, tpl, anchor, dir, bond_length);
+            return plan_template_spiro(scene, tpl, anchor, dir, bond_length, hit_policy);
         }
     }
     if let Some(bid) = anchor_bond_id {
@@ -2533,6 +2742,7 @@ pub fn plan_template_drag_grow(
                     a2,
                     Point::new(wx, wy),
                     bond_length,
+                    hit_policy,
                 );
             }
         }
@@ -2543,7 +2753,7 @@ pub fn plan_template_drag_grow(
     } else {
         raw_ang
     };
-    plan_template_blank_with_angle(scene, tpl, start_x, start_y, ang, bond_length)
+    plan_template_blank_with_angle(scene, tpl, start_x, start_y, ang, bond_length, hit_policy)
 }
 
 /// Apply a [`HoverPlan`] to `scene` as one atomic transformation and reconcile

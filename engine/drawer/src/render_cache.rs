@@ -5,9 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 use snapdraw_core::elements::implicit_hydrogens;
+pub use snapdraw_core::elements::is_h_first_standalone_element;
 use snapdraw_core::model::{
     AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, SceneSnapshot,
 };
+use snapdraw_core::policy::Fnv64;
 use snapdraw_core::scene::{
     auto_double_bond_orient, shortest_cycle_centroid, validate_scene_valences,
 };
@@ -100,10 +102,11 @@ pub struct PlacedStereoLabel {
     pub height: f64,
 }
 
-/// Precomputed typed rendering buffers for one scene revision.
+/// Precomputed typed rendering buffers for one scene revision and style fingerprint.
 #[derive(Debug, Clone, Default)]
 pub struct RenderCache {
     pub revision: u64,
+    pub style_fingerprint: u64,
     pub adj: HashMap<AtomId, Vec<AtomId>>,
     pub formatted_labels: BTreeMap<AtomId, PlacedAtomLabel>,
     pub placed_charges: BTreeMap<AtomId, PlacedCharge>,
@@ -140,13 +143,6 @@ pub const fn bond_parts_to_v3_shape(order: BondOrder, stereo: BondStereo) -> u32
 #[must_use]
 pub const fn bond_to_v3_shape(bond: &BondEdge) -> u32 {
     bond_parts_to_v3_shape(bond.order, bond.stereo)
-}
-
-/// Whether a standalone (0-neighbor) hydride of `element` is conventionally written
-/// H-first (`H2O`, `H2S`, `HF`, `HCl`, `HBr`, `HI`, `H2Se`, `H2Te`).
-#[must_use]
-pub fn is_h_first_standalone_element(element: &str) -> bool {
-    matches!(element, "O" | "S" | "Se" | "Te" | "F" | "Cl" | "Br" | "I")
 }
 
 fn format_element_hydride(
@@ -1041,6 +1037,7 @@ fn build_render_cache_inner(
 
     RenderCache {
         revision,
+        style_fingerprint: style.content_fingerprint(),
         adj,
         formatted_labels,
         placed_charges,
@@ -1410,6 +1407,37 @@ impl EditorStyleSettings {
             self.text_italic = v;
         }
         *self = std::mem::take(self).clamped();
+    }
+
+    /// Deterministic 64-bit content fingerprint over all clamped style fields.
+    #[must_use]
+    pub fn content_fingerprint(&self) -> u64 {
+        let s = self.clone().clamped();
+        let mut h = Fnv64::new();
+        h.feed_str("EditorStyleSettings:v1");
+        h.feed_f64(s.atom_font_size_px);
+        h.feed_f64(s.label_clearance_px);
+        h.feed_u16(s.label_weight);
+        h.feed_bool(s.use_cpk_colors);
+        h.feed_f64(s.bond_thickness_px);
+        h.feed_f64(s.bond_spacing_px);
+        h.feed_f64(s.bond_wedge_px);
+        h.feed_f64(s.double_bond_shortening);
+        h.feed_f64(s.bond_length_px);
+        h.feed_f64(s.arrow_length_px);
+        h.feed_str(s.arrow_head_size.as_str());
+        h.feed_f64(s.text_font_size_px);
+        h.feed_str(&s.text_font_family);
+        match &s.text_color {
+            Some(c) => {
+                h.feed_bool(true);
+                h.feed_str(c);
+            }
+            None => h.feed_bool(false),
+        }
+        h.feed_bool(s.text_bold);
+        h.feed_bool(s.text_italic);
+        h.finish()
     }
 }
 

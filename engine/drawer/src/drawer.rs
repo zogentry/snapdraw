@@ -27,12 +27,10 @@ use snapdraw_core::registries::{
     AgentEvent, AgentManifest, AgentSnapshot, CommandExecutionResult, PanelState, ThemeDefinition,
 };
 #[cfg(target_arch = "wasm32")]
-use snapdraw_core::scene::{dist_to_segment, FlipAxis, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE};
+use snapdraw_core::scene::FlipAxis;
 use snapdraw_core::stereo::StereoAnnotation;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-#[cfg(target_arch = "wasm32")]
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
@@ -1324,45 +1322,14 @@ impl SnapChemDrawer {
             on_context_menu: Rc::new(move |sx, sy, client_x, client_y| {
                 let mut sess = d_ctx.inner.session.borrow_mut();
                 let world = sess.camera.screen_to_world(sx, sy);
-                let atom_id = {
-                    let mut best: Option<AtomId> = None;
-                    let mut best_dist = HIT_ATOM_RADIUS;
-                    for atom in &sess.scene.atoms {
-                        if sess.hidden_molecules.contains(atom.molecule_id.as_str()) {
-                            continue;
-                        }
-                        let d = (atom.x - world.x).hypot(atom.y - world.y);
-                        if d <= best_dist {
-                            best_dist = d;
-                            best = Some(atom.id);
-                        }
-                    }
-                    best
-                };
+                let atom_id = sess
+                    .hit_visible_atom_at(world.x, world.y, &[])
+                    .map(|a| a.id);
                 let bond_id = if atom_id.is_some() {
                     None
                 } else {
-                    let by_id: HashMap<AtomId, &snapdraw_core::model::AtomNode> =
-                        sess.scene.atoms.iter().map(|a| (a.id, a)).collect();
-                    let mut best: Option<BondId> = None;
-                    let mut best_dist = HIT_BOND_DISTANCE;
-                    for bond in &sess.scene.bonds {
-                        let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b))
-                        else {
-                            continue;
-                        };
-                        if sess.hidden_molecules.contains(a1.molecule_id.as_str())
-                            || sess.hidden_molecules.contains(a2.molecule_id.as_str())
-                        {
-                            continue;
-                        }
-                        let d = dist_to_segment(world.x, world.y, a1.x, a1.y, a2.x, a2.y);
-                        if d <= best_dist {
-                            best_dist = d;
-                            best = Some(bond.id);
-                        }
-                    }
-                    best
+                    sess.hit_visible_bond_at(world.x, world.y, None, None)
+                        .map(|b| b.id)
                 };
                 if sess.overlay_registry.is_enabled(OverlayId::ContextMenu) {
                     sess.overlay_registry.set_open(OverlayId::ContextMenu, true);

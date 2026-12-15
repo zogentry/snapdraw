@@ -16,16 +16,18 @@ pub mod import;
 pub mod ionic;
 pub mod layout;
 pub mod model;
+pub mod policy;
 pub mod registries;
 pub mod scene;
 pub mod stereo;
 
 pub use abbreviations::{
-    abbreviation_by_symbol, all_abbreviations, condensed_attachment_max_valence,
-    derive_element_from_label, expand_abbreviated_labels_for_export, expand_component_for_export,
-    expand_label_composition, filter_label_suggestions, get_all_label_suggestions,
+    abbreviation_by_symbol, all_abbreviations, canonicalize_label_case,
+    condensed_attachment_max_valence, derive_element_from_label,
+    expand_abbreviated_labels_for_export, expand_component_for_export, expand_label_composition,
+    filter_label_suggestions, filter_label_suggestions_with_policy, get_all_label_suggestions,
     normalize_atom_label_meta, Abbreviation, CondensedExpansion, LabelSuggestion, SuggestionKind,
-    ABBREVIATIONS,
+    ABBREVIATIONS, CANONICAL_LABEL_CASING,
 };
 pub use codec::{
     ChemicalCodec, ChemicalFormat, CodecCapabilities, CodecDescriptor, CodecRegistry,
@@ -33,8 +35,8 @@ pub use codec::{
 };
 pub use elements::{
     all_elements, cpk_color, effective_max_valence, element_by_atomic_number, element_by_symbol,
-    implicit_hydrogens, is_element_symbol, nuclide_mass, should_use_cpk, ChemicalElement,
-    ELECTRON_MASS, ELEMENTS,
+    implicit_hydrogens, is_element_symbol, is_h_first_standalone_element, nuclide_mass,
+    should_use_cpk, ChemicalElement, ELECTRON_MASS, ELEMENTS,
 };
 pub use experiment::{
     compute_line_diff, format_reagent_chip_text, insert_into_protocol_section,
@@ -51,6 +53,10 @@ pub use model::{
     scene_to_v3_json, v3_json_to_scene, ArrowKind, ArrowNode, AtomId, AtomNode, BondEdge, BondId,
     BondOrder, BondStereo, CoreError, DoubleOrient, MoleculeId, Point, SceneSnapshot, TextNode,
     VisualRectNode, MAX_CANVAS_ID, V3_FORMAT_VERSION,
+};
+pub use policy::{
+    ChainDragPolicy, DynamicRingPolicy, EditorPolicy, GesturePolicy, HitTestPolicy,
+    LabelRankingPolicy,
 };
 pub use registries::{
     dark_theme, light_theme, mocha_theme, nord_theme, normalize_key_chord, AgentAtomInfo,
@@ -72,14 +78,16 @@ pub use scene::{
     pick_surviving_fragment, place_ring_blank, place_ring_fused, place_ring_spiro,
     plan_bridge_edge_to_edge, plan_bridge_vertex_to_edge, plan_bridge_vertex_to_vertex,
     plan_drag_grow_bond, plan_drag_grow_bond_stateful, plan_drag_grow_bond_with_options,
-    plan_drag_grow_ring, plan_drag_grow_ring_with_snap, plan_hover, plan_hover_with_cycle_state,
-    plan_template_drag_grow, plan_template_hover, reconcile_fragment_ownership,
-    regular_polygon_blank, resolve_transform_plan, rotate_atoms, segments_properly_intersect,
-    shortest_cycle_centroid, spiro_polygon_points, validate_scene_valences, ArrowEndpoint,
-    ChainDragSticky, DrawingTool, FlipAxis, HoverKind, HoverMode, HoverPlan, MolecularProperties,
-    PlannedBond, PlannedEndpoint, RectCorner, RingTemplateGeometry, TransformPlan, UndoHistory,
-    DEFAULT_BOND_LENGTH, HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
-    HIT_HANDLE_DISTANCE, HIT_RECT_BORDER_DISTANCE, PROXIMITY_MERGE_FACTOR,
+    plan_drag_grow_bond_with_policy, plan_drag_grow_ring, plan_drag_grow_ring_with_policy,
+    plan_drag_grow_ring_with_snap, plan_hover, plan_hover_with_cycle_state, plan_hover_with_policy,
+    plan_template_drag_grow, plan_template_drag_grow_with_policy, plan_template_hover,
+    plan_template_hover_with_policy, reconcile_fragment_ownership, regular_polygon_blank,
+    resolve_transform_plan, rotate_atoms, segments_properly_intersect, shortest_cycle_centroid,
+    spiro_polygon_points, validate_scene_valences, ArrowEndpoint, ChainDragSticky, DrawingTool,
+    FlipAxis, HoverKind, HoverMode, HoverPlan, MolecularProperties, PlannedBond, PlannedEndpoint,
+    RectCorner, RingTemplateGeometry, TransformPlan, UndoHistory, DEFAULT_BOND_LENGTH,
+    HIT_ARROW_DISTANCE, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE, HIT_HANDLE_DISTANCE,
+    HIT_RECT_BORDER_DISTANCE, PROXIMITY_MERGE_FACTOR,
 };
 
 pub use import::{parse_cdxml, parse_formula_mw, parse_mol, parse_sdf, parse_smiles};

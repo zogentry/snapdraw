@@ -1,11 +1,9 @@
 use super::{BondStyleName, DrawerSession, OverlayRequest};
-use snapdraw_core::model::{AtomId, AtomNode, BondEdge, BondId, BondOrder, BondStereo, Point};
+use snapdraw_core::model::{BondEdge, BondId, BondOrder, BondStereo, Point};
 use snapdraw_core::registries::OverlayId;
 use snapdraw_core::scene::{
-    apply_hover_plan_with_cycle, dist_to_segment, plan_hover_with_cycle_state, DrawingTool,
-    FlipAxis, HoverMode, HIT_ATOM_RADIUS, HIT_BOND_DISTANCE,
+    apply_hover_plan_with_cycle, plan_hover_with_policy, DrawingTool, FlipAxis, HoverMode,
 };
-use std::collections::HashMap;
 
 impl DrawerSession {
     fn refresh_hover_at_key(&mut self) {
@@ -157,13 +155,14 @@ impl DrawerSession {
             else {
                 return false;
             };
-            let plan = plan_hover_with_cycle_state(
+            let plan = plan_hover_with_policy(
                 &self.scene,
                 &tool,
                 atom_pos.x,
                 atom_pos.y,
                 bond_len,
                 None,
+                &self.policy.hit_test,
             );
             if plan.mode != HoverMode::None {
                 self.clear_selection();
@@ -187,7 +186,15 @@ impl DrawerSession {
             let pt = self.last_pointer_world.unwrap_or_else(|| {
                 snapdraw_core::model::Point::new(0.5 * (a1.x + a2.x), 0.5 * (a1.y + a2.y))
             });
-            let plan = plan_hover_with_cycle_state(&self.scene, &tool, pt.x, pt.y, bond_len, None);
+            let plan = plan_hover_with_policy(
+                &self.scene,
+                &tool,
+                pt.x,
+                pt.y,
+                bond_len,
+                None,
+                &self.policy.hit_test,
+            );
             if plan.mode != HoverMode::None {
                 self.clear_selection();
                 self.commit_mutation(|draft| {
@@ -217,13 +224,14 @@ impl DrawerSession {
                 DrawingTool::DoubleBond
             };
             let bond_len = self.effective_bond_length();
-            let plan = plan_hover_with_cycle_state(
+            let plan = plan_hover_with_policy(
                 &self.scene,
                 &tool,
                 atom_pos.x,
                 atom_pos.y,
                 bond_len,
                 None,
+                &self.policy.hit_test,
             );
             if plan.mode != HoverMode::None {
                 self.clear_selection();
@@ -257,7 +265,15 @@ impl DrawerSession {
             let my = 0.5 * (a1.y + a2.y);
             let tool = DrawingTool::DoubleBond;
             let bond_len = self.effective_bond_length();
-            let plan = plan_hover_with_cycle_state(&self.scene, &tool, mx, my, bond_len, None);
+            let plan = plan_hover_with_policy(
+                &self.scene,
+                &tool,
+                mx,
+                my,
+                bond_len,
+                None,
+                &self.policy.hit_test,
+            );
             if plan.mode != HoverMode::None {
                 self.clear_selection();
                 self.commit_mutation(|draft| {
@@ -352,7 +368,12 @@ impl DrawerSession {
         if !self.has_any_selection() {
             return false;
         }
-        let step = if shift { 2.0 } else { 10.0 };
+        let step = if shift {
+            self.policy.gesture.fine_nudge_step_px
+        } else {
+            self.policy.gesture.nudge_step_px
+        };
+        let rot = self.policy.gesture.rotate_step_deg;
         match key {
             "ArrowUp" => {
                 self.nudge_selected(0.0, -step);
@@ -374,11 +395,11 @@ impl DrawerSession {
         }
         match key {
             "," => {
-                self.rotate_selected(-15.0);
+                self.rotate_selected(-rot);
                 return true;
             }
             "." => {
-                self.rotate_selected(15.0);
+                self.rotate_selected(rot);
                 return true;
             }
             "/" => {
@@ -401,7 +422,7 @@ impl DrawerSession {
                 true
             }
             "r" => {
-                self.rotate_selected(if shift { -15.0 } else { 15.0 });
+                self.rotate_selected(if shift { -rot } else { rot });
                 true
             }
             _ => false,
@@ -464,9 +485,9 @@ impl DrawerSession {
         };
         let (wx, wy) = if let Some(p) = self.last_pointer_world {
             if atom_id.is_none() && bond_id.is_none() {
-                atom_id = self.hit_visible_atom_id(p.x, p.y);
+                atom_id = self.hit_visible_atom_at(p.x, p.y, &[]).map(|a| a.id);
                 if atom_id.is_none() {
-                    bond_id = self.hit_visible_bond_id(p.x, p.y);
+                    bond_id = self.hit_visible_bond_at(p.x, p.y, None, None).map(|b| b.id);
                 }
             }
             (p.x, p.y)
@@ -516,45 +537,6 @@ impl DrawerSession {
             client_x: scr.x,
             client_y: scr.y,
         };
-    }
-
-    pub(super) fn hit_visible_atom_id(&self, wx: f64, wy: f64) -> Option<AtomId> {
-        let mut best: Option<AtomId> = None;
-        let mut best_dist = HIT_ATOM_RADIUS;
-        for atom in &self.scene.atoms {
-            if self.hidden_molecules.contains(atom.molecule_id.as_str()) {
-                continue;
-            }
-            let d = (atom.x - wx).hypot(atom.y - wy);
-            if d <= best_dist {
-                best_dist = d;
-                best = Some(atom.id);
-            }
-        }
-        best
-    }
-
-    pub(super) fn hit_visible_bond_id(&self, wx: f64, wy: f64) -> Option<BondId> {
-        let by_id: HashMap<AtomId, &AtomNode> =
-            self.scene.atoms.iter().map(|a| (a.id, a)).collect();
-        let mut best: Option<BondId> = None;
-        let mut best_dist = HIT_BOND_DISTANCE;
-        for bond in &self.scene.bonds {
-            let (Some(&a1), Some(&a2)) = (by_id.get(&bond.a), by_id.get(&bond.b)) else {
-                continue;
-            };
-            if self.hidden_molecules.contains(a1.molecule_id.as_str())
-                || self.hidden_molecules.contains(a2.molecule_id.as_str())
-            {
-                continue;
-            }
-            let d = dist_to_segment(wx, wy, a1.x, a1.y, a2.x, a2.y);
-            if d <= best_dist {
-                best_dist = d;
-                best = Some(bond.id);
-            }
-        }
-        best
     }
 
     pub(super) fn visible_bond_at_id(&self, bid: BondId) -> Option<Point> {

@@ -1,4 +1,6 @@
 //! The vertex menu's draft, ranked suggestions and submission policy.
+use snapdraw_core::policy::LabelRankingPolicy;
+use snapdraw_core::{canonicalize_label_case, SuggestionKind};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -26,6 +28,7 @@ pub struct LabelEditor {
     draft: String,
     open: bool,
     focus: usize,
+    policy: LabelRankingPolicy,
 }
 
 #[wasm_bindgen]
@@ -121,45 +124,56 @@ impl LabelEditor {
 }
 
 impl LabelEditor {
+    /// Construct a `LabelEditor` with an explicit [`LabelRankingPolicy`] (dependency injection).
+    #[must_use]
+    pub fn with_policy(policy: LabelRankingPolicy) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
+    /// Populate all registered label suggestions from `snapdraw-core`.
+    pub fn with_catalog(policy: LabelRankingPolicy) -> Self {
+        let mut editor = Self::with_policy(policy);
+        for item in snapdraw_core::get_all_label_suggestions() {
+            editor.register(
+                &item.label,
+                item.kind == SuggestionKind::Element,
+                item.kind == SuggestionKind::Composite,
+            );
+        }
+        editor
+    }
+
     fn rank(&mut self) {
         self.matches.clear();
-        if self.draft.is_empty() {
+        if self.draft.is_empty() || self.policy.max_suggestions == 0 {
             return;
         }
         let query = self.draft.to_lowercase();
-        let short = self.draft.encode_utf16().count() == 1;
         let mut ranked = Vec::new();
         for (i, c) in self.candidates.iter().enumerate() {
             // Keep the recovered menu's stable ordering for equal scores, including
             // the lower-priority medicinal composites shown at the end of the list.
-            let mut score = if c.label.starts_with(&self.draft) {
-                100
-            } else if c.lower.starts_with(&query) {
-                50
-            } else if c.lower.contains(&query) {
-                10
-            } else {
-                0
-            };
-            if score == 0 {
-                continue;
+            if let Some(score) = self.policy.score_candidate(
+                &self.draft,
+                &query,
+                &c.label,
+                &c.lower,
+                c.element,
+                c.composite,
+            ) {
+                ranked.push((i as u32, score));
             }
-            if short && c.element {
-                score += 20;
-            }
-            if c.composite {
-                score += 5;
-            }
-            if c.lower == query
-                && c.label.encode_utf16().count() == self.draft.encode_utf16().count()
-            {
-                score += 50;
-            }
-            ranked.push((i as u32, score));
         }
         ranked.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
-        self.matches
-            .extend(ranked.into_iter().take(8).map(|(id, _)| id));
+        self.matches.extend(
+            ranked
+                .into_iter()
+                .take(self.policy.max_suggestions)
+                .map(|(id, _)| id),
+        );
     }
 
     fn submit(&mut self) -> LabelEffect {
@@ -167,26 +181,12 @@ impl LabelEditor {
         if self.draft.is_empty() {
             return LabelEffect::Close;
         }
-        if let Some(value) = CANONICAL
-            .iter()
-            .find(|s| s.eq_ignore_ascii_case(&self.draft))
-        {
-            self.draft = (*value).to_owned();
+        if let Some(value) = canonicalize_label_case(&self.draft) {
+            self.draft = value.to_owned();
         }
         LabelEffect::Commit
     }
 }
-
-const CANONICAL: &[&str] = &[
-    "Me", "Et", "nPr", "iPr", "nBu", "iBu", "sBu", "tBu", "nPent", "nHex", "nHept", "nOct",
-    "iPent", "cPr", "cBu", "cPent", "cHex", "Cy", "Ph", "Bn", "Tol", "OMe", "OEt", "OiPr", "OtBu",
-    "OAc", "OPh", "OBn", "OMs", "OTs", "OTf", "OTBS", "OTIPS", "OTES", "OTMS", "OTHP", "OPMB",
-    "OMOM", "NMe2", "NEt2", "NHMe", "NHEt", "NHiPr", "NHPh", "NHBn", "NHAc", "NHBoc", "NHCbz",
-    "NHFmoc", "NHTs", "NHMs", "NBoc", "NCbz", "SMe", "SEt", "SPh", "SBn", "SAc", "TMS", "TES",
-    "TBS", "TBDPS", "TIPS", "Boc", "Cbz", "Fmoc", "Alloc", "Troc", "Ac", "Bz", "CHO", "COOMe",
-    "COOEt", "COOtBu", "COOH", "CONH2", "CONMe2", "Ms", "Ts", "Tf", "Ns", "SO2Me", "SO2NH2", "CF3",
-    "OCF3", "SCF3", "CHF2", "OCHF2", "NO2", "CN", "N3", "OH", "NH2", "SH",
-];
 
 #[cfg(test)]
 mod tests {
@@ -315,5 +315,32 @@ mod tests {
         assert_eq!(e.key("Escape"), LabelEffect::Close);
         e.input("");
         assert_eq!(e.key("Enter"), LabelEffect::Close);
+    }
+
+    #[test]
+    fn custom_policy_caps_suggestions_and_reorders_matches() {
+        let custom = LabelRankingPolicy {
+            prefix_exact_case: 10,
+            short_element_bonus: 0,
+            exact_length_match_bonus: 0,
+            composite_bonus: 500,
+            max_suggestions: 2,
+            ..LabelRankingPolicy::default()
+        };
+        let mut e = LabelEditor::with_policy(custom);
+        for (label, element, composite) in [
+            ("O", true, false),
+            ("OMe", false, false),
+            ("OEt", false, false),
+            ("OtBu", false, true),
+        ] {
+            e.register(label, element, composite);
+        }
+        e.input("O");
+        let ids = e.suggestions();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(e.candidates[ids[0] as usize].label, "OtBu");
+        assert_eq!(e.key("Enter"), LabelEffect::Commit);
+        assert_eq!(e.value(), "OtBu");
     }
 }
