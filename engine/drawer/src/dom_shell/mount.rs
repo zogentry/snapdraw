@@ -6,8 +6,7 @@ use super::chrome::{
 use super::help::{build_help_modal, build_tour_overlay, wire_help_and_tour_listeners};
 use super::helpers::{apply_theme_to_document, doc_and_win, make_phosphor_em_icon};
 use super::panels::{
-    build_import_dialog, build_settings_panel, build_text_panel, wire_import_listeners,
-    wire_settings_listeners, wire_text_panel_listeners,
+    build_import_dialog, build_settings_panel, wire_import_listeners, wire_settings_listeners,
 };
 use super::shape_tuning::{build_shape_tuning_bar, wire_shape_tuning_listeners};
 use super::text_tuning::{build_text_tuning_bar, wire_text_tuning_listeners};
@@ -22,7 +21,7 @@ use snapdraw_web_ui::canvas_viewport::CanvasViewport;
 use snapdraw_web_ui::chemistry_toolbar::{AtomColor, ChemistryToolbar, ChooseTool, ToolbarAction};
 use snapdraw_web_ui::dom_listener::Listener;
 use snapdraw_web_ui::drawing_tools::DrawingTools;
-use snapdraw_web_ui::molecular_info::MolecularInfoPanel;
+use snapdraw_web_ui::molecular_info::{LcmsMassOverlay, MolecularInfoPanel};
 use snapdraw_web_ui::project_table::ProjectTableList;
 use snapdraw_web_ui::transform_toolbar::{TransformAction, TransformHandler, TransformToolbar};
 use std::cell::{Cell, RefCell};
@@ -62,6 +61,7 @@ impl DomShell {
         let transform_toolbar = mount_transform_toolbar(&doc, &ws.stage_mount, &actions)?;
         let (molecular_info, molecular_info_ghs, molecular_info_ghs_tooltip) =
             mount_molecular_info(&doc, &ws.stage_mount)?;
+        let lcms_overlay = LcmsMassOverlay::new(&ws.stage_mount)?;
 
         let sidebar_width = Rc::new(Cell::new(255u32));
         let project_list = mount_project_list(&ws.sidebar_top_mount, &sidebar_width, &actions)?;
@@ -97,7 +97,6 @@ impl DomShell {
         let help_dom = build_help_modal(&doc, &portal_body)?;
         let tour_dom = build_tour_overlay(&doc, &portal_body)?;
         let settings_dom = build_settings_panel(&doc, &portal_body, session)?;
-        let text_dom = build_text_panel(&doc, &win, &card, session)?;
 
         wire_navbar_and_zoom_listeners(&win, &nav, &ws, &import_dom, &actions, &mut listeners)?;
         wire_doc_click_dismiss(
@@ -116,7 +115,6 @@ impl DomShell {
             &mut listeners,
         )?;
         wire_settings_listeners(&settings_dom, &nav.settings_btn, &actions, &mut listeners)?;
-        wire_text_panel_listeners(&text_dom, &win, &actions, &mut listeners)?;
         wire_shape_tuning_listeners(
             &shape_tuning_dom,
             &actions.on_shape_style_patch,
@@ -148,7 +146,6 @@ impl DomShell {
             &nav,
             &settings_dom.settings_panel,
             &help_dom.help_modal,
-            &text_dom.text_panel,
             &actions,
             &mut listeners,
         )?;
@@ -213,7 +210,6 @@ impl DomShell {
             set_arrow_len_val: settings_dom.set_arrow_len_val,
             arrow_head_btns: settings_dom.arrow_head_btns,
             set_show_stereo: settings_dom.set_show_stereo,
-            text_panel: text_dom.text_panel,
             zoom_slider: nav.zoom_slider,
             zoom_readout: nav.zoom_readout,
             zoom_editing: nav.zoom_editing,
@@ -248,6 +244,7 @@ impl DomShell {
             text_tuning: text_tuning_dom,
             transform_toolbar,
             molecular_info,
+            lcms_overlay,
             molecular_info_ghs,
             molecular_info_ghs_tooltip,
             molecular_info_ghs_views: Vec::new(),

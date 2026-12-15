@@ -247,5 +247,15 @@
   accent-color: var(--accent-primary);
   cursor: pointer;
 }
-
-
+:root {
+  --accent-info: #2563eb;
+}
+.dark {
+  --accent-info: #60a5fa;
+}
+.mocha {
+  --accent-info: #89b4fa;
+}
+.nord {
+  --accent-info: #88c0d0;
+}

@@ -4,9 +4,8 @@ use crate::session::DrawerSession;
 use serde_json::json;
 use snapdraw_ui_primitives::ui::components::web::{append_segment_control, build_switch};
 use snapdraw_ui_primitives::ui::components::{
-    button_classes, input_classes, segment_control_btn_classes, ButtonIntent, ButtonSize,
-    ButtonVariant, InputIntent, InputSize, SETTINGS_POPOVER_CLASS, UI_LABEL_CLASS,
-    UI_LABEL_TEXT_SM_CLASS,
+    button_classes, segment_control_btn_classes, ButtonIntent, ButtonSize, ButtonVariant,
+    SETTINGS_POPOVER_CLASS, UI_LABEL_CLASS, UI_LABEL_TEXT_SM_CLASS,
 };
 use snapdraw_ui_primitives::ui::icons::{render_svg_class, ICON_GEAR};
 use snapdraw_web_ui::dom_listener::Listener;
@@ -14,7 +13,7 @@ use std::rc::Rc;
 use wasm_bindgen::{prelude::*, JsCast};
 use web_sys::{
     Document, Element, Event, FileReader, HtmlButtonElement, HtmlElement, HtmlInputElement,
-    HtmlOptionElement, HtmlSelectElement, HtmlTextAreaElement, Window,
+    HtmlTextAreaElement,
 };
 
 pub(super) struct ImportDialogDom {
@@ -53,16 +52,6 @@ pub(super) struct SettingsDom {
     pub set_arrow_len_val: Element,
     pub arrow_head_btns: Vec<HtmlButtonElement>,
     pub set_show_stereo: HtmlInputElement,
-}
-
-pub(super) struct TextPanelDom {
-    pub text_panel: HtmlElement,
-    pub text_panel_close_btn: HtmlButtonElement,
-    pub text_panel_content: HtmlInputElement,
-    pub text_panel_size: HtmlInputElement,
-    pub text_panel_family: HtmlSelectElement,
-    pub text_panel_color: HtmlInputElement,
-    pub text_panel_insert_btn: HtmlButtonElement,
 }
 
 pub(super) fn build_import_dialog(
@@ -768,231 +757,5 @@ pub(super) fn wire_settings_listeners(
             Ok(())
         }
     })?);
-    Ok(())
-}
-
-pub(super) fn build_text_panel(
-    doc: &Document,
-    win: &Window,
-    card: &Element,
-    session: &DrawerSession,
-) -> Result<TextPanelDom, JsValue> {
-    let saved_text_cfg = win
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|s| s.get_item("snapdraw-text-settings").ok().flatten())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-    let init_txt_size = saved_text_cfg
-        .as_ref()
-        .and_then(|v| v.get("fontSize").and_then(serde_json::Value::as_f64))
-        .unwrap_or(session.style.text_font_size_px);
-    let init_txt_fam = saved_text_cfg
-        .as_ref()
-        .and_then(|v| v.get("fontFamily").and_then(serde_json::Value::as_str))
-        .unwrap_or(&session.style.text_font_family)
-        .to_owned();
-    let init_txt_col = saved_text_cfg
-        .as_ref()
-        .and_then(|v| v.get("color").and_then(serde_json::Value::as_str))
-        .unwrap_or("")
-        .to_owned();
-
-    let text_panel: HtmlElement = doc.create_element("div")?.dyn_into()?;
-    text_panel.set_attribute("data-testid", "drawer-text-panel")?;
-    text_panel.set_attribute("role", "dialog")?;
-    text_panel.set_attribute("aria-label", "Styled Text Annotation")?;
-    text_panel.set_class_name(
-        "fixed top-[120px] left-6 z-[95] w-72 max-w-[calc(100vw-32px)] bg-elevated text-foreground rounded-[5px] p-3 shadow-xl flex-col gap-2 text-xs",
-    );
-    text_panel.set_attribute(
-        "style",
-        "display:none;border: 1px solid var(--frame-border);",
-    )?;
-    let txt_hdr = doc.create_element("div")?;
-    txt_hdr.set_class_name("flex items-center justify-between");
-    let txt_title = doc.create_element("strong")?;
-    txt_title.set_text_content(Some("Styled Text Annotation"));
-    let text_panel_close_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
-    text_panel_close_btn.set_type("button");
-    text_panel_close_btn.set_title("Close styled text panel");
-    text_panel_close_btn.set_attribute("data-testid", "text-panel-close-btn")?;
-    text_panel_close_btn.set_attribute("aria-label", "Close styled text panel")?;
-    text_panel_close_btn.set_class_name(&button_classes(
-        ButtonVariant::Outlined,
-        ButtonIntent::None,
-        ButtonSize::Small,
-        false,
-        false,
-        "",
-    ));
-    text_panel_close_btn.set_text_content(Some("Close"));
-    txt_hdr.append_child(&txt_title)?;
-    txt_hdr.append_child(&text_panel_close_btn)?;
-    text_panel.append_child(&txt_hdr)?;
-
-    let text_panel_content: HtmlInputElement = doc.create_element("input")?.dyn_into()?;
-    text_panel_content.set_type("text");
-    text_panel_content.set_value("rt, 12 h");
-    text_panel_content.set_attribute("data-testid", "text-panel-content")?;
-    text_panel_content.set_attribute("placeholder", "Conditions / label text")?;
-    text_panel_content.set_class_name(&input_classes(
-        InputIntent::None,
-        InputSize::Small,
-        "h-[28px] text-xs",
-    ));
-    text_panel.append_child(&text_panel_content)?;
-
-    let txt_row = doc.create_element("div")?;
-    txt_row.set_class_name("grid gap-1.5");
-    txt_row.set_attribute("style", "grid-template-columns:72px 1fr 78px;")?;
-    let text_panel_size: HtmlInputElement = doc.create_element("input")?.dyn_into()?;
-    text_panel_size.set_type("number");
-    text_panel_size.set_min("10");
-    text_panel_size.set_max("48");
-    text_panel_size.set_value(&format!("{init_txt_size:.0}"));
-    text_panel_size.set_attribute("data-testid", "text-panel-size")?;
-    text_panel_size.set_attribute("aria-label", "Text font size")?;
-    text_panel_size.set_class_name(&input_classes(
-        InputIntent::None,
-        InputSize::Small,
-        "h-[28px] px-1.5 text-xs",
-    ));
-    let text_panel_family: HtmlSelectElement = doc.create_element("select")?.dyn_into()?;
-    text_panel_family.set_attribute("data-testid", "text-panel-family")?;
-    text_panel_family.set_attribute("aria-label", "Text font family")?;
-    text_panel_family
-        .set_class_name("h-[28px] px-1 rounded-[3px] bg-surface text-foreground text-[11px]");
-    text_panel_family.set_attribute("style", "border: 1px solid var(--frame-border);")?;
-    for (fam_val, fam_lbl) in [
-        ("Inter, system-ui, -apple-system, sans-serif", "Sans"),
-        ("Georgia, serif", "Serif"),
-        ("ui-monospace, SFMono-Regular, Menlo, monospace", "Mono"),
-    ] {
-        let opt: HtmlOptionElement = doc.create_element("option")?.dyn_into()?;
-        opt.set_value(fam_val);
-        opt.set_text_content(Some(fam_lbl));
-        text_panel_family.append_child(&opt)?;
-    }
-    text_panel_family.set_value(&init_txt_fam);
-    let text_panel_color: HtmlInputElement = doc.create_element("input")?.dyn_into()?;
-    text_panel_color.set_type("text");
-    text_panel_color.set_value(&init_txt_col);
-    text_panel_color.set_placeholder("Auto");
-    text_panel_color.set_attribute("data-testid", "text-panel-color")?;
-    text_panel_color.set_attribute("aria-label", "Text color")?;
-    text_panel_color.set_class_name(&input_classes(
-        InputIntent::None,
-        InputSize::Small,
-        "h-[28px] px-1.5 text-[11px]",
-    ));
-    txt_row.append_child(&text_panel_size)?;
-    txt_row.append_child(&text_panel_family)?;
-    txt_row.append_child(&text_panel_color)?;
-    text_panel.append_child(&txt_row)?;
-
-    let text_panel_insert_btn: HtmlButtonElement = doc.create_element("button")?.dyn_into()?;
-    text_panel_insert_btn.set_type("button");
-    text_panel_insert_btn.set_title("Insert styled text annotation");
-    text_panel_insert_btn.set_attribute("data-testid", "text-panel-insert-btn")?;
-    text_panel_insert_btn.set_attribute("aria-label", "Insert styled text annotation")?;
-    text_panel_insert_btn.set_class_name(&button_classes(
-        ButtonVariant::Filled,
-        ButtonIntent::Accent,
-        ButtonSize::Default,
-        false,
-        false,
-        "w-full font-semibold",
-    ));
-    text_panel_insert_btn.set_text_content(Some("Insert Text"));
-    text_panel.append_child(&text_panel_insert_btn)?;
-    card.append_child(&text_panel)?;
-
-    Ok(TextPanelDom {
-        text_panel,
-        text_panel_close_btn,
-        text_panel_content,
-        text_panel_size,
-        text_panel_family,
-        text_panel_color,
-        text_panel_insert_btn,
-    })
-}
-
-pub(super) fn wire_text_panel_listeners(
-    dom: &TextPanelDom,
-    win: &Window,
-    actions: &DomActions,
-    listeners: &mut Vec<Listener>,
-) -> Result<(), JsValue> {
-    let save_text_settings = {
-        let w = win.clone();
-        let sz = dom.text_panel_size.clone();
-        let fam = dom.text_panel_family.clone();
-        let col = dom.text_panel_color.clone();
-        let upd = Rc::clone(&actions.on_update_style);
-        Rc::new(move || {
-            let font_size = sz.value().parse::<f64>().unwrap_or(16.0).clamp(10.0, 48.0);
-            let font_family = fam.value();
-            let color_str = col.value().trim().to_owned();
-            let color_val = if color_str.is_empty() {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::String(color_str)
-            };
-            let payload = json!({
-                "fontSize": font_size,
-                "fontFamily": font_family,
-                "color": color_val,
-            });
-            if let Ok(Some(ls)) = w.local_storage() {
-                let _ = ls.set_item("snapdraw-text-settings", &payload.to_string());
-            }
-            upd(json!({
-                "textFontSizePx": font_size,
-                "textFontFamily": font_family,
-                "textColor": color_val,
-            }));
-        })
-    };
-    for ev_el in [
-        dom.text_panel_size.as_ref(),
-        dom.text_panel_family.as_ref(),
-        dom.text_panel_color.as_ref(),
-    ] {
-        let saver = Rc::clone(&save_text_settings);
-        listeners.push(Listener::attach(ev_el, "change", move |_: Event| {
-            saver();
-            Ok(())
-        })?);
-    }
-    listeners.push(Listener::attach(
-        dom.text_panel_close_btn.as_ref(),
-        "click",
-        {
-            let cb = Rc::clone(&actions.on_toggle_text_panel);
-            move |_: Event| {
-                cb(Some(false));
-                Ok(())
-            }
-        },
-    )?);
-    listeners.push(Listener::attach(
-        dom.text_panel_insert_btn.as_ref(),
-        "click",
-        {
-            let inp = dom.text_panel_content.clone();
-            let saver = Rc::clone(&save_text_settings);
-            let cb = Rc::clone(&actions.on_insert_styled_text);
-            move |_: Event| {
-                saver();
-                let txt = inp.value();
-                if !txt.trim().is_empty() {
-                    cb(txt);
-                }
-                Ok(())
-            }
-        },
-    )?);
     Ok(())
 }

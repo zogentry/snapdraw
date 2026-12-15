@@ -27,7 +27,7 @@ use snapdraw_web_ui::dom_listener::Listener;
 use snapdraw_web_ui::drawing_tools::DrawingTools;
 use snapdraw_web_ui::element_picker::ElementPicker;
 use snapdraw_web_ui::ghs_pictogram::GhsPictogramView;
-use snapdraw_web_ui::molecular_info::MolecularInfoPanel;
+use snapdraw_web_ui::molecular_info::{LcmsMassOverlay, MolecularInfoPanel};
 use snapdraw_web_ui::project_table::ProjectTableList;
 use snapdraw_web_ui::transform_toolbar::TransformToolbar;
 use std::cell::{Cell, RefCell};
@@ -114,8 +114,6 @@ pub struct DomActions {
     pub on_shape_style_patch: ShapeStyleCb,
     pub on_text_style_patch: TextStyleCb,
     pub on_search_substructure: Rc<dyn Fn(&str) -> serde_json::Value>,
-    pub on_toggle_text_panel: Rc<dyn Fn(Option<bool>)>,
-    pub on_insert_styled_text: Rc<dyn Fn(String)>,
     pub on_help_search: Rc<dyn Fn(String)>,
     pub on_tour_action: Rc<dyn Fn(&'static str)>,
 }
@@ -170,7 +168,6 @@ pub struct DomShell {
     set_arrow_len_val: Element,
     arrow_head_btns: Vec<HtmlButtonElement>,
     set_show_stereo: HtmlInputElement,
-    text_panel: HtmlElement,
     zoom_slider: HtmlInputElement,
     zoom_readout: Element,
     zoom_editing: Rc<Cell<bool>>,
@@ -205,6 +202,7 @@ pub struct DomShell {
     text_tuning: text_tuning::TextTuningBarDom,
     transform_toolbar: TransformToolbar,
     molecular_info: MolecularInfoPanel,
+    lcms_overlay: LcmsMassOverlay,
     molecular_info_ghs: Element,
     molecular_info_ghs_tooltip: Element,
     molecular_info_ghs_views: Vec<GhsPictogramView>,

@@ -14,6 +14,7 @@ use snapdraw_ui_primitives::ui::icons::{render_svg_class, ICON_CARET_RIGHT};
 use snapdraw_web_ui::dom_listener::Listener;
 use snapdraw_web_ui::drawing_tools::ToolName;
 use snapdraw_web_ui::ghs_pictogram::GhsPictogramView;
+use snapdraw_web_ui::molecular_info::compute_lcms_mass_entries;
 use snapdraw_web_ui::transform_toolbar::{CanvasPoint, SelectionBounds};
 use std::collections::HashSet;
 use wasm_bindgen::{JsCast, JsValue};
@@ -223,14 +224,6 @@ impl DomShell {
             let _ = st.set_property("overflow-y", "auto");
         }
         self.sync_settings_sliders(session);
-        let _ = self.text_panel.style().set_property(
-            "display",
-            if session.text_panel_open {
-                "flex"
-            } else {
-                "none"
-            },
-        );
     }
 
     fn sync_settings_sliders(&self, session: &DrawerSession) {
@@ -740,6 +733,7 @@ impl DomShell {
             let target_ids = collect_info_target_atoms(session);
             if target_ids.is_empty() {
                 self.molecular_info.update(false, "", 0.0, 0.0);
+                self.lcms_overlay.update(&[])?;
             } else {
                 let props = compute_component_properties(&session.scene, &target_ids);
                 if !props.formula.is_empty() && props.molecular_weight > 0.0 {
@@ -764,9 +758,19 @@ impl DomShell {
                 } else {
                     self.molecular_info.update(false, "", 0.0, 0.0);
                 }
+                let selected_ids: Vec<AtomId> = session.selected_atom_ids.iter().copied().collect();
+                let lcms_entries = compute_lcms_mass_entries(
+                    &session.scene,
+                    &selected_ids,
+                    session.hovered_mol_id.as_ref().map(|m| m.as_str()),
+                    &session.molecule_names,
+                    &session.hidden_molecules,
+                );
+                self.lcms_overlay.update(&lcms_entries)?;
             }
         } else {
             self.molecular_info.update(false, "", 0.0, 0.0);
+            self.lcms_overlay.update(&[])?;
         }
         self.sync_molecular_info_ghs(active_safety)
     }

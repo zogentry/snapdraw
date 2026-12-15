@@ -115,8 +115,7 @@ impl DrawerSession {
             | "overlay.openContextMenu"
             | "overlay.closeAll"
             | "overlay.toggleHelp"
-            | "overlay.toggleSettings"
-            | "overlay.toggleTextPanel" => self.cmd_ui_state(command_id, args),
+            | "overlay.toggleSettings" => self.cmd_ui_state(command_id, args),
             "io.exportV3" | "io.importV3" | "io.exportCdxml" | "io.exportSdf" | "io.importAuto"
             | "io.importSmiles" | "io.importMol" | "io.importSdf" | "io.importCdxml" => {
                 self.cmd_io(command_id, args)
@@ -932,14 +931,6 @@ impl DrawerSession {
                     .unwrap_or(!self.settings_open);
                 self.set_settings_open(next);
                 Ok(json!({ "settingsOpen": self.settings_open }))
-            }
-            "overlay.toggleTextPanel" => {
-                let next = args
-                    .get("open")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(!self.text_panel_open);
-                self.set_text_panel_open(next);
-                Ok(json!({ "textPanelOpen": self.text_panel_open }))
             }
             _ => unreachable!(),
         }

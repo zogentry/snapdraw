@@ -4,7 +4,7 @@ use crate::render_cache::{
     bond_parts_to_v3_shape, estimate_text_box_size_styled, standalone_element_preview, RenderCache,
     ATOM_FONT_FAMILY, BOND_PERIOD,
 };
-use crate::session::DrawerSession;
+use crate::session::{AlignmentAxis, DrawerSession};
 use snapdraw_core::elements::cpk_color;
 use snapdraw_core::model::{AtomId, AtomNode, BondStereo};
 use snapdraw_core::registries::{CanvasPalette, ThemeDefinition};
@@ -85,6 +85,13 @@ impl DomShell {
         self.update_empty_crosshair(session);
 
         self.render_visual_rects(session, palette)?;
+        let guide_color = css_var(
+            &self.doc,
+            &self.win,
+            "--accent-info",
+            &palette.bond_selected,
+        );
+        self.render_alignment_guides(session, &guide_color)?;
 
         let by_id: HashMap<AtomId, &AtomNode> =
             session.scene.atoms.iter().map(|a| (a.id, a)).collect();
@@ -176,6 +183,46 @@ impl DomShell {
                 rect.label.as_deref().unwrap_or(""),
                 &session.style.text_font_family,
             )?;
+        }
+        Ok(())
+    }
+
+    fn render_alignment_guides(
+        &self,
+        session: &DrawerSession,
+        guide_color: &str,
+    ) -> Result<(), JsValue> {
+        let guides = session.interaction.alignment_guides();
+        if guides.is_empty() {
+            return Ok(());
+        }
+        let top_left = session.camera.screen_to_world(0.0, 0.0);
+        let bot_right = session.camera.screen_to_world(
+            session.camera.width.max(1.0),
+            session.camera.height.max(1.0),
+        );
+        let min_x = top_left.x.min(bot_right.x);
+        let max_x = top_left.x.max(bot_right.x);
+        let min_y = top_left.y.min(bot_right.y);
+        let max_y = top_left.y.max(bot_right.y);
+        let mut segments = Vec::with_capacity(guides.len() * 4);
+        for guide in guides {
+            if !guide.value.is_finite() {
+                continue;
+            }
+            match guide.axis {
+                AlignmentAxis::X => {
+                    segments.extend_from_slice(&[guide.value, min_y, guide.value, max_y]);
+                }
+                AlignmentAxis::Y => {
+                    segments.extend_from_slice(&[min_x, guide.value, max_x, guide.value]);
+                }
+            }
+        }
+        if !segments.is_empty() {
+            let line_width = 1.0 / session.camera.scale.max(0.25);
+            self.viewport
+                .paint_ghost_segments(&segments, guide_color, line_width, true, 0.85)?;
         }
         Ok(())
     }
