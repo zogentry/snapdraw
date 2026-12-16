@@ -4821,3 +4821,146 @@ fn narrow_end_only_wedge_stereo_and_l_alanine_smiles_cdxml_parity() {
         "CDXML WedgeEnd from 10->11 sets narrow end at atom 11 only"
     );
 }
+
+#[test]
+fn arrow_proximity_role_inference_and_manual_protection_invariants() {
+    let mut scene = SceneSnapshot::empty();
+    let left_id = MoleculeId::new("mol-left");
+    let right_id = MoleculeId::new("mol-right");
+
+    // Ethane on the left (x in [80, 107], y = 200)
+    let a1 = AtomId(1);
+    let a2 = AtomId(2);
+    scene.atoms.extend([
+        AtomNode::carbon(a1, 80.0, 200.0, left_id.clone()),
+        AtomNode::carbon(a2, 107.0, 200.0, left_id.clone()),
+    ]);
+    scene.bonds.push(BondEdge::single(BondId(1), a1, a2));
+
+    // Propane on the right (x in [240, 294], y = 200)
+    let a3 = AtomId(3);
+    let a4 = AtomId(4);
+    let a5 = AtomId(5);
+    scene.atoms.extend([
+        AtomNode::carbon(a3, 240.0, 200.0, right_id.clone()),
+        AtomNode::carbon(a4, 267.0, 200.0, right_id.clone()),
+        AtomNode::carbon(a5, 294.0, 200.0, right_id.clone()),
+    ]);
+    scene.bonds.extend([
+        BondEdge::single(BondId(2), a3, a4),
+        BondEdge::single(BondId(3), a4, a5),
+    ]);
+    scene.next_atom_id = 6;
+    scene.next_bond_id = 4;
+    scene.next_molecule_seq = 3;
+
+    // (a) Left -> right reaction arrow assigns SM (left) + PDT (right)
+    scene
+        .arrows
+        .push(ArrowNode::reaction("arrow-1", 141.0, 200.0, 206.0, 200.0));
+    let inferred_lr = infer_reaction_arrow_roles(&scene, 1.0);
+    assert_eq!(
+        inferred_lr.get(left_id.as_str()),
+        Some(&ExperimentRole::Starting)
+    );
+    assert_eq!(
+        inferred_lr.get(right_id.as_str()),
+        Some(&ExperimentRole::Product)
+    );
+
+    let mut exp = ExperimentState::new();
+    exp.sync_from_scene("page-1", &scene).unwrap();
+    assert!(exp
+        .apply_reaction_arrow_roles("page-1", &scene, 1.0)
+        .unwrap());
+    let rows_lr = exp.rows("page-1").unwrap();
+    assert_eq!(rows_lr[0].role, ExperimentRole::Starting);
+    assert_eq!(rows_lr[1].role, ExperimentRole::Product);
+
+    // (b) Reversing the arrow flips inferred roles cleanly
+    scene.arrows[0].x1 = 206.0;
+    scene.arrows[0].x2 = 141.0;
+    assert!(exp
+        .apply_reaction_arrow_roles("page-1", &scene, 1.0)
+        .unwrap());
+    let rows_rl = exp.rows("page-1").unwrap();
+    assert_eq!(rows_rl[0].role, ExperimentRole::Product);
+    assert_eq!(rows_rl[1].role, ExperimentRole::Starting);
+
+    // (c) Removing the arrow clears auto-inferred roles back to Unassigned
+    let saved_arrow = scene.arrows.pop().unwrap();
+    assert!(exp
+        .apply_reaction_arrow_roles("page-1", &scene, 1.0)
+        .unwrap());
+    let rows_none = exp.rows("page-1").unwrap();
+    assert_eq!(rows_none[0].role, ExperimentRole::Unassigned);
+    assert_eq!(rows_none[1].role, ExperimentRole::Unassigned);
+
+    // (d) Restore left -> right arrow, manually assign left SM + 120 mg, and assign right Reagent
+    scene.arrows.push(saved_arrow);
+    scene.arrows[0].x1 = 141.0;
+    scene.arrows[0].x2 = 206.0;
+    exp.set_role("page-1", &left_id, ExperimentRole::Starting)
+        .unwrap();
+    exp.set_weighed_mass_str("page-1", &left_id, "120").unwrap();
+    exp.set_role("page-1", &right_id, ExperimentRole::Reagent)
+        .unwrap();
+    // Flip arrow right -> left: neither manual SM nor manual Reagent may be overwritten,
+    // and product side cannot steal Starting when protected SM already exists.
+    scene.arrows[0].x1 = 206.0;
+    scene.arrows[0].x2 = 141.0;
+    assert!(!exp
+        .apply_reaction_arrow_roles("page-1", &scene, 1.0)
+        .unwrap());
+    scene.arrows.clear();
+    assert!(!exp
+        .apply_reaction_arrow_roles("page-1", &scene, 1.0)
+        .unwrap());
+    let rows_protected = exp.rows("page-1").unwrap();
+    assert_eq!(rows_protected[0].role, ExperimentRole::Starting);
+    assert!((rows_protected[0].mass_mg.unwrap().get() - 120.0).abs() < 1e-9);
+    assert_eq!(rows_protected[1].role, ExperimentRole::Reagent);
+
+    // (e) Legacy serialized row with "role": "starting" and no arrow flags stays protected
+    let legacy_json = r#"{
+      "pages": {
+        "page-1": {
+          "rows": [{
+            "id": "mol-right",
+            "name": "C3H8",
+            "formula": "C3H8",
+            "molecularWeight": 44.097,
+            "role": "starting",
+            "quantity": { "basis": "weighed", "weighedMass": 120.0, "weighedMassRaw": "120" },
+            "active": true
+          }],
+          "protocol": { "title": "", "procedure": "", "conditions": { "solvent": "", "concentration": "", "volume": "", "time": "", "temperature": "", "atmosphere": "" }, "observations": "" }
+        }
+      }
+    }"#;
+    let mut legacy_exp: ExperimentState = serde_json::from_str(legacy_json).unwrap();
+    let mut split_scene = scene.clone();
+    split_scene.atoms.retain(|a| a.molecule_id == right_id);
+    split_scene.bonds.retain(|b| b.id.0 == 2 || b.id.0 == 3);
+    assert!(!legacy_exp
+        .apply_reaction_arrow_roles("page-1", &split_scene, 1.0)
+        .unwrap());
+    assert_eq!(
+        legacy_exp.rows("page-1").unwrap()[0].role,
+        ExperimentRole::Starting
+    );
+
+    // (f) Larger-fragment split retains winning SM role & 120 mg mass while fresh fragment starts unmeasured
+    split_scene.bonds.retain(|b| b.id != BondId(3)); // splits C3H8 (2+1): larger keeps mol-right
+    legacy_exp
+        .reconcile_scene_edit("page-1", &mut split_scene)
+        .unwrap();
+    let after_split = legacy_exp.rows("page-1").unwrap();
+    assert_eq!(after_split.len(), 2);
+    let survivor = after_split.iter().find(|r| r.id == right_id).unwrap();
+    let fresh = after_split.iter().find(|r| r.id != right_id).unwrap();
+    assert_eq!(survivor.role, ExperimentRole::Starting);
+    assert!((survivor.mass_mg.unwrap().get() - 120.0).abs() < 1e-9);
+    assert_eq!(fresh.role, ExperimentRole::Unassigned);
+    assert!(fresh.mass_mg.is_none());
+}

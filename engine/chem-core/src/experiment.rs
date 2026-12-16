@@ -6,7 +6,7 @@ use crate::elements::element_by_symbol;
 use crate::ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, GhsSafetyData,
 };
-use crate::model::{CoreError, MoleculeId, SceneSnapshot};
+use crate::model::{ArrowKind, CoreError, MoleculeId, SceneSnapshot};
 use crate::scene::{compute_scene_component_properties, reconcile_fragment_ownership};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -961,6 +961,127 @@ fn is_default_stoich_coeff(v: &f64) -> bool {
     (*v - 1.0).abs() <= 1e-12
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Classify each molecule bounding box `[min_x, min_y, max_x, max_y]` against
+/// a reaction arrow `(tail_x, tail_y) -> (head_x, head_y)` at camera `zoom`.
+///
+/// Returns `1` for the closest eligible molecule near the arrow tail (`SM`),
+/// `2` for the closest eligible molecule near the arrow head (`PDT`), and `0`
+/// otherwise. Matches the 50-unit midpoint radius and `80.0 / zoom` facing-edge
+/// corridor of the original drawer.
+#[must_use]
+pub fn classify_arrow_proximity(
+    tail_x: f64,
+    tail_y: f64,
+    head_x: f64,
+    head_y: f64,
+    zoom: f64,
+    boxes: &[[f64; 4]],
+) -> Vec<u8> {
+    let mut roles = vec![0; boxes.len()];
+    let dx = head_x - tail_x;
+    let dy = head_y - tail_y;
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length == 0.0 {
+        return roles;
+    }
+    let (ux, uy) = (dx / length, dy / length);
+    let safe_zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let threshold = 80.0 / safe_zoom;
+    let mut winners = [None, None];
+    let mut best = [f64::INFINITY; 2];
+
+    for (i, b) in boxes.iter().enumerate() {
+        if !b.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let (cx, cy) = ((b[0] + b[2]) * 0.5 - tail_x, (b[1] + b[3]) * 0.5 - tail_y);
+        let (hx, hy) = ((b[2] - b[0]) * 0.5, (b[3] - b[1]) * 0.5);
+        let along = cx * ux + cy * uy;
+        let across = -cx * uy + cy * ux;
+        let extent = hx * ux.abs() + hy * uy.abs();
+        let edge = if along < length * 0.5 {
+            along + extent
+        } else {
+            along - extent
+        };
+        let side = usize::from((edge - length).abs() <= edge.abs());
+        let distance = (if side == 0 { edge } else { edge - length }).hypot(across);
+        let gap = if side == 0 { -edge } else { edge - length };
+        let in_line = across.abs() <= hx * uy.abs() + hy * ux.abs();
+        if (distance <= 50.0 || (in_line && gap >= 0.0 && gap <= threshold))
+            && distance < best[side]
+        {
+            winners[side] = Some(i);
+            best[side] = distance;
+        }
+    }
+
+    for (side, winner) in winners.into_iter().enumerate() {
+        if let Some(i) = winner {
+            roles[i] = side as u8 + 1;
+        }
+    }
+    roles
+}
+
+/// Infer `Starting` (`SM`) and `Product` (`PDT`) roles from proximity to the
+/// scene's primary reaction arrow (first `ArrowKind::Reaction`, falling back to
+/// the first arrow for legacy scenes).
+#[must_use]
+pub fn infer_reaction_arrow_roles(
+    scene: &SceneSnapshot,
+    zoom: f64,
+) -> BTreeMap<String, ExperimentRole> {
+    let mut result = BTreeMap::new();
+    let Some(arrow) = scene
+        .arrows
+        .iter()
+        .find(|a| a.kind == ArrowKind::Reaction)
+        .or_else(|| scene.arrows.first())
+    else {
+        return result;
+    };
+
+    let mut mol_boxes: BTreeMap<String, [f64; 4]> = BTreeMap::new();
+    for atom in &scene.atoms {
+        mol_boxes
+            .entry(atom.molecule_id.0.clone())
+            .and_modify(|b| {
+                b[0] = b[0].min(atom.x);
+                b[1] = b[1].min(atom.y);
+                b[2] = b[2].max(atom.x);
+                b[3] = b[3].max(atom.y);
+            })
+            .or_insert([atom.x, atom.y, atom.x, atom.y]);
+    }
+    if mol_boxes.is_empty() {
+        return result;
+    }
+
+    let (ids, boxes): (Vec<String>, Vec<[f64; 4]>) = mol_boxes.into_iter().unzip();
+    let classified = classify_arrow_proximity(arrow.x1, arrow.y1, arrow.x2, arrow.y2, zoom, &boxes);
+    for (id, code) in ids.into_iter().zip(classified) {
+        match code {
+            1 => {
+                result.insert(id, ExperimentRole::Starting);
+            }
+            2 => {
+                result.insert(id, ExperimentRole::Product);
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
 /// Persisted per-molecule row record (stored per page, including temporarily inactive rows for undo).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -971,6 +1092,10 @@ struct StoredReagentRow {
     molecular_weight: Option<GramsPerMol>,
     exact_mass: Option<f64>,
     role: ExperimentRole,
+    #[serde(default, skip_serializing_if = "is_false")]
+    role_inferred_by_arrow: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    role_manual: bool,
     #[serde(
         default = "default_stoich_coeff",
         skip_serializing_if = "is_default_stoich_coeff"
@@ -1301,6 +1426,8 @@ impl ExperimentState {
                     molecular_weight: mol.molecular_weight,
                     exact_mass: mol.exact_mass,
                     role: ExperimentRole::Unassigned,
+                    role_inferred_by_arrow: false,
+                    role_manual: false,
                     coeff: 1.0,
                     coeff_raw: None,
                     quantity: QuantityInputs::default(),
@@ -1445,6 +1572,8 @@ impl ExperimentState {
             molecular_weight,
             exact_mass: None,
             role: ExperimentRole::Unassigned,
+            role_inferred_by_arrow: false,
+            role_manual: false,
             coeff: 1.0,
             coeff_raw: None,
             quantity: QuantityInputs::default(),
@@ -1557,24 +1686,72 @@ impl ExperimentState {
 
     /// Set the role for `mol_id` on `page_id`. Assigning [`ExperimentRole::Starting`]
     /// demotes any previous starting material on the same page to [`ExperimentRole::Reagent`]
-    /// while preserving all measurements.
+    /// while preserving all measurements. Explicit role changes mark `role_manual = true` so
+    /// subsequent arrow-proximity inference never overwrites manual overrides.
     pub fn set_role(
         &mut self,
         page_id: &str,
         mol_id: &MoleculeId,
         role: ExperimentRole,
     ) -> Result<(), CoreError> {
-        self.row_mut(page_id, mol_id)?.role = role;
+        let target = self.row_mut(page_id, mol_id)?;
+        target.role = role;
+        target.role_inferred_by_arrow = false;
+        target.role_manual = true;
         if role == ExperimentRole::Starting {
             if let Some(page) = self.pages.get_mut(page_id) {
                 for row in &mut page.rows {
                     if row.active && &row.id != mol_id && row.role == ExperimentRole::Starting {
                         row.role = ExperimentRole::Reagent;
+                        row.role_inferred_by_arrow = false;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Infer and apply `Starting` (`SM`) and `Product` (`PDT`) roles on `page_id`
+    /// from reaction-arrow proximity without ever overwriting manual or legacy roles.
+    pub fn apply_reaction_arrow_roles(
+        &mut self,
+        page_id: &str,
+        scene: &SceneSnapshot,
+        zoom: f64,
+    ) -> Result<bool, CoreError> {
+        validate_id(page_id, "page")?;
+        let Some(page) = self.pages.get_mut(page_id) else {
+            return Ok(false);
+        };
+        let inferred = infer_reaction_arrow_roles(scene, zoom);
+        let has_protected_starting = page
+            .rows
+            .iter()
+            .any(|r| r.active && r.role == ExperimentRole::Starting && !r.role_inferred_by_arrow);
+        let mut changed = false;
+        for row in &mut page.rows {
+            if !row.active || row.manual {
+                continue;
+            }
+            let protected = row.role_manual
+                || (row.role != ExperimentRole::Unassigned && !row.role_inferred_by_arrow);
+            if protected {
+                continue;
+            }
+            let (next_role, next_inferred) = match inferred.get(row.id.as_str()).copied() {
+                Some(ExperimentRole::Starting) if !has_protected_starting => {
+                    (ExperimentRole::Starting, true)
+                }
+                Some(ExperimentRole::Product) => (ExperimentRole::Product, true),
+                _ => (ExperimentRole::Unassigned, false),
+            };
+            if row.role != next_role || row.role_inferred_by_arrow != next_inferred {
+                row.role = next_role;
+                row.role_inferred_by_arrow = next_inferred;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     pub fn set_basis(
@@ -1824,6 +2001,8 @@ impl ExperimentState {
                 CoreError::NotFound(format!("Target molecule \"{to_id}\" not found."))
             })?;
         target.role = source.role;
+        target.role_inferred_by_arrow = source.role_inferred_by_arrow;
+        target.role_manual = source.role_manual;
         target.coeff = source.coeff;
         target.coeff_raw = source.coeff_raw;
         target.quantity = source.quantity;
