@@ -8785,3 +8785,100 @@ fn ux_alignment_guides_edge_auto_zoom_and_text_panel_pruned() {
         false,
     );
 }
+
+#[test]
+fn smart_reaction_arrow_gap_placement_and_camera_scale() {
+    let opts = DrawerOptions {
+        initial_width: 800.0,
+        initial_height: 500.0,
+        ..DrawerOptions::default()
+    };
+    let drawer = SnapChemDrawer::new(opts);
+    assert!((drawer.camera_scale() - 1.0).abs() < 1e-9);
+
+    // 0 molecules -> centered in viewport (arrow_len = 65.0)
+    drawer.create_default_reaction_arrow(None, None).unwrap();
+    let a0 = drawer.scene().arrows[0].clone();
+    assert!(((a0.x1 + a0.x2) * 0.5 - 400.0).abs() < 1e-6);
+    assert!((a0.y1 - 250.0).abs() < 1e-6);
+
+    // 1 molecule (x in [100, 150], y in [180, 220]) -> placed to the right (max_x + 32.0)
+    drawer.clear_canvas();
+    let m1 = MoleculeId::new("mol-1");
+    let mut single_scene = SceneSnapshot {
+        atoms: vec![
+            AtomNode::carbon(AtomId(1), 100.0, 180.0, m1.clone()),
+            AtomNode::carbon(AtomId(2), 150.0, 220.0, m1),
+        ],
+        bonds: vec![BondEdge::single(BondId(1), AtomId(1), AtomId(2))],
+        next_atom_id: 3,
+        next_bond_id: 2,
+        next_molecule_seq: 2,
+        ..SceneSnapshot::empty()
+    };
+    drawer.load_scene(single_scene.clone(), true, false);
+    drawer.create_default_reaction_arrow(None, None).unwrap();
+    let a1 = &drawer.scene().arrows[0];
+    assert!((a1.x1 - (150.0 + 32.0)).abs() < 1e-6);
+    assert!((a1.y1 - 200.0).abs() < 1e-6);
+
+    // 2 molecules side-by-side: m1 [100,150] y=180..220, m2 [300,360] y=200..260 -> gap midpoint 225.0
+    let m2 = MoleculeId::new("mol-2");
+    single_scene.atoms.extend([
+        AtomNode::carbon(AtomId(3), 300.0, 200.0, m2.clone()),
+        AtomNode::carbon(AtomId(4), 360.0, 260.0, m2),
+    ]);
+    single_scene
+        .bonds
+        .push(BondEdge::single(BondId(2), AtomId(3), AtomId(4)));
+    single_scene.next_atom_id = 5;
+    single_scene.next_bond_id = 3;
+    single_scene.next_molecule_seq = 3;
+    drawer.load_scene(single_scene.clone(), true, false);
+    drawer.create_default_reaction_arrow(None, None).unwrap();
+    let a2 = &drawer.scene().arrows[0];
+    assert!(((a2.x1 + a2.x2) * 0.5 - 225.0).abs() < 1e-6);
+    assert!((a2.y1 - 215.0).abs() < 1e-6); // avg of 200 and 230
+
+    // 3 molecules: m1 [100,140], m2 [180,220] (gap=40), m3 [420,460] (gap=200) -> chooses largest gap [220,420] mid 320
+    let mut three_scene = SceneSnapshot::empty();
+    let m3 = MoleculeId::new("mol-3");
+    three_scene.atoms.extend([
+        AtomNode::carbon(AtomId(1), 100.0, 100.0, MoleculeId::new("mol-1")),
+        AtomNode::carbon(AtomId(2), 140.0, 100.0, MoleculeId::new("mol-1")),
+        AtomNode::carbon(AtomId(3), 180.0, 100.0, MoleculeId::new("mol-2")),
+        AtomNode::carbon(AtomId(4), 220.0, 100.0, MoleculeId::new("mol-2")),
+        AtomNode::carbon(AtomId(5), 420.0, 140.0, m3.clone()),
+        AtomNode::carbon(AtomId(6), 460.0, 140.0, m3),
+    ]);
+    three_scene.bonds.extend([
+        BondEdge::single(BondId(1), AtomId(1), AtomId(2)),
+        BondEdge::single(BondId(2), AtomId(3), AtomId(4)),
+        BondEdge::single(BondId(3), AtomId(5), AtomId(6)),
+    ]);
+    drawer.load_scene(three_scene, true, false);
+    drawer.create_default_reaction_arrow(None, None).unwrap();
+    let a3 = &drawer.scene().arrows[0];
+    assert!(((a3.x1 + a3.x2) * 0.5 - 320.0).abs() < 1e-6);
+    assert!((a3.y1 - 120.0).abs() < 1e-6);
+
+    // Horizontally overlapping / vertically stacked molecules -> fallback to global_max_x + 32.0
+    let stacked_scene = SceneSnapshot {
+        atoms: vec![
+            AtomNode::carbon(AtomId(1), 100.0, 100.0, MoleculeId::new("mol-1")),
+            AtomNode::carbon(AtomId(2), 160.0, 100.0, MoleculeId::new("mol-1")),
+            AtomNode::carbon(AtomId(3), 110.0, 200.0, MoleculeId::new("mol-2")),
+            AtomNode::carbon(AtomId(4), 170.0, 200.0, MoleculeId::new("mol-2")),
+        ],
+        bonds: vec![
+            BondEdge::single(BondId(1), AtomId(1), AtomId(2)),
+            BondEdge::single(BondId(2), AtomId(3), AtomId(4)),
+        ],
+        ..SceneSnapshot::empty()
+    };
+    drawer.load_scene(stacked_scene, true, false);
+    drawer.create_default_reaction_arrow(None, None).unwrap();
+    let a4 = &drawer.scene().arrows[0];
+    assert!((a4.x1 - (170.0 + 32.0)).abs() < 1e-6);
+    assert!((a4.y1 - 150.0).abs() < 1e-6);
+}

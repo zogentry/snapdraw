@@ -3929,11 +3929,72 @@ try {
   await page.evaluate(() => window.snapdraw.execute('selection.set', { clear: true }));
   await lcmsOverlay.waitFor({ state: 'hidden', timeout: 5000 });
 
+  // PR #31: Inserting default reaction arrow places it in the gap between side-by-side compounds
+  await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('view.zoomReset', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, aromatic: true, x: 240, y: 260 });
+    window.snapdraw.execute('draw.ring', { sides: 5, aromatic: false, x: 480, y: 260 });
+  });
+  await page.getByTestId('visual-shapes-btn').click();
+  await page.getByTestId('shape-insert-arrow').click();
+  await page.evaluate(() => window.snapdraw.execute('selection.set', { clear: true }));
+  const smartArrowState = await page.evaluate(() => {
+    const s = window.snapdraw.snapshot();
+    const m0Atoms = s.atoms.filter(a => s.molecules[0].atomIds.includes(a.id));
+    const m1Atoms = s.atoms.filter(a => s.molecules[1].atomIds.includes(a.id));
+    const leftMaxX = Math.max(...m0Atoms.map(a => a.x));
+    const rightMinX = Math.min(...m1Atoms.map(a => a.x));
+    const arr = s.arrows[0];
+    return {
+      molCount: s.molecules.length,
+      arrowCount: s.arrows.length,
+      leftMaxX,
+      rightMinX,
+      arrMidX: (arr.x1 + arr.x2) * 0.5,
+      arrY: arr.y1,
+    };
+  });
+  assert.equal(smartArrowState.molCount, 2);
+  assert.equal(smartArrowState.arrowCount, 1);
+  assert.ok(
+    smartArrowState.arrMidX > smartArrowState.leftMaxX && smartArrowState.arrMidX < smartArrowState.rightMinX,
+    `expected visual reaction arrow centered between leftMaxX=${smartArrowState.leftMaxX} and rightMinX=${smartArrowState.rightMinX}, got ${smartArrowState.arrMidX}`,
+  );
+  if (process.env.SNAPDRAW_CAPTURE_PR31_FIGURE) {
+    await page.screenshot({ path: 'docs/figures/pr31-smart-arrow-and-roles.png' });
+  }
+  const rxnArrowState = await page.evaluate(() => {
+    window.snapdraw.execute('canvas.clear', {});
+    window.snapdraw.execute('draw.ring', { sides: 6, aromatic: true, x: 240, y: 260 });
+    window.snapdraw.execute('draw.ring', { sides: 5, aromatic: false, x: 480, y: 260 });
+    const res = window.snapdraw.execute('arrow.insertDefault', {});
+    const s = window.snapdraw.snapshot();
+    const m0Atoms = s.atoms.filter(a => s.molecules[0].atomIds.includes(a.id));
+    const m1Atoms = s.atoms.filter(a => s.molecules[1].atomIds.includes(a.id));
+    const leftMaxX = Math.max(...m0Atoms.map(a => a.x));
+    const rightMinX = Math.min(...m1Atoms.map(a => a.x));
+    const arr = s.arrows[0];
+    return {
+      ok: res.ok,
+      arrowCount: s.arrows.length,
+      leftMaxX,
+      rightMinX,
+      arrMidX: (arr.x1 + arr.x2) * 0.5,
+    };
+  });
+  assert.equal(rxnArrowState.ok, true);
+  assert.equal(rxnArrowState.arrowCount, 1);
+  assert.ok(
+    rxnArrowState.arrMidX > rxnArrowState.leftMaxX && rxnArrowState.arrMidX < rxnArrowState.rightMinX,
+    `expected reaction arrow centered between leftMaxX=${rxnArrowState.leftMaxX} and rightMinX=${rxnArrowState.rightMinX}, got ${rxnArrowState.arrMidX}`,
+  );
+
   assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
   assert.deepEqual(failedRequests, [], `failed requests: ${failedRequests.join('; ')}`);
   assert.deepEqual(externalRequests, [], `external requests forbidden: ${externalRequests.join('; ')}`);
-  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, chem-stereo-smarts-transforms parity, alignment-guides/edge-zoom/lcms/themes, persistence & hygiene checks green');
+  console.log('PASS drawer-e2e.mjs: all standalone gestures, zoom, exports, copy/paste, transforms, shape & text tuning, bridging, ghosts, vertex dots, templates, recenter, chem-export parity, interactions/shortcuts/wheel/outward-fusion, settings/menus/help/tour, hidden-structure isolation/unhide, drag-across-tools/cursors/label-enter/chain-hysteresis, chem-stereo-smarts-transforms parity, alignment-guides/edge-zoom/lcms/themes, smart-arrow-placement, persistence & hygiene checks green');
 } finally {
   await browser.close();
   server.close();

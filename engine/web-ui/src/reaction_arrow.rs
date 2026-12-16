@@ -262,52 +262,14 @@ pub fn reaction_arrow_roles(
     if !boxes.len().is_multiple_of(4) {
         return vec![];
     }
-    let mut roles = vec![0; boxes.len() / 4];
-    let dx = head_x - tail_x;
-    let dy = head_y - tail_y;
-    let length = dx.hypot(dy);
-    if !length.is_finite() || length == 0. {
-        return roles;
-    }
-    let (ux, uy) = (dx / length, dy / length);
-    let threshold = 80.
-        / if zoom.is_finite() && zoom > 0. {
-            zoom
-        } else {
-            1.
-        };
-    let mut winners = [None, None];
-    let mut best = [f64::INFINITY; 2];
-    for (i, b) in boxes.as_chunks::<4>().0.iter().enumerate() {
-        if !b.iter().all(|v| v.is_finite()) {
-            continue;
-        }
-        let (cx, cy) = ((b[0] + b[2]) / 2. - tail_x, (b[1] + b[3]) / 2. - tail_y);
-        let (hx, hy) = ((b[2] - b[0]) / 2., (b[3] - b[1]) / 2.);
-        let along = cx * ux + cy * uy;
-        let across = -cx * uy + cy * ux;
-        let extent = hx * ux.abs() + hy * uy.abs();
-        let edge = if along < length / 2. {
-            along + extent
-        } else {
-            along - extent
-        };
-        let side = usize::from((edge - length).abs() <= edge.abs());
-        let distance = (if side == 0 { edge } else { edge - length }).hypot(across);
-        let gap = if side == 0 { -edge } else { edge - length };
-        let in_line = across.abs() <= hx * uy.abs() + hy * ux.abs();
-        if (distance <= 50. || (in_line && gap >= 0. && gap <= threshold)) && distance < best[side]
-        {
-            winners[side] = Some(i);
-            best[side] = distance;
-        }
-    }
-    for (side, winner) in winners.into_iter().enumerate() {
-        if let Some(i) = winner {
-            roles[i] = side as u8 + 1;
-        }
-    }
-    roles
+    snapdraw_core::experiment::classify_arrow_proximity(
+        tail_x,
+        tail_y,
+        head_x,
+        head_y,
+        zoom,
+        boxes.as_chunks::<4>().0,
+    )
 }
 
 #[cfg(test)]

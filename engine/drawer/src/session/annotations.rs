@@ -18,6 +18,56 @@ pub(super) struct VisualRectSpec {
     pub stroke_width: Option<f64>,
 }
 
+fn resolve_gap_arrow_origin(
+    by_mol: &std::collections::BTreeMap<&str, (f64, f64, f64, f64)>,
+    arrow_len: f64,
+    visual_offset: f64,
+) -> Option<(f64, f64)> {
+    if by_mol.is_empty() {
+        return None;
+    }
+    if by_mol.len() == 1 {
+        let (_, min_y, max_x, max_y) = by_mol.values().next().copied()?;
+        return Some((max_x + 32.0, (min_y + max_y) * 0.5 + visual_offset));
+    }
+    let mut boxes: Vec<(f64, f64, f64, f64)> = by_mol.values().copied().collect();
+    boxes.sort_by(|a, b| {
+        let ca = (a.0 + a.2) * 0.5;
+        let cb = (b.0 + b.2) * 0.5;
+        ca.total_cmp(&cb).then_with(|| a.0.total_cmp(&b.0))
+    });
+    let global_max_x = boxes.iter().map(|b| b.2).fold(f64::NEG_INFINITY, f64::max);
+    let global_min_y = boxes.iter().map(|b| b.1).fold(f64::INFINITY, f64::min);
+    let global_max_y = boxes.iter().map(|b| b.3).fold(f64::NEG_INFINITY, f64::max);
+
+    let mut left_max_x = boxes[0].2;
+    let mut left_mid_y = (boxes[0].1 + boxes[0].3) * 0.5;
+    let mut best: Option<(f64, f64, f64, f64, f64)> = None;
+    for b in &boxes[1..] {
+        let gap = b.0 - left_max_x;
+        let right_mid_y = (b.1 + b.3) * 0.5;
+        if gap > 0.0 && best.is_none_or(|cur| gap > cur.0) {
+            best = Some((gap, left_max_x, left_mid_y, b.0, right_mid_y));
+        }
+        if b.2 > left_max_x {
+            left_max_x = b.2;
+            left_mid_y = right_mid_y;
+        }
+    }
+    if let Some((_, l_max_x, l_mid_y, r_min_x, r_mid_y)) = best {
+        let mid_x = (l_max_x + r_min_x) * 0.5;
+        Some((
+            mid_x - arrow_len * 0.5,
+            (l_mid_y + r_mid_y) * 0.5 + visual_offset,
+        ))
+    } else {
+        Some((
+            global_max_x + 32.0,
+            (global_min_y + global_max_y) * 0.5 + visual_offset,
+        ))
+    }
+}
+
 impl DrawerSession {
     /// Create the canonical reaction arrow honoring the 1-reaction-arrow limit
     /// and [`crate::EditorStyleSettings::arrow_length_px`] / [`crate::EditorStyleSettings::arrow_head_size`].
@@ -108,25 +158,32 @@ impl DrawerSession {
             return Ok((x, y));
         }
         if !self.scene.atoms.is_empty() {
-            let max_x = self
+            let mut by_mol: std::collections::BTreeMap<&str, (f64, f64, f64, f64)> =
+                std::collections::BTreeMap::new();
+            let has_visible = self
                 .scene
                 .atoms
                 .iter()
-                .map(|a| a.x)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let min_y = self
-                .scene
-                .atoms
-                .iter()
-                .map(|a| a.y)
-                .fold(f64::INFINITY, f64::min);
-            let max_y = self
-                .scene
-                .atoms
-                .iter()
-                .map(|a| a.y)
-                .fold(f64::NEG_INFINITY, f64::max);
-            return Ok((max_x + 32.0, (min_y + max_y) * 0.5 + visual_offset));
+                .any(|a| !self.hidden_molecules.contains(a.molecule_id.as_str()));
+            for a in &self.scene.atoms {
+                if has_visible && self.hidden_molecules.contains(a.molecule_id.as_str()) {
+                    continue;
+                }
+                by_mol
+                    .entry(a.molecule_id.as_str())
+                    .and_modify(|b| {
+                        b.0 = b.0.min(a.x);
+                        b.1 = b.1.min(a.y);
+                        b.2 = b.2.max(a.x);
+                        b.3 = b.3.max(a.y);
+                    })
+                    .or_insert((a.x, a.y, a.x, a.y));
+            }
+            if let Some((origin_x, origin_y)) =
+                resolve_gap_arrow_origin(&by_mol, arrow_len, visual_offset)
+            {
+                return Ok((origin_x, origin_y));
+            }
         }
         let center = self
             .camera

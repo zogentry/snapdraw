@@ -39,11 +39,12 @@ pub use elements::{
     should_use_cpk, ChemicalElement, ELECTRON_MASS, ELEMENTS,
 };
 pub use experiment::{
-    compute_line_diff, format_reagent_chip_text, insert_into_protocol_section,
-    is_inorganic_formula, suggest_protocol_completions, DiffLineKind, ExperimentMoleculeSync,
-    ExperimentRole, ExperimentState, GramsPerMl, GramsPerMol, Milligrams, Milliliters, Millimoles,
-    Molar, ProtocolCompletion, ProtocolDiffLine, ProtocolDiffSummary, ProtocolDocument,
-    QuantityBasis, QuantityInputs, ReactionConditions, ReagentRow, PROTOCOL_SECTION_ORDER,
+    classify_arrow_proximity, compute_line_diff, format_reagent_chip_text,
+    infer_reaction_arrow_roles, insert_into_protocol_section, is_inorganic_formula,
+    suggest_protocol_completions, DiffLineKind, ExperimentMoleculeSync, ExperimentRole,
+    ExperimentState, GramsPerMl, GramsPerMol, Milligrams, Milliliters, Millimoles, Molar,
+    ProtocolCompletion, ProtocolDiffLine, ProtocolDiffSummary, ProtocolDocument, QuantityBasis,
+    QuantityInputs, ReactionConditions, ReagentRow, PROTOCOL_SECTION_ORDER,
 };
 pub use ghs::{
     derive_ghs_from_metadata, derive_ghs_pictograms, derive_signal_word, ghs_label, ghs_tooltip,

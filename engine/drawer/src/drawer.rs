@@ -733,6 +733,11 @@ impl SnapChemDrawer {
         self.inner.session.borrow().zoom_percent()
     }
 
+    #[must_use]
+    pub fn camera_scale(&self) -> f64 {
+        self.inner.session.borrow().camera.scale
+    }
+
     pub fn copy_selection(&self) -> bool {
         let copied = self.inner.session.borrow_mut().copy_selection();
         if copied {
